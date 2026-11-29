@@ -4,13 +4,16 @@
 //! 本模块提供 URL 构造与请求 handler：按扩展名给 MIME、支持 HTTP Range
 //! （视频拖动必需）、按需读盘（配合 OS 页缓存，无需自建缓存层）。
 //!
-//! 安全性：URL 携带 percent-encoded 的本机路径，但该协议仅注册在本进程的
-//! WebView 内，外部无法访问。
+//! 安全性：URL 携带 percent-encoded 的本机路径；除仅注册在本进程 WebView 内外，
+//! handler 还会核对当前任务队列的路径白名单（`ALLOWED_PATHS`），非队列输入/输出
+//! 路径一律 403 Forbidden，防 WebView 侧任意文件探测/读取。
 
 use dioxus::desktop::{Config, wry};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use wry::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
 use wry::http::{Request as HttpRequest, Response as HttpResponse, StatusCode};
 
@@ -20,6 +23,68 @@ pub const URL_PREFIX: &str = "http://preview.";
 /// macOS (WKWebView) / Linux 下 wry 使用原生自定义 scheme。
 #[cfg(not(target_os = "windows"))]
 pub const URL_PREFIX: &str = "preview://";
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+struct AllowList(RwLock<HashSet<PathBuf>>);
+
+impl AllowList {
+    fn new() -> Self {
+        Self(RwLock::new(HashSet::new()))
+    }
+
+    fn sync<I, P>(&self, paths: I)
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let next: HashSet<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !p.as_ref().as_os_str().is_empty())
+            .map(|p| normalize_path(p.as_ref()))
+            .collect();
+        if let Ok(mut guard) = self.0.write() {
+            *guard = next;
+        }
+    }
+
+    #[cfg(test)]
+    fn insert(&self, path: &Path) {
+        if let Ok(mut guard) = self.0.write() {
+            guard.insert(normalize_path(path));
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let norm = normalize_path(path);
+        self.0.read().is_ok_and(|guard| guard.contains(&norm))
+    }
+}
+
+fn global_allowlist() -> &'static AllowList {
+    static ALLOWED_PATHS: OnceLock<AllowList> = OnceLock::new();
+    ALLOWED_PATHS.get_or_init(AllowList::new)
+}
+
+/// 用当前队列中全部任务的输入与输出路径替换 `preview://` 访问白名单。
+pub fn sync_allowed<I, P>(paths: I)
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    global_allowlist().sync(paths);
+}
 
 /// 为本地文件构造预览 URL。
 pub fn media_url(path: &Path) -> String {
@@ -42,11 +107,22 @@ pub fn register(config: Config) -> Config {
     })
 }
 
-/// 协议入口：解析 query、构造响应。独立成同步函数便于测试。
+/// 协议入口：解析 query、核对队列白名单、构造响应。
 fn handle(request: HttpRequest<Vec<u8>>) -> HttpResponse<Cow<'static, [u8]>> {
+    handle_with(request, global_allowlist())
+}
+
+fn handle_with(
+    request: HttpRequest<Vec<u8>>,
+    allowlist: &AllowList,
+) -> HttpResponse<Cow<'static, [u8]>> {
     let Some(path) = query_param(request.uri().query(), "p").map(PathBuf::from) else {
         return not_found();
     };
+    // 在扩展名/metadata 之前先查白名单，防止探测队列外任意文件是否存在。
+    if !allowlist.contains(&path) {
+        return forbidden();
+    }
     let Some(mime) = mime_for(&path) else {
         return not_found();
     };
@@ -128,6 +204,10 @@ fn error(status: StatusCode) -> HttpResponse<Cow<'static, [u8]>> {
 
 fn not_found() -> HttpResponse<Cow<'static, [u8]>> {
     error(StatusCode::NOT_FOUND)
+}
+
+fn forbidden() -> HttpResponse<Cow<'static, [u8]>> {
+    error(StatusCode::FORBIDDEN)
 }
 
 fn payload_too_large() -> HttpResponse<Cow<'static, [u8]>> {
@@ -258,8 +338,10 @@ mod tests {
         // Range 分段只对视频生效（图片整文件，见 image_ignores_range_and_serves_full_file）
         let path = std::env::temp_dir().join(format!("sp_preview_{}.webm", std::process::id()));
         std::fs::write(&path, b"0123456789").unwrap();
+        let allow = AllowList::new();
+        allow.insert(&path);
 
-        let full = handle(request(&path, None));
+        let full = handle_with(request(&path, None), &allow);
         assert_eq!(full.status(), StatusCode::OK);
         assert_eq!(full.body().as_ref(), b"0123456789");
 
@@ -267,18 +349,18 @@ mod tests {
             .uri(format!("{}&v=12345", media_url(&path)))
             .body(Vec::new())
             .unwrap();
-        let full_ver = handle(url_ver);
+        let full_ver = handle_with(url_ver, &allow);
         assert_eq!(full_ver.status(), StatusCode::OK);
         assert_eq!(full_ver.body().as_ref(), b"0123456789");
 
-        let partial = handle(request(&path, Some("bytes=2-5")));
+        let partial = handle_with(request(&path, Some("bytes=2-5")), &allow);
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(partial.body().as_ref(), b"2345");
         assert_eq!(partial.headers()[CONTENT_RANGE], "bytes 2-5/10");
 
-        let invalid = handle(request(&path, Some("bytes=-5")));
+        let invalid = handle_with(request(&path, Some("bytes=-5")), &allow);
 
-        let malformed = handle(request(&path, Some("bytes=0-abc")));
+        let malformed = handle_with(request(&path, Some("bytes=0-abc")), &allow);
         assert_eq!(malformed.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
@@ -287,7 +369,7 @@ mod tests {
             .set_len(MAX_FULL + 1)
             .unwrap();
         assert_eq!(
-            handle(request(&path, None)).status(),
+            handle_with(request(&path, None), &allow).status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
         let _ = std::fs::remove_file(path);
@@ -324,8 +406,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("big.apng");
         std::fs::write(&path, vec![0u8; (MAX_WINDOW + 1) as usize]).unwrap();
+        let allow = AllowList::new();
+        allow.insert(&path);
         let req = HttpRequest::builder().uri(media_url(&path)).body(Vec::new()).unwrap();
-        let resp = handle(req);
+        let resp = handle_with(req, &allow);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().len(), (MAX_WINDOW + 1) as usize);
@@ -338,15 +422,82 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("big.png");
         std::fs::write(&path, vec![7u8; (MAX_WINDOW + 1) as usize]).unwrap();
+        let allow = AllowList::new();
+        allow.insert(&path);
         let req = HttpRequest::builder()
             .uri(media_url(&path))
             .header("range", "bytes=0-")
             .body(Vec::new())
             .unwrap();
-        let resp = handle(req);
+        let resp = handle_with(req, &allow);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().len(), (MAX_WINDOW + 1) as usize);
+    }
+
+    #[test]
+    fn handle_rejects_unallowed_path_with_403() {
+        let dir = std::env::temp_dir().join(format!("stp_allow_403_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let allowed = dir.join("allowed.png");
+        let secret = dir.join("secret.png");
+        std::fs::write(&allowed, b"ok").unwrap();
+        std::fs::write(&secret, b"secret").unwrap();
+
+        let allow = AllowList::new();
+        allow.insert(&allowed);
+
+        assert_eq!(
+            handle_with(request(&secret, None), &allow).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_with(request(&dir.join("missing.png"), None), &allow).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_with(request(&dir.join("../secret.png"), None), &allow).status(),
+            StatusCode::FORBIDDEN
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowlist_sync_evicts_removed_paths() {
+        let dir = std::env::temp_dir().join(format!("stp_allow_sync_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        let allow = AllowList::new();
+        allow.sync([&a, &b]);
+        assert_eq!(handle_with(request(&a, None), &allow).status(), StatusCode::OK);
+        assert_eq!(handle_with(request(&b, None), &allow).status(), StatusCode::OK);
+
+        allow.sync([&b]);
+        assert_eq!(
+            handle_with(request(&a, None), &allow).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(handle_with(request(&b, None), &allow).status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowlist_matches_pending_output_path_once_created() {
+        let dir = std::env::temp_dir().join(format!("stp_allow_pending_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.webm");
+
+        let allow = AllowList::new();
+        allow.sync([&out]);
+        std::fs::write(&out, b"webmdata").unwrap();
+        let resp = handle_with(request(&out, None), &allow);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.body().as_ref(), b"webmdata");
     }
 
     #[test]

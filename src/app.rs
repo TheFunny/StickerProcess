@@ -144,6 +144,16 @@ fn probing_entries(removed: &[(usize, TaskEntry)]) -> Vec<TaskEntry> {
         .collect()
 }
 
+/// 同步桌面端 `preview://` 协议的路径白名单（仅允许队列内任务的输入与输出路径）。
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_preview_allowlist(list: &[TaskEntry]) {
+    let paths = list.iter().flat_map(|e| {
+        std::iter::once(PathBuf::from(&e.mirror.input_path))
+            .chain(e.mirror.output_path.clone())
+    });
+    crate::preview::sync_allowed(paths);
+}
+
 /// 统计队列当前常驻内存的总字节数（输入 + 已生成输出）。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn queue_memory_bytes(tasks: &[TaskEntry]) -> u64 {
@@ -207,11 +217,18 @@ impl UiState {
             );
             mirror.factor = task.size_factor;
             mirror.output_size = task.output_size;
-            mirror.output_path = task.get_output().cloned();
+            let next_output = task.get_output().cloned();
+            let output_changed = mirror.output_path != next_output;
+            mirror.output_path = next_output;
             mirror.output_file_name = task
                 .get_output()
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned());
+            drop(task);
+            if output_changed {
+                #[cfg(not(target_arch = "wasm32"))]
+                sync_preview_allowlist(list);
+            }
             Some(out)
         })
     }
@@ -358,6 +375,7 @@ impl UiState {
                     }
                 }
             }
+            sync_preview_allowlist(list);
         });
         self.report_skipped(skipped);
         for index in added {
@@ -607,9 +625,15 @@ impl UiState {
 
     /// 移除单个任务（任意状态）。删除一律留撤销槽——误点 ✕ 与按 Delete 同一个口。
     pub fn remove_task(&mut self, index: usize) {
-        let removed = self
-            .tasks
-            .with_mut(|list| (index < list.len()).then(|| (index, list.remove(index))));
+        let removed = self.tasks.with_mut(|list| {
+            if index >= list.len() {
+                return None;
+            }
+            let entry = list.remove(index);
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
+            Some((index, entry))
+        });
         let Some((index, entry)) = removed else {
             return;
         };
@@ -629,6 +653,8 @@ impl UiState {
             let (kept, rem) = split_done(std::mem::take(list));
             *list = kept;
             removed = rem;
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
         });
         if removed.is_empty() {
             return;
@@ -662,8 +688,11 @@ impl UiState {
         self.undo.set(None);
         let to_reprobe = probing_entries(&slot.removed);
         // removed 按原下标升序，逐个回插即还原原序
-        self.tasks
-            .with_mut(|list| reinsert_removed(list, slot.removed));
+        self.tasks.with_mut(|list| {
+            reinsert_removed(list, slot.removed);
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
+        });
         for entry in to_reprobe {
             let index = {
                 let list = self.tasks.read();
