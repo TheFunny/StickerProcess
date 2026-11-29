@@ -165,8 +165,10 @@ pub fn Toolbar() -> Element {
                 class: "btn icon",
                 title: if cfg!(target_os = "macos") {
                     "Open output folder in Finder"
-                } else {
+                } else if cfg!(target_os = "windows") {
                     "Open output folder in Explorer"
+                } else {
+                    "Open output folder in File Manager"
                 },
                 "aria-label": "Open output folder",
                 // 目录还不存在时不可点（Explorer 会报错），与"将自动创建"区分开

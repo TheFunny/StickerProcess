@@ -161,8 +161,10 @@ pub fn PreviewModal() -> Element {
         "Download"
     } else if cfg!(target_os = "macos") {
         "Reveal in Finder"
-    } else {
+    } else if cfg!(target_os = "windows") {
         "Reveal in Explorer"
+    } else {
+        "Reveal in File Manager"
     };
     // data URL 已同步生成：Done/SizeExcess 时必有值；仅剩极端竞态兜底
     let show_loading = matches!(

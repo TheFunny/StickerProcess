@@ -115,8 +115,10 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
         "Download output"
     } else if cfg!(target_os = "macos") {
         "Reveal in Finder"
-    } else {
+    } else if cfg!(target_os = "windows") {
         "Reveal in Explorer"
+    } else {
+        "Reveal in File Manager"
     };
     // wasm 下载：渲染期只持 Arc（O(1)），点击时才锁内克隆字节——原先是每次
     // 渲染都锁 Transcoder + 克隆 ≤512KB，设置面板每敲一个键全部 Done 行重拷
