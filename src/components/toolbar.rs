@@ -45,6 +45,7 @@ const THEMES: [(&str, &str); 3] = [
 pub fn Toolbar() -> Element {
     let mut ctx = use_context::<UiState>();
     let running = ctx.running.cloned();
+    let cancelling = ctx.cancel.cloned();
     let mut menu_open = use_signal(|| false);
     let theme = ctx.settings.read().theme.clone();
     // 不 clone 任务列表：只读一遍算标志（工具栏会随 tasks 信号重渲染）
@@ -250,9 +251,14 @@ pub fn Toolbar() -> Element {
             if running {
                 button {
                     class: "btn btn-danger run-slot",
-                    title: "Cancel the running job ({run_shortcut})",
+                    disabled: cancelling,
+                    title: if cancelling {
+                        "Cancelling…".to_string()
+                    } else {
+                        format!("Cancel the running job ({run_shortcut})")
+                    },
                     onclick: move |_| ctx.cancel.set(true),
-                    "Cancel"
+                    if cancelling { "Cancelling…" } else { "Cancel" }
                 }
             } else {
                 button {

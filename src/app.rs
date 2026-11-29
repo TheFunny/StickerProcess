@@ -214,6 +214,14 @@ fn queue_memory_bytes(tasks: &[TaskEntry]) -> u64 {
     })
 }
 
+/// 当前正在运行的任务上下文（供进度条显示文件名与重试轮次）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveTask {
+    pub name: String,
+    pub retry: u8,
+    pub max_retry: u8,
+}
+
 /// 全部界面状态（signals）。`Signal<T>` 为 Copy，可按值传递。
 #[derive(Clone, Copy)]
 pub struct UiState {
@@ -245,6 +253,8 @@ pub struct UiState {
     /// 上从不变化）。独立信号 = 只有读它的任务行被唤醒。
     /// 顺序执行（同时至多一个任务在跑），单槽足够，增删队列无需同步。
     pub progress: Signal<Option<(usize, f32)>>,
+    /// 当前正在执行的任务上下文（文件名与重试轮次）。
+    pub active_task: Signal<Option<ActiveTask>>,
     /// 当前阶段说明（例如首次加载 ffmpeg.wasm 核心）。
     pub active_stage: Signal<Option<&'static str>>,
     /// 取消标记：runner 在每次尝试前检查；运行中的任务经 cancel_flag 中断 ffmpeg。
@@ -1434,6 +1444,7 @@ pub fn App() -> Element {
         running: use_signal(|| false),
         overall_progress: use_signal(|| 0.0f32),
         progress: use_signal(|| None),
+        active_task: use_signal(|| None),
         active_stage: use_signal(|| None),
         #[cfg(not(target_arch = "wasm32"))]
         save_pending: use_signal(|| false),

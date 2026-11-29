@@ -313,6 +313,9 @@ pub async fn run_tasks(
     {
         ctx.push_toast(kind, msg);
     }
+    ctx.active_task.set(None);
+    ctx.active_stage.set(None);
+    ctx.cancel.set(false);
     ctx.running.set(false);
 }
 
@@ -367,6 +370,11 @@ async fn run_single_task(
         // UI 按实时值判超限颜色而 runner 按旧值判 Done —— 显示互相矛盾
         let settings = ctx.settings.peek().clone();
         let max_retry = settings.max_retry;
+        ctx.active_task.set(Some(crate::app::ActiveTask {
+            name: name.to_string(),
+            retry,
+            max_retry,
+        }));
         let (video_limit, image_limit) = (settings.video_max_size(), settings.image_max_size());
         let duration_factors = settings.duration_factors;
         let target_fps = settings.target_fps;
