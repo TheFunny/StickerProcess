@@ -22,10 +22,27 @@ use ffmpeg_the_third::util::mathematics::Rescale;
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
-/// POSIX EAGAIN（MSVC errno.h = 11；桌面 target 仅 Windows——build.rs 硬编码
-/// /NODEFAULTLIB 与 avicap32，见 §ffmpeg environment）。原先为这一个常量直依
-/// libc；ffmpeg-sys 的 ffi 不导出 errno 常量，故本地钉值。
+/// POSIX EAGAIN（Windows MSVC CRT errno.h / Linux 均为 11；macOS / BSD 为 35，
+/// 11 在 Darwin 上是 EDEADLK）。不使用 `std::io::Error::from_raw_os_error`：
+/// 在 Windows 上它按 Win32 错误码而非 CRT errno 解释（11 = ERROR_BAD_FORMAT）。
 /// 语义：`Error::Other { errno }` 持正向 errno（ffmpeg-the-third 的 From 已归一）。
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const EAGAIN: i32 = 35;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
 const EAGAIN: i32 = 11;
 
 /// 输出流时间基：webm muxer 惯例毫秒。
@@ -690,6 +707,38 @@ mod tests {
                 .map(|meta| meta.len() == 0)
                 .unwrap_or(true)
         );
+        let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
+    }
+
+    #[test]
+    fn inprocess_video_synthetic_roundtrip() {
+        let input =
+            std::env::temp_dir().join(format!("stp_synth_in_{}.mp4", std::process::id()));
+        let output =
+            std::env::temp_dir().join(format!("stp_synth_out_{}.webm", std::process::id()));
+        let _ = std::fs::remove_file(&input);
+        let _ = std::fs::remove_file(&output);
+
+        // 10 frames of 32x32 4:2:0 YUV at 25fps (32*32*3/2 = 1536 bytes per frame)
+        let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\n".to_vec();
+        let frame_bytes = vec![0x80u8; 32 * 32 * 3 / 2];
+        for _ in 0..10 {
+            y4m.extend_from_slice(b"FRAME\n");
+            y4m.extend_from_slice(&frame_bytes);
+        }
+        std::fs::write(&input, &y4m).unwrap();
+
+        let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
+        t.media_file.set_duration(0.4);
+        t.probe().unwrap();
+        t.set_output(&output);
+        t.run_inprocess(|_| {}).unwrap();
+
+        let size = std::fs::metadata(&output).unwrap().len();
+        assert!(size > 0, "encoded webm must be non-empty");
+        let ictx = ffmpeg::format::input(&output).unwrap();
+        assert!(ictx.streams().best(ffmpeg::media::Type::Video).is_some());
+
         let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
     }
 
