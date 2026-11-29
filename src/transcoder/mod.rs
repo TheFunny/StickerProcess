@@ -151,6 +151,40 @@ pub struct Transcoder {
     pub duration_patch: bool,
 }
 
+#[cfg(feature = "desktop")]
+struct ChildGuard {
+    child: FfmpegChild,
+    reaped: bool,
+}
+
+#[cfg(feature = "desktop")]
+impl ChildGuard {
+    fn new(child: FfmpegChild) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut FfmpegChild {
+        &mut self.child
+    }
+
+    fn mark_reaped(&mut self) {
+        self.reaped = true;
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 impl Transcoder {
     pub fn new(media_file: MediaFile) -> Self {
         // 构造时不做 IO 探测（仅按扩展名分类），probe 延后到后台线程
@@ -347,18 +381,22 @@ impl Transcoder {
             .media_file
             .r#type()
             .ok_or(TranscodeError::InvalidMediaType)?;
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            return Err(TranscodeError::Cancelled);
+        }
         let mut command = self.gen_command()?;
-        let mut process = command.spawn().map_err(|_| TranscodeError::Spawn)?;
+        let mut process = ChildGuard::new(command.spawn().map_err(|_| TranscodeError::Spawn)?);
         match media_type {
             MediaType::Video(_) => {
                 // 图片路径用 stdout 传 PNG，视频走 stderr 解析的进度事件。
                 // 分母与码率同一时长源（探测时长）；pct 钳到 [0,1] 与
                 // inprocess 一致——0.001s 地板会把进度条冲出千位
                 let duration = self.effective_duration()?;
-                self.pump_events(&mut process, duration, &mut on_progress)?;
+                self.pump_events(process.as_mut(), duration, &mut on_progress)?;
                 // stderr EOF ≠ 成功：中途死掉的 ffmpeg 头部已含 Duration，
                 // 不查退出码会把无 trailer 坏文件判成 Done。
-                let status = self.wait_cancellable(&mut process)?;
+                let status = self.wait_cancellable(process.as_mut())?;
+                process.mark_reaped();
                 if !status.success() {
                     return Err(TranscodeError::FfmpegFailed(status.to_string()));
                 }
@@ -368,7 +406,11 @@ impl Transcoder {
                 if self.cancel_flag.load(Ordering::Relaxed) {
                     return Err(TranscodeError::Cancelled);
                 }
-                self.run_image(&mut process)
+                let res = self.run_image(process.as_mut());
+                if res.is_ok() {
+                    process.mark_reaped();
+                }
+                res
             }
         }
     }
@@ -553,6 +595,28 @@ mod tests {
         assert_eq!(
             Engine::for_web(&MediaType::Video(VideoType::AnimatedWebP), true),
             (Engine::FfmpegWasm, "video", "yuva420p")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn child_guard_kills_and_reaps_on_drop() {
+        #[cfg(target_os = "windows")]
+        let mut cmd = ffmpeg_sidecar::command::FfmpegCommand::new_with_path("powershell.exe");
+        #[cfg(target_os = "windows")]
+        cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+        #[cfg(unix)]
+        let mut cmd = ffmpeg_sidecar::command::FfmpegCommand::new_with_path("sh");
+        #[cfg(unix)]
+        cmd.args(["-c", "sleep 30"]);
+
+        let started = std::time::Instant::now();
+        let child = cmd.spawn().expect("spawn sleep command");
+        let guard = super::ChildGuard::new(child);
+        drop(guard);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "ChildGuard::drop should kill and reap child promptly"
         );
     }
 }
