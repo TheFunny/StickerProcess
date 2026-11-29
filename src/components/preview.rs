@@ -70,9 +70,19 @@ pub fn PreviewModal() -> Element {
     };
     let ratio = entry.size_excess_ratio(video_limit, image_limit);
 
-    // 桌面输出直接复用 preview:// 的有界窗口；web 输出用 Blob URL。
+    // 桌面输出直接复用 preview:// 的有界窗口；仅在已产出有效大小且非转码中时展示，
+    // 末尾拼 size 参数用于在尺寸超限重试覆写同一路径时击穿 WebView 缓存。
     #[cfg(not(target_arch = "wasm32"))]
-    let output_url = entry.mirror.output_path.as_deref().map(preview::media_url);
+    let output_url = if matches!(entry.mirror.status, crate::transcoder::Status::Processing) {
+        None
+    } else {
+        entry
+            .mirror
+            .output_path
+            .as_deref()
+            .zip(entry.mirror.output_size)
+            .map(|(p, size)| format!("{}&v={size}", preview::media_url(p)))
+    };
     #[cfg(target_arch = "wasm32")]
     let output_url: Option<String> = {
         let key = entry

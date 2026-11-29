@@ -263,6 +263,14 @@ mod tests {
         assert_eq!(full.status(), StatusCode::OK);
         assert_eq!(full.body().as_ref(), b"0123456789");
 
+        let url_ver = HttpRequest::builder()
+            .uri(format!("{}&v=12345", media_url(&path)))
+            .body(Vec::new())
+            .unwrap();
+        let full_ver = handle(url_ver);
+        assert_eq!(full_ver.status(), StatusCode::OK);
+        assert_eq!(full_ver.body().as_ref(), b"0123456789");
+
         let partial = handle(request(&path, Some("bytes=2-5")));
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(partial.body().as_ref(), b"2345");

@@ -162,6 +162,10 @@ impl MediaFile {
         self.output = Some(output);
     }
 
+    pub fn clear_output(&mut self) {
+        self.output = None;
+    }
+
     /// 用 ffmpeg 探测真实编码与时长，并纠正按扩展名误判的类型
     /// （如视频容器装着图片编码）。供后台探测线程调用。
     ///
@@ -523,8 +527,12 @@ mod tests {
 
     #[test]
     fn path_source_still_works() {
-        let media = MediaFile::new(Path::new("test.mp4"));
+        let mut media = MediaFile::new(Path::new("test.mp4"));
         assert!(media.path().is_some());
         assert_eq!(media.display_name(), "test.mp4");
+        media.set_output(PathBuf::from("out.webm"));
+        assert!(media.output().is_some());
+        media.clear_output();
+        assert!(media.output().is_none());
     }
 }
