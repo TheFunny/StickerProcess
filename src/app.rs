@@ -210,6 +210,9 @@ pub struct UiState {
     /// 只有最新一次修改的任务真正写盘，等价于原同步写的单写者保序。
     #[cfg(not(target_arch = "wasm32"))]
     pub save_epoch: Signal<u64>,
+    /// [桌面] 输出目录可写性探测缓存 `(dir, writable)`，由工具栏与设置面板共用。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub dir_write_ok: Signal<Option<(String, bool)>>,
     /// 行内转码进度 (任务下标, 0..=1)，仅 Processing 期间有值。
     /// 刻意不放进 TaskMirror：镜像随 tasks 信号整表订阅，10Hz 进度写入会把
     /// TaskList/Summary/Toolbar/Preview 全部标脏重跑（它们的数字在 10Hz 尺度
@@ -953,6 +956,18 @@ impl UiState {
         }
     }
 
+    /// 探测当前输出目录可写性并缓存结果（仅当目录已存在时写入临时文件验证）。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_output_dir_writable(&mut self) {
+        let s = self.settings.peek().clone();
+        if s.output_dir_state() == crate::config::OutputDirState::Ok {
+            let ok = s.output_dir_writable();
+            self.dir_write_ok.set(Some((s.output_dir, ok)));
+        } else {
+            self.dir_write_ok.set(None);
+        }
+    }
+
     /// 选择输出目录对话框（HTML 无目录选择器，沿用 rfd）。
     /// 桌面专属：web 无文件系统，工具栏/设置面板在 wasm 下根本不渲染该行。
     #[cfg(not(target_arch = "wasm32"))]
@@ -962,6 +977,7 @@ impl UiState {
             if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
                 let path = folder.path().to_string_lossy().into_owned();
                 ctx.update_settings(move |s| s.output_dir = path);
+                ctx.check_output_dir_writable();
             }
         });
     }
@@ -1230,6 +1246,8 @@ pub fn App() -> Element {
         save_pending: use_signal(|| false),
         #[cfg(not(target_arch = "wasm32"))]
         save_epoch: use_signal(|| 0u64),
+        #[cfg(not(target_arch = "wasm32"))]
+        dir_write_ok: use_signal(|| None),
         cancel: use_signal(|| false),
         toasts: use_signal(Vec::new),
         undo: use_signal(|| None),

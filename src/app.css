@@ -879,6 +879,10 @@ body {
   color: var(--danger);
 }
 
+.settings-row-hint {
+  margin-left: 160px;
+}
+
 .factor-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

@@ -27,7 +27,7 @@ pub fn SettingsPanel() -> Element {
         }
     });
     #[cfg(not(target_arch = "wasm32"))]
-    let mut dir_write_ok = use_signal(|| None::<(String, bool)>);
+    let mut dir_editing = use_signal(|| false);
     if !ctx.show_settings.cloned() {
         return rsx! {};
     }
@@ -99,7 +99,7 @@ pub fn SettingsPanel() -> Element {
             let s = ctx.settings.read();
             (s.output_dir.clone(), s.output_dir_state())
         };
-        let write_failed = dir_write_ok().is_some_and(|(p, ok)| p == current_dir && !ok);
+        let write_failed = (ctx.dir_write_ok)().is_some_and(|(p, ok)| p == current_dir && !ok);
         let (dir_bad, dir_hint) = match dir_state {
             OutputDirState::Missing => (true, Some(("Folder not found", " danger"))),
             OutputDirState::Ok if write_failed => {
@@ -108,42 +108,45 @@ pub fn SettingsPanel() -> Element {
             OutputDirState::WillCreate => (false, Some(("Will be created when you run", ""))),
             OutputDirState::Ok => (false, None),
         };
+        let dir_hint = if dir_editing() { None } else { dir_hint };
         rsx! {
-            div { class: "settings-row",
-                span { class: "label", "Save to" }
-                // 与工具栏同一套：选择按钮做进输入框内，面板里也保持一致
-                div { class: "dir-field",
-                    input {
-                        class: if dir_bad {
-                            "input grow invalid-dir"
-                        } else {
-                            "input grow"
-                        },
-                        r#type: "text",
-                        disabled: locked,
-                        "aria-label": "Output folder",
-                        value: "{current_dir}",
-                        oninput: move |evt: Event<FormData>| {
-                            let value = evt.data.value();
-                            ctx.update_settings(move |s| s.output_dir = value);
-                        },
-                        onblur: move |_| {
-                            let s = ctx.settings.peek().clone();
-                            let ok = s.output_dir_writable();
-                            dir_write_ok.set(Some((s.output_dir, ok)));
-                        },
-                    }
-                    button {
-                        class: "btn icon dir-pick",
-                        disabled: locked,
-                        title: "Choose output folder",
-                        "aria-label": "Choose output folder",
-                        onclick: move |_| ctx.pick_output_dir(),
-                        crate::components::icon::IconFolder {}
+            div { class: "settings-group",
+                div { class: "settings-row",
+                    span { class: "label", "Save to" }
+                    // 与工具栏同一套：选择按钮做进输入框内，面板里也保持一致
+                    div { class: "dir-field",
+                        input {
+                            class: if dir_bad {
+                                "input grow invalid-dir"
+                            } else {
+                                "input grow"
+                            },
+                            r#type: "text",
+                            disabled: locked,
+                            "aria-label": "Output folder",
+                            value: "{current_dir}",
+                            oninput: move |evt: Event<FormData>| {
+                                let value = evt.data.value();
+                                ctx.update_settings(move |s| s.output_dir = value);
+                            },
+                            onfocus: move |_| dir_editing.set(true),
+                            onblur: move |_| {
+                                dir_editing.set(false);
+                                ctx.check_output_dir_writable();
+                            },
+                        }
+                        button {
+                            class: "btn icon dir-pick",
+                            disabled: locked,
+                            title: "Choose output folder",
+                            "aria-label": "Choose output folder",
+                            onclick: move |_| ctx.pick_output_dir(),
+                            crate::components::icon::IconFolder {}
+                        }
                     }
                 }
                 if let Some((text, cls)) = dir_hint {
-                    span { class: "hint{cls}", "{text}" }
+                    div { class: "hint settings-row-hint{cls}", "{text}" }
                 }
             }
         }
