@@ -185,6 +185,7 @@ pub fn PreviewModal() -> Element {
             class: "modal-backdrop",
             tabindex: 0,
             role: "dialog",
+            "aria-modal": "true",
             "aria-label": "Preview",
             onmounted: move |evt: Event<MountedData>| {
                 spawn(async move {

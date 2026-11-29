@@ -271,6 +271,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                             min: 0.1,
                             max: 10.0,
                             disabled: running,
+                            aria_label: Some("Size factor"),
                             on_change: move |v| {
                                 ctx.set_task_factor(index, v);
                             },

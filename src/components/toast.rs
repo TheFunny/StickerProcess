@@ -56,6 +56,7 @@ pub fn ToastContainer() -> Element {
             for toast in toasts {
                 div {
                     key: "{toast.id}",
+                    role: if toast.kind == ToastKind::Error { "alert" } else { "status" },
                     class: if toast.leaving { "{toast.kind.class()} leaving" } else { "{toast.kind.class()}" },
                     span { class: "toast-kind", "[{toast.kind.label()}]" }
                     span { class: "toast-text", "{toast.text}" }

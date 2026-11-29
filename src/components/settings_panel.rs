@@ -61,6 +61,7 @@ pub fn SettingsPanel() -> Element {
             select {
                 class: "input",
                 disabled: locked,
+                "aria-label": "Transcode engine",
                 value: "{ctx.settings.read().engine.as_str()}",
                 onchange: move |evt: Event<FormData>| {
                     let engine = evt.data.value();
@@ -159,6 +160,7 @@ pub fn SettingsPanel() -> Element {
             class: "modal-backdrop",
             tabindex: 0,
             role: "dialog",
+            "aria-modal": "true",
             "aria-label": "Settings",
             onmounted: move |evt: Event<MountedData>| {
                 spawn(async move {
@@ -193,8 +195,13 @@ pub fn SettingsPanel() -> Element {
                     {output_dir_row}
 
                 div { class: "settings-row",
-                    span { class: "label", "Keep input file name" }
+                    label {
+                        class: "label label-check",
+                        r#for: "setting-keep-input-name",
+                        "Keep input file name"
+                    }
                     input {
+                        id: "setting-keep-input-name",
                         class: "input check",
                         r#type: "checkbox",
                         disabled: locked,
@@ -274,6 +281,7 @@ pub fn SettingsPanel() -> Element {
                         min: 16u32,
                         max: 102400u32,
                         disabled: locked,
+                        aria_label: Some("Video max size in KB"),
                         on_change: move |v| ctx.update_settings(move |s| s.video_max_size_kb = v),
                     }
                     span { class: "hint", "Telegram's own limit is 256 KB" }
@@ -286,6 +294,7 @@ pub fn SettingsPanel() -> Element {
                         min: 16u32,
                         max: 102400u32,
                         disabled: locked,
+                        aria_label: Some("Image max size in KB"),
                         on_change: move |v| ctx.update_settings(move |s| s.image_max_size_kb = v),
                     }
                     span { class: "hint", "Telegram's own limit is 512 KB" }
@@ -298,6 +307,7 @@ pub fn SettingsPanel() -> Element {
                         min: 0u8,
                         max: 10u8,
                         disabled: locked,
+                        aria_label: Some("Max retry"),
                         on_change: move |v| ctx.update_settings(move |s| s.max_retry = v),
                     }
                     span { class: "hint", "Extra attempts while the result is still over the limit" }
@@ -310,6 +320,7 @@ pub fn SettingsPanel() -> Element {
                         min: 0.05,
                         max: 1.0,
                         disabled: locked,
+                        aria_label: Some("Retry shrink factor"),
                         on_change: move |v| ctx.update_settings(move |s| s.retry_shrink_factor = v),
                     }
                     span { class: "hint", "factor ÷ excess × this, applied per retry" }
@@ -338,8 +349,13 @@ pub fn SettingsPanel() -> Element {
                 }
 
                 div { class: "settings-row",
-                    span { class: "label", "Patch webm duration" }
+                    label {
+                        class: "label label-check",
+                        r#for: "setting-webm-duration-patch",
+                        "Patch webm duration"
+                    }
                     input {
+                        id: "setting-webm-duration-patch",
                         class: "input check",
                         r#type: "checkbox",
                         disabled: locked,
@@ -359,6 +375,7 @@ pub fn SettingsPanel() -> Element {
                         min: 0.0,
                         max: 240.0,
                         disabled: locked,
+                        aria_label: Some("Force FPS"),
                         on_change: move |v| ctx.update_settings(move |s| s.target_fps = v),
                     }
                     span { class: "hint", "0 keeps the source frame rate" }

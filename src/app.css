@@ -86,6 +86,11 @@ body {
   color: var(--fg-muted);
 }
 
+.label-check {
+  cursor: pointer;
+  user-select: none;
+}
+
 .btn {
   /* 统一高度 30px（与 .input 一致）：图标按钮/文字按钮不再各高各的 */
   display: inline-flex;

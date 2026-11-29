@@ -46,6 +46,7 @@ pub fn CompatModal() -> Element {
             class: "modal-backdrop",
             tabindex: 0,
             role: "dialog",
+            "aria-modal": "true",
             "aria-label": "Compatibility report",
             onmounted: move |evt: Event<MountedData>| {
                 spawn(async move {
