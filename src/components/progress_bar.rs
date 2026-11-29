@@ -22,9 +22,15 @@ pub fn ProgressBar() -> Element {
         .progress
         .cloned()
         .map_or(0.0, |(_, p)| (p.clamp(0.0, 1.0) * 100.0).round());
+    let stage = ctx.active_stage.cloned();
 
     rsx! {
         div { class: "progress-stack",
+            if let Some(stage) = stage {
+                div { class: "progress-meta",
+                    span { class: "progress-name", "{stage}" }
+                }
+            }
             div { class: "task-progress",
                 div { class: "task-progress-fill", width: "{task_pct}%" }
             }

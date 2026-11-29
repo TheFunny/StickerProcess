@@ -122,12 +122,12 @@ pub fn DropZone(children: Element) -> Element {
         spawn(async move {
             let mut last_seen = 0f64;
             loop {
-                crate::timers::sleep(std::time::Duration::from_millis(200)).await;
+                crate::timers::sleep(std::time::Duration::from_millis(100)).await;
                 let hover = js_sys::Reflect::get(&js_sys::global(), &"_dropHover".into())
                     .ok()
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
-                let fresh = js_sys::Date::now() - hover < 500.0;
+                let fresh = js_sys::Date::now() - hover < 350.0;
                 if dragging() != fresh {
                     dragging.set(fresh);
                 }
@@ -180,6 +180,22 @@ pub fn DropZone(children: Element) -> Element {
         let _ =
             window.add_event_listener_with_callback("dragover", hover_cb.as_ref().unchecked_ref());
         hover_cb.forget();
+        let leave_cb = wasm_bindgen::closure::Closure::wrap(Box::new(|e: web_sys::DragEvent| {
+            let left_window = js_sys::Reflect::get(&e, &"relatedTarget".into())
+                .ok()
+                .is_none_or(|v| v.is_null() || v.is_undefined());
+            if left_window {
+                let _ = js_sys::Reflect::set(
+                    &js_sys::global(),
+                    &"_dropHover".into(),
+                    &wasm_bindgen::JsValue::from_f64(0.0),
+                );
+            }
+        })
+            as Box<dyn FnMut(web_sys::DragEvent)>);
+        let _ =
+            window.add_event_listener_with_callback("dragleave", leave_cb.as_ref().unchecked_ref());
+        leave_cb.forget();
         let cb = wasm_bindgen::closure::Closure::wrap(Box::new(move |e: web_sys::DragEvent| {
             e.prevent_default();
             // 清除悬停戳：drop 后覆盖层立即消失（不等 500ms 过期）

@@ -43,6 +43,15 @@ pub fn TaskList() -> Element {
         )
     };
 
+    #[cfg(target_arch = "wasm32")]
+    let web_limits_line = rsx! {
+        p { class: "empty-sub",
+            "Browser limits: ≤ 64 MiB/file · ≤ 128 MiB queue · animated WebP exports first frame"
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let web_limits_line = rsx! {};
+
     rsx! {
         div { class: "task-list grow", role: "list",
             if count == 0 {
@@ -53,6 +62,7 @@ pub fn TaskList() -> Element {
                     p { class: "empty-sub",
                         "Target size: video ≤ {limits.0} KB · image ≤ {limits.1} KB"
                     }
+                    {web_limits_line}
                 }
             }
             for (index, id) in rows {

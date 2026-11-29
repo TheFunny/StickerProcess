@@ -147,6 +147,7 @@ pub(crate) async fn exec_ffmpeg_wasm(
     job: WebJob,
     cancel_flag: Arc<AtomicBool>,
     on_progress: impl FnMut(f32) + 'static,
+    on_stage: impl FnMut(Option<&'static str>) + 'static,
 ) -> Result<Vec<u8>, TranscodeError> {
     inject_scripts(&["ffmpeg.js", "ffmpeg-engine.js"], "stickerFfmpegReady").await?;
 
@@ -158,11 +159,15 @@ pub(crate) async fn exec_ffmpeg_wasm(
     // 不再被调用，随作用域 drop。
     let on_progress = std::rc::Rc::new(std::cell::RefCell::new(on_progress));
     let op_core = std::rc::Rc::clone(&on_progress);
+    let op_stage = std::rc::Rc::new(std::cell::RefCell::new(on_stage));
+    let os_core = std::rc::Rc::clone(&op_stage);
     let core_closure = Closure::new(move |pct: f32| {
+        (*os_core.borrow_mut())(Some("Loading FFmpeg engine…"));
         (*op_core.borrow_mut())(pct * 0.3);
     }); // ponytail: core 下载期不可取消，ready resolve 后统一查 cancel_flag
     let ready = sticker_ffmpeg_ready(&core_closure).map_err(|e| js_error(e, &cancel_flag))?;
     ready.await.map_err(|e| js_error(e, &cancel_flag))?;
+    (*op_stage.borrow_mut())(None);
     drop(core_closure); // JS 已 resolve，闭包不再可达
 
     if cancel_flag.load(Ordering::Relaxed) {

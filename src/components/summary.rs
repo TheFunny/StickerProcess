@@ -45,6 +45,27 @@ pub fn SummaryBar() -> Element {
         return rsx! {};
     }
 
+    #[cfg(target_arch = "wasm32")]
+    let download_btn = if done > 0 {
+        let mut ctx = ctx;
+        let running = ctx.running.cloned();
+        rsx! {
+            div { class: "spacer" }
+            button {
+                class: "btn btn-mini btn-primary summary-download",
+                title: "Download all finished stickers as a ZIP archive",
+                disabled: running,
+                onclick: move |_| ctx.download_all(),
+                crate::components::icon::IconDownload {}
+                "Download All ({done})"
+            }
+        }
+    } else {
+        rsx! {}
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let download_btn = rsx! {};
+
     // 桌面专属按钮（"打开输出目录"）已挪到工具栏的输出目录行——那里才是它的位置
     rsx! {
         div { class: "row summary",
@@ -61,6 +82,7 @@ pub fn SummaryBar() -> Element {
             if bytes > 0 {
                 span { class: "summary-item", "{format_size(bytes)} total" }
             }
+            {download_btn}
         }
     }
 }

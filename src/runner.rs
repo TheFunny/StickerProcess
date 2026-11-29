@@ -389,6 +389,7 @@ async fn run_single_task(
             t.status = Status::Processing;
         });
         ctx.progress.set(None);
+        ctx.active_stage.set(None);
         ctx.touch_entry(index, |e| e.error = None);
         // 清除旧取消边沿后立即复查，防止清零与 watcher 首次轮询之间的点击丢失。
         if *ctx.cancel.peek() {
@@ -397,9 +398,11 @@ async fn run_single_task(
         }
 
         // 后台线程执行转码；不跨 await 持有锁
-        // （std::time::Instant 在 wasm 未实现——桌面才有计时）
+        // （std::time::Instant 在 wasm 未实现——web 改用 Date::now 计时）
         #[cfg(not(target_arch = "wasm32"))]
         let started = Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let started_ms = js_sys::Date::now();
         let result = {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -472,10 +475,12 @@ async fn run_single_task(
                                 .await
                             }
                             crate::transcoder::Engine::FfmpegWasm => {
+                                let mut stage_sig = ctx.active_stage;
                                 crate::transcoder::web::exec_ffmpeg_wasm(
                                     job,
                                     std::sync::Arc::clone(&cancel_flag),
                                     on_progress,
+                                    move |stage| stage_sig.set(stage),
                                 )
                                 .await
                             }
@@ -500,6 +505,7 @@ async fn run_single_task(
             }
         };
         ctx.progress.set(None);
+        ctx.active_stage.set(None);
         let Ok(()) = result else {
             let err = result.unwrap_err();
             if *ctx.cancel.peek() || matches!(err, TranscodeError::Cancelled) {
@@ -595,7 +601,11 @@ async fn run_single_task(
                                 log::info!("{name} -> {kb} in {:.1}s", ms as f64 / 1000.0);
                             }
                             #[cfg(target_arch = "wasm32")]
-                            log::info!("{name} -> {kb}");
+                            {
+                                let ms = (js_sys::Date::now() - started_ms).max(0.0) as u64;
+                                ctx.touch_entry(index, |e| e.elapsed_ms = Some(ms));
+                                log::info!("{name} -> {kb} in {:.1}s", ms as f64 / 1000.0);
+                            }
                             outcome = TaskOutcome::Done;
                         }
                         Status::SizeExcess => {
@@ -631,6 +641,7 @@ async fn run_single_task(
             t.output_bytes = None;
         }
         ctx.progress.set(None);
+        ctx.active_stage.set(None);
         ctx.with_task(index, |t| t.status = Status::Pending);
         return TaskOutcome::Cancelled;
     }
