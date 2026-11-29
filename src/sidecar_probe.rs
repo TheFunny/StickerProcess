@@ -8,15 +8,19 @@
 //! 用 `-encoders` 子进程确认 libvpx-vp9（首次探测时调用一次）。
 
 use std::io::Read;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
-static PROBE: OnceLock<SidecarProbe> = OnceLock::new();
+static PROBE: LazyLock<RwLock<Option<SidecarProbe>>> = LazyLock::new(|| RwLock::new(None));
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_OUTPUT: u64 = 1024 * 1024;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FFMPEG_EXE: &str = if cfg!(target_os = "windows") {
     "ffmpeg.exe"
 } else {
@@ -32,24 +36,35 @@ pub struct SidecarProbe {
 }
 
 impl SidecarProbe {
-    /// 进程内缓存版：首次调用自动触发探测（init 无需显式存在——原先的公开
-    /// init() 包装只有 main 在用，返回值还被丢弃）。
-    pub fn probe() -> Option<&'static SidecarProbe> {
-        let r = PROBE.get_or_init(Self::detect);
-        (!r.exe.as_os_str().is_empty()).then_some(r)
+    /// 进程内缓存版：首次调用自动触发探测。
+    pub fn probe() -> Option<SidecarProbe> {
+        if let Some(cached) = PROBE.read().ok().and_then(|g| g.clone()) {
+            return (!cached.exe.as_os_str().is_empty()).then_some(cached);
+        }
+        Self::reprobe()
     }
+
+    /// 强制重新探测并刷新缓存（供兼容性报告 Re-check 使用）。
+    pub fn reprobe() -> Option<SidecarProbe> {
+        let fresh = Self::detect();
+        if let Ok(mut guard) = PROBE.write() {
+            *guard = Some(fresh.clone());
+        }
+        (!fresh.exe.as_os_str().is_empty()).then_some(fresh)
+    }
+
     fn detect() -> Self {
         Self::select_candidate(Self::candidates(), Self::check_vp9)
     }
 
     fn candidates() -> Vec<PathBuf> {
-        let mut candidates = vec![
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join(FFMPEG_EXE)))
-                .unwrap_or_default(),
-            PathBuf::from(FFMPEG_EXE),
-        ];
+        let mut candidates = Vec::new();
+        if let Some(exe_sibling) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(FFMPEG_EXE)))
+        {
+            candidates.push(exe_sibling);
+        }
         candidates.extend(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .map(|dir| dir.join(FFMPEG_EXE)),
@@ -63,9 +78,27 @@ impl SidecarProbe {
         candidates
     }
 
+    fn is_executable_file(path: &Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
     fn select_candidate(candidates: Vec<PathBuf>, check: impl Fn(&Path) -> bool) -> Self {
         let mut fallback = None;
-        for path in candidates.into_iter().filter(|path| path.is_file()) {
+        for path in candidates
+            .into_iter()
+            .filter(|path| Self::is_executable_file(path))
+        {
             if fallback.is_none() {
                 fallback = Some(path.clone());
             }
@@ -95,80 +128,106 @@ impl SidecarProbe {
     }
 
     fn check_vp9(exe: &Path) -> bool {
-        let Ok(child) = Command::new(exe)
-            .args(["-hide_banner", "-encoders"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let Some((status, stdout, stderr)) =
+            run_command_bounded(exe, &["-hide_banner", "-encoders"], PROBE_TIMEOUT)
         else {
             return false;
         };
-        Self::run_probe(child, PROBE_TIMEOUT)
-    }
-
-    /// 并发排空 stdout/stderr；每路最多读取 1 MiB，超时或超限后 kill + wait。
-    fn run_probe(mut child: Child, timeout: Duration) -> bool {
-        fn reader<R: Read + Send + 'static>(
-            pipe: R,
-            overflow: Arc<AtomicBool>,
-        ) -> std::thread::JoinHandle<Result<Vec<u8>, std::io::Error>> {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                pipe.take(MAX_PROBE_OUTPUT + 1)
-                    .read_to_end(&mut bytes)
-                    .map(|_| {
-                        if bytes.len() as u64 > MAX_PROBE_OUTPUT {
-                            overflow.store(true, Ordering::Relaxed);
-                        }
-                        bytes
-                    })
-            })
-        }
-        let overflow = Arc::new(AtomicBool::new(false));
-        let out_reader = child
-            .stdout
-            .take()
-            .map(|pipe| reader(pipe, Arc::clone(&overflow)));
-        let err_reader = child
-            .stderr
-            .take()
-            .map(|pipe| reader(pipe, Arc::clone(&overflow)));
-        let deadline = Instant::now() + timeout;
-        let mut aborted = false;
-        loop {
-            if overflow.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                aborted = true;
-                let _ = child.kill();
-                break;
-            }
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => {
-                    aborted = true;
-                    let _ = child.kill();
-                    break;
-                }
-            }
-        }
-        let status = child.wait().ok();
-        let stdout = out_reader
-            .and_then(|reader| reader.join().ok())
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let stderr = err_reader
-            .and_then(|reader| reader.join().ok())
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        if aborted || overflow.load(Ordering::Relaxed) {
-            return false;
-        }
-        status.is_some_and(|status| status.success())
+        status.success()
             && [stdout, stderr]
                 .iter()
                 .any(|bytes| String::from_utf8_lossy(bytes).contains("libvpx-vp9"))
     }
+
+    /// 并发排空 stdout/stderr；每路最多读取 1 MiB，超时或超限后 kill + wait。
+    fn run_probe(child: Child, timeout: Duration) -> bool {
+        let Some((status, stdout, stderr)) = collect_child_output(child, timeout) else {
+            return false;
+        };
+        status.success()
+            && [stdout, stderr]
+                .iter()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains("libvpx-vp9"))
+    }
+}
+
+/// 在隐藏控制台窗口（Windows）下运行只读探测子进程，带超时与每路 1 MiB 输出上限。
+pub(crate) fn run_command_bounded(
+    exe: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let child = cmd.spawn().ok()?;
+    collect_child_output(child, timeout)
+}
+
+fn collect_child_output(
+    mut child: Child,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    fn reader<R: Read + Send + 'static>(
+        pipe: R,
+        overflow: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<Result<Vec<u8>, std::io::Error>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.take(MAX_PROBE_OUTPUT + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| {
+                    if bytes.len() as u64 > MAX_PROBE_OUTPUT {
+                        overflow.store(true, Ordering::Relaxed);
+                    }
+                    bytes
+                })
+        })
+    }
+    let overflow = Arc::new(AtomicBool::new(false));
+    let out_reader = child
+        .stdout
+        .take()
+        .map(|pipe| reader(pipe, Arc::clone(&overflow)));
+    let err_reader = child
+        .stderr
+        .take()
+        .map(|pipe| reader(pipe, Arc::clone(&overflow)));
+    let deadline = Instant::now() + timeout;
+    let mut aborted = false;
+    loop {
+        if overflow.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            aborted = true;
+            let _ = child.kill();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                aborted = true;
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    let status = child.wait().ok();
+    let stdout = out_reader
+        .and_then(|reader| reader.join().ok())
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let stderr = err_reader
+        .and_then(|reader| reader.join().ok())
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if aborted || overflow.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some((status?, stdout, stderr))
 }
 
 #[cfg(test)]
@@ -192,12 +251,26 @@ mod tests {
         let _ = SidecarProbe::probe();
     }
 
+    fn make_exec(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
     #[test]
     fn skips_candidate_without_vp9() {
         let first = std::env::temp_dir().join(format!("stp_no_vp9_{}.cmd", std::process::id()));
         let second = std::env::temp_dir().join(format!("stp_with_vp9_{}.cmd", std::process::id()));
         std::fs::write(&first, "@exit /b 0\r\n").unwrap();
         std::fs::write(&second, "@echo libvpx-vp9\r\n@exit /b 0\r\n").unwrap();
+        make_exec(&first);
+        make_exec(&second);
         let selected =
             SidecarProbe::select_candidate(vec![first.clone(), second.clone()], |path| {
                 std::fs::read_to_string(path).is_ok_and(|text| text.contains("libvpx-vp9"))
@@ -214,12 +287,26 @@ mod tests {
         let second = std::env::temp_dir().join(format!("stp_fallback2_{}.cmd", std::process::id()));
         std::fs::write(&first, "@exit /b 0\r\n").unwrap();
         std::fs::write(&second, "@echo no encoder\r\n").unwrap();
+        make_exec(&first);
+        make_exec(&second);
         let selected =
             SidecarProbe::select_candidate(vec![first.clone(), second.clone()], |_| false);
         assert_eq!(selected.exe, first);
         assert!(!selected.has_vp9);
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ignores_non_executable_candidate() {
+        let non_exec =
+            std::env::temp_dir().join(format!("stp_nonexec_{}.sh", std::process::id()));
+        std::fs::write(&non_exec, "#!/bin/sh\necho libvpx-vp9\n").unwrap();
+        let selected = SidecarProbe::select_candidate(vec![non_exec.clone()], |_| true);
+        assert!(selected.exe.as_os_str().is_empty());
+        assert!(!selected.has_vp9);
+        let _ = std::fs::remove_file(non_exec);
     }
 
     #[test]

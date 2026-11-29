@@ -32,7 +32,7 @@ pub fn SettingsPanel() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let (sidecar_available, unavailable_suffix) = {
         let probe = crate::sidecar_probe::SidecarProbe::probe();
-        let available = probe.is_some_and(|p| p.has_vp9);
+        let available = probe.as_ref().is_some_and(|p| p.has_vp9);
         let suffix = if available {
             ""
         } else {

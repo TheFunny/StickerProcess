@@ -167,7 +167,7 @@ mod desktop {
             "ffmpeg"
         };
         let sidecar_label = format!("{ffmpeg_name} (sidecar)");
-        match crate::sidecar_probe::SidecarProbe::probe() {
+        match crate::sidecar_probe::SidecarProbe::reprobe() {
             Some(probe) => {
                 rows.push(CompatRow::new(
                     sidecar_label,
@@ -276,14 +276,18 @@ mod desktop {
         format!("{}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff)
     }
 
-    /// `ffmpeg -version` 首行；失败/空输出 → None（报告降级为 Warn，不报错中断）。
+    /// `ffmpeg -version` 首行；失败/超时/超限/空输出 → None（报告降级为 Warn，不报错中断）。
     /// 阻塞子进程——只在 `collect_blocking` 里调用，已经在 `spawn_blocking` 上。
     fn ffmpeg_version(exe: &Path) -> Option<String> {
-        let out = std::process::Command::new(exe)
-            .arg("-version")
-            .output()
-            .ok()?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (status, stdout, _) = crate::sidecar_probe::run_command_bounded(
+            exe,
+            &["-version"],
+            std::time::Duration::from_secs(3),
+        )?;
+        if !status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&stdout);
         let first = stdout.lines().next()?.trim();
         (!first.is_empty()).then(|| first.to_string())
     }
