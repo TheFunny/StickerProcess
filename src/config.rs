@@ -325,6 +325,15 @@ fn sanitize(settings: &mut Settings) {
     for (i, f) in settings.duration_factors.iter_mut().enumerate() {
         clamp_f64(f, 0.05, 10.0, &format!("duration_factors[{i}]"));
     }
+    let max_retry = settings.max_retry.min(10);
+    if settings.max_retry != max_retry {
+        log::warn!("max_retry out of range ({}), clamped to {max_retry}", settings.max_retry);
+        settings.max_retry = max_retry;
+    }
+    if !matches!(settings.theme.as_str(), "system" | "light" | "dark") {
+        log::warn!("unknown theme '{}', reset to 'system'", settings.theme);
+        settings.theme = "system".into();
+    }
 }
 
 /// 阻塞写盘（调用方放在 spawn_blocking 中）。
@@ -473,11 +482,15 @@ mod tests {
 
         // 第二轮：上/下限反向与非有限值——四条钳制分支各过一遍
         s.image_max_size_kb = 0;
+        s.max_retry = 99;
+        s.theme = "neon".into();
         s.retry_shrink_factor = 1.5;
         s.target_fps = -10.0;
         s.duration_factors[2] = f64::NAN;
         sanitize(&mut s);
         assert_eq!(s.image_max_size_kb, 16); // 下限
+        assert_eq!(s.max_retry, 10);
+        assert_eq!(s.theme, "system");
         assert_eq!(s.retry_shrink_factor, 1.0); // 上限
         assert_eq!(s.target_fps, 0.0); // 负数钳到 0
         assert_eq!(s.duration_factors[2], 0.05); // 非有限 → min

@@ -18,8 +18,14 @@ const FACTOR_BANDS: [&str; 6] = ["<1s", "<2s", "<3s", "<5s", "<8s", "\u{2265}8s"
 #[component]
 pub fn SettingsPanel() -> Element {
     let mut ctx = use_context::<UiState>();
-    // Reset Defaults 的二次确认态（4s 无第二次点击自动解除）
+    // Reset Defaults 的二次确认态（4s 无第二次点击自动解除；代数防旧定时器提前撤防）
     let mut reset_armed = use_signal(|| false);
+    let mut reset_nonce = use_signal(|| 0u32);
+    use_effect(move || {
+        if !ctx.show_settings.cloned() && *reset_armed.peek() {
+            reset_armed.set(false);
+        }
+    });
     #[cfg(not(target_arch = "wasm32"))]
     let mut dir_write_ok = use_signal(|| None::<(String, bool)>);
     if !ctx.show_settings.cloned() {
@@ -356,7 +362,7 @@ pub fn SettingsPanel() -> Element {
                 }
 
                 {engine_section}
-
+                }
                 div { class: "row modal-actions",
                     button {
                         class: if reset_armed() { "btn btn-danger" } else { "btn" },
@@ -365,13 +371,19 @@ pub fn SettingsPanel() -> Element {
                         onclick: move |_| {
                             if !reset_armed() {
                                 reset_armed.set(true);
+                                let next = *reset_nonce.peek() + 1;
+                                reset_nonce.set(next);
                                 spawn(async move {
                                     crate::timers::sleep(std::time::Duration::from_secs(4)).await;
-                                    reset_armed.set(false);
+                                    if *reset_nonce.peek() == next {
+                                        reset_armed.set(false);
+                                    }
                                 });
                                 return;
                             }
                             reset_armed.set(false);
+                            let next = *reset_nonce.peek() + 1;
+                            reset_nonce.set(next);
                             // 恢复默认值但保留用户已选择的输出目录
                             ctx.update_settings(|s| {
                                 let dir = s.output_dir.clone();
@@ -381,7 +393,6 @@ pub fn SettingsPanel() -> Element {
                         },
                         if reset_armed() { "Confirm reset?" } else { "Reset Defaults" }
                     }
-                }
                 }
             }
         }

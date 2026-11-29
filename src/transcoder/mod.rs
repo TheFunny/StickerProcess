@@ -18,8 +18,19 @@ pub mod web;
 pub use command::{DEFAULT_DURATION_FACTORS, DEFAULT_RESOLUTION};
 pub use error::TranscodeError;
 
-/// 产物文件名里输入名主干的最大字符数（Windows 路径长度上限的粗保护）。
-const MAX_NAME_STEM: usize = 64;
+/// 产物文件名里输入名主干的最大 UTF-8 字节数（防多字节 Emoji 文件名超过 255 字节段上限）。
+const MAX_NAME_STEM_BYTES: usize = 64;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// 产物路径唯一序号：时间戳只有毫秒精度，两个"秒败"任务（spawn 前即报错的
 /// 无 duration mp4）背靠背分配输出路径会落进同一毫秒 → 同路径 → 一方的失败
@@ -233,13 +244,17 @@ impl Transcoder {
             MediaType::Video(_) => "webm",
             MediaType::Image(_) => "png",
         };
-        // 输入名可能很长（Windows MAX_PATH 260）：截断，唯一性交给时间戳
+        // 输入名可能很长（Windows MAX_PATH / APFS 255B 段上限）：按 UTF-8 字节边界截断，唯一性交给时间戳
         let prefix = if keep_input_name {
             self.media_file
                 .file_stem()
                 .map(|stem| {
-                    let stem: String = stem.chars().take(MAX_NAME_STEM).collect();
-                    format!("{stem}-")
+                    let stem = truncate_utf8_bytes(&stem, MAX_NAME_STEM_BYTES);
+                    if stem.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{stem}-")
+                    }
                 })
                 .unwrap_or_default()
         } else {
@@ -532,6 +547,20 @@ mod tests {
             .into_owned();
         assert_eq!(name.matches('x').count(), 64, "{name}");
         assert!(name.ends_with(".png"), "{name}");
+
+        let emojis = format!("input/{}.png", "😀".repeat(40));
+        let mut te = Transcoder::new(MediaFile::new(std::path::Path::new(&emojis)));
+        te.set_output_dir(std::path::Path::new("out"), true).unwrap();
+        let ename = te
+            .get_output()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stem_part = ename.split('-').next().unwrap();
+        assert!(stem_part.len() <= 64, "stem exceeded 64 bytes: {}", stem_part.len());
+        assert_eq!(stem_part.chars().count(), 16);
     }
 
     #[test]

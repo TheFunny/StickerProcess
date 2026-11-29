@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static TOAST_ID: AtomicU64 = AtomicU64::new(1);
+static TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Toast 淡出时长（ms）。**与 `app.css` 里 `.toast` 的 transition 时长必须是同一个数**
 /// ——两处各持一份，跨文件共享不了：比 CSS 长则通知已全透明却继续占着 DOM（实测差
@@ -49,17 +50,18 @@ pub struct TaskMirror {
     pub error: Option<String>,
 }
 
-/// 队列中的一个任务：共享 Transcoder（逻辑层）+ 显示镜像（渲染层）。
+/// 队列中的一个任务：稳定行 id + 共享 Transcoder（逻辑层）+ 显示镜像（渲染层）。
 #[derive(Clone, Debug)]
 pub struct TaskEntry {
+    pub id: u64,
     pub transcoder: Arc<Mutex<Transcoder>>,
     pub mirror: TaskMirror,
 }
 
-/// 组件 Props 派生需要 PartialEq；只比显示镜像（两边都锁 Transcoder 比较会死锁）。
+/// 组件 Props 派生需要 PartialEq；只比 id 与显示镜像（两边都锁 Transcoder 比较会死锁）。
 impl PartialEq for TaskEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.mirror == other.mirror
+        self.id == other.id && self.mirror == other.mirror
     }
 }
 
@@ -70,6 +72,7 @@ impl TaskEntry {
         let input_size = media.input_len().unwrap_or(0);
         log::info!("Added task: {input_path}");
         Self {
+            id: TASK_ID.fetch_add(1, Ordering::Relaxed),
             transcoder: Arc::new(Mutex::new(Transcoder::new(media))),
             mirror: TaskMirror {
                 input_path,
@@ -826,6 +829,18 @@ impl UiState {
         }
     }
 
+    /// 在系统文件管理器中定位输出文件（桌面），失败时弹错误 toast。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reveal_output_file(&mut self, path: &std::path::Path) {
+        if let Err(e) = reveal_file(path) {
+            log::error!("failed to reveal output file '{}': {e}", path.display());
+            self.push_toast(
+                ToastKind::Error,
+                format!("Failed to reveal output file: {e}"),
+            );
+        }
+    }
+
     /// 选择输出目录对话框（HTML 无目录选择器，沿用 rfd）。
     /// 桌面专属：web 无文件系统，工具栏/设置面板在 wasm 下根本不渲染该行。
     #[cfg(not(target_arch = "wasm32"))]
@@ -894,6 +909,10 @@ fn native_bridge_js() -> String {
 if (!window.__stp_keys) {{
     window.__stp_keys = true;
     window.addEventListener('keydown', (e) => {{
+        if (e.key === 'Escape') {{
+            dioxus.send('escape');
+            return;
+        }}
         // 弹窗打开时 Tab 在弹窗内循环（初始焦点在 backdrop 上，第一次 Tab 进正文）
         if (e.key === 'Tab') {{
             const modal = document.querySelector('.modal');
@@ -1096,6 +1115,16 @@ pub fn App() -> Element {
                         break;
                     }
                 };
+                if msg == "escape" {
+                    if ctx.show_settings.cloned() {
+                        ctx.show_settings.set(false);
+                    } else if ctx.show_preview.cloned().is_some() {
+                        ctx.show_preview.set(None);
+                    } else if ctx.show_compat.cloned() {
+                        ctx.show_compat.set(false);
+                    }
+                    continue;
+                }
                 // 弹窗打开时不代理快捷键（此刻 Run 按钮也是禁用的）
                 if ctx.show_settings.cloned()
                     || ctx.show_preview.cloned().is_some()

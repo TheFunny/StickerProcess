@@ -469,25 +469,32 @@ async fn run_single_task(
             Decision::Advance => {
                 let total = ctx.tasks.peek().len().max(1);
                 ctx.overall_progress.set((index + 1) as f32 / total as f32);
-                if let Some(done) = ctx
-                    .tasks
-                    .cloned()
-                    .get(index)
-                    .filter(|e| e.mirror.status == Status::Done)
-                {
+                if let Some(done) = ctx.tasks.cloned().get(index) {
                     let kb = done
                         .mirror
                         .output_size
                         .map_or_else(|| "?".into(), |s| format!("{:.2}KB", s as f64 / 1024.0));
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let ms = started.elapsed().as_millis() as u64;
-                        ctx.touch_entry(index, |e| e.elapsed_ms = Some(ms));
-                        log::info!("{name} -> {kb} in {:.1}s", ms as f64 / 1000.0);
+                    match done.mirror.status {
+                        Status::Done => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                let ms = started.elapsed().as_millis() as u64;
+                                ctx.touch_entry(index, |e| e.elapsed_ms = Some(ms));
+                                log::info!("{name} -> {kb} in {:.1}s", ms as f64 / 1000.0);
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            log::info!("{name} -> {kb}");
+                            ctx.push_toast(ToastKind::Success, format!("{name} -> {kb}"));
+                        }
+                        Status::SizeExcess => {
+                            log::warn!("{name} still over size limit ({kb})");
+                            ctx.push_toast(
+                                ToastKind::Warn,
+                                format!("{name} still over size limit ({kb})"),
+                            );
+                        }
+                        _ => {}
                     }
-                    #[cfg(target_arch = "wasm32")]
-                    log::info!("{name} -> {kb}");
-                    ctx.push_toast(ToastKind::Success, format!("{name} -> {kb}"));
                 }
                 break 'attempt;
             }

@@ -13,7 +13,14 @@ use dioxus::prelude::*;
 #[component]
 pub fn TaskList() -> Element {
     let ctx = use_context::<UiState>();
-    let count = ctx.tasks.read().len();
+    let rows: Vec<(usize, u64)> = ctx
+        .tasks
+        .read()
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i, e.id))
+        .collect();
+    let count = rows.len();
     // 空状态是唯一一次"告诉用户这工具能吃什么、目标多大"的机会
     let (limits, formats, resolution_line) = {
         let s = ctx.settings.read();
@@ -48,8 +55,8 @@ pub fn TaskList() -> Element {
                     }
                 }
             }
-            for index in 0..count {
-                TaskRow { key: "{index}", index }
+            for (index, id) in rows {
+                TaskRow { key: "{id}", index }
             }
         }
     }
@@ -187,7 +194,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                                 // 在文件管理器中定位并选中输出文件
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(path) = select_path.as_ref() {
-                                    let _ = crate::app::reveal_file(path);
+                                    ctx.reveal_output_file(path);
                                 }
                                 #[cfg(target_arch = "wasm32")]
                                 {

@@ -230,7 +230,7 @@ pub fn PreviewModal() -> Element {
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(path) = entry.mirror.output_path.as_ref() {
                                     // 在文件管理器中定位并选中输出文件
-                                    let _ = crate::app::reveal_file(path);
+                                    ctx.reveal_output_file(path);
                                 }
                                 #[cfg(target_arch = "wasm32")]
                                 {
