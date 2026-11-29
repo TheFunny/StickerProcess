@@ -62,9 +62,22 @@ pub fn default_factor(duration: f64, table: &[f64; 6]) -> f64 {
     }
 }
 
+/// 量化后码率的最小非零值（bps），保证不会因极低预算输出 0。
+const MIN_QUANTIZED_BITRATE_BPS: u32 = 10;
+
+/// 传给 libvpx-vp9 的最低目标码率（bps）：`-b:v 0 -crf 26` 会让编码器退回无码率上限模式。
+const MIN_VIDEO_BITRATE_BPS: u32 = 1_000;
+
 /// 码率 × 系数后量化到 10 的倍数（ffmpeg `-b:v` 取整数）。
+///
+/// 非有限或非正输入退回 `MIN_QUANTIZED_BITRATE_BPS`，防止溢出或归零。
 pub(super) fn quantized_bitrate(base_bps: f64, factor: f64) -> u32 {
-    (base_bps * factor) as u32 / 10 * 10
+    let raw = base_bps * factor;
+    if !raw.is_finite() || raw <= 0.0 {
+        return MIN_QUANTIZED_BITRATE_BPS;
+    }
+    let clamped = raw.min(u32::MAX as f64) as u32;
+    (clamped / 10 * 10).max(MIN_QUANTIZED_BITRATE_BPS)
 }
 
 /// 把 ffmpeg 进度行的 `time`（如 `00:03:29.04`）解析为秒数；解析失败返回 0。
@@ -116,10 +129,9 @@ impl Transcoder {
     ) -> Result<(f64, u32), TranscodeError> {
         let duration = self.effective_duration()?;
         let factor = self.resolve_factor(duration, v_type);
-        Ok((
-            duration,
-            quantized_bitrate(target_bitrate_bps(duration), factor),
-        ))
+        let bitrate =
+            quantized_bitrate(target_bitrate_bps(duration), factor).max(MIN_VIDEO_BITRATE_BPS);
+        Ok((duration, bitrate))
     }
 }
 
@@ -215,6 +227,23 @@ mod tests {
         assert_eq!(quantized_bitrate(2_097_152.0, 1.0), 2_097_150);
         assert_eq!(quantized_bitrate(100.0, 1.0), 100);
         assert_eq!(quantized_bitrate(105.0, 1.0), 100);
+        assert_eq!(quantized_bitrate(1.0, 1.0), MIN_QUANTIZED_BITRATE_BPS);
+        assert_eq!(quantized_bitrate(0.0, 1.0), MIN_QUANTIZED_BITRATE_BPS);
+        assert_eq!(quantized_bitrate(f64::NAN, 1.0), MIN_QUANTIZED_BITRATE_BPS);
+        assert_eq!(
+            quantized_bitrate(1e20, 1.0),
+            u32::MAX / 10 * 10
+        );
+    }
+
+    #[test]
+    fn video_bitrate_never_drops_to_zero_on_long_clips() {
+        use crate::media::MediaFile;
+        let mut t = Transcoder::new(MediaFile::from_bytes(vec![1], "long.mp4".into()));
+        t.media_file.set_duration(36_000.0);
+        t.size_factor = Some(0.05);
+        let (_, bitrate) = t.video_bitrate(&VideoType::Mp4).unwrap();
+        assert!(bitrate >= MIN_VIDEO_BITRATE_BPS, "got {bitrate}");
     }
 
     #[test]

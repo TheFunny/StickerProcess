@@ -409,9 +409,18 @@ impl Transcoder {
     }
 }
 
+/// 尺寸系数下限（与 `Settings::duration_factors` 钳制下限对齐，避免连续重试逼近 0）。
+pub const MIN_SIZE_FACTOR: f64 = 0.05;
+
 /// 超限重试的系数缩放：factor / excess * shrink（runner 在重试决策时使用）。
+/// 钳到 `MIN_SIZE_FACTOR` 下限，防止非有限值或极小系数把后续码率打成 0。
 pub fn shrunk_factor(current: f64, excess: f64, shrink: f64) -> f64 {
-    current / excess * shrink
+    let next = current / excess * shrink;
+    if next.is_finite() {
+        next.max(MIN_SIZE_FACTOR)
+    } else {
+        MIN_SIZE_FACTOR
+    }
 }
 
 /// 输出大小相对上限的倍率（>1.0 即超限）。镜像侧（`TaskEntry`，bool 来自已
@@ -431,7 +440,7 @@ pub fn excess_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{Transcoder, shrunk_factor};
+    use super::Transcoder;
 
     /// 产物命名契约（"保留输入文件名"设置）：默认纯时间戳，开启后前缀输入名主干。
     #[test]
@@ -486,8 +495,20 @@ mod tests {
     #[test]
     fn shrunk_factor_formula() {
         // 与旧行为逐字对应：factor / excess * 0.96
-        assert!((shrunk_factor(0.9, 1.5, 0.96) - 0.576).abs() < 1e-12);
-        assert!((shrunk_factor(1.0, 1.0, 0.96) - 0.96).abs() < 1e-12);
+        assert!((super::shrunk_factor(0.9, 1.5, 0.96) - 0.576).abs() < 1e-12);
+        assert!((super::shrunk_factor(1.0, 1.0, 0.96) - 0.96).abs() < 1e-12);
+        assert_eq!(
+            super::shrunk_factor(0.06, 100.0, 0.96),
+            super::MIN_SIZE_FACTOR
+        );
+        assert_eq!(
+            super::shrunk_factor(1.0, 0.0, 0.96),
+            super::MIN_SIZE_FACTOR
+        );
+        assert_eq!(
+            super::shrunk_factor(f64::NAN, 1.5, 0.96),
+            super::MIN_SIZE_FACTOR
+        );
     }
 
     #[test]
