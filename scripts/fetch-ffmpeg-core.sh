@@ -31,7 +31,14 @@ done
 
 verify() { # <file> <expected sha256>
   local got
-  got=$(sha256sum "$1" | cut -d' ' -f1)
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$1" | cut -d' ' -f1)
+  elif command -v shasum >/dev/null 2>&1; then
+    got=$(shasum -a 256 "$1" | cut -d' ' -f1)
+  else
+    echo "neither sha256sum nor shasum found" >&2
+    exit 1
+  fi
   if [ "$got" != "$2" ]; then
     echo "sha256 mismatch for $1" >&2
     echo "  got      $got" >&2
@@ -40,6 +47,10 @@ verify() { # <file> <expected sha256>
   fi
 }
 
+file_size() {
+  stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null || wc -c < "$1" | tr -d ' '
+}
+
 verify "$dest/ffmpeg-core-st.js" "$SHA_JS"
 verify "$dest/ffmpeg-core-st.wasm" "$SHA_WASM"
-echo "ffmpeg core $TAG ok: wasm $(stat -c%s "$dest/ffmpeg-core-st.wasm") bytes"
+echo "ffmpeg core $TAG ok: wasm $(file_size "$dest/ffmpeg-core-st.wasm") bytes"
