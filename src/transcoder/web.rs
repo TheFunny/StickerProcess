@@ -1,7 +1,7 @@
 //! 网页端引擎桥（Route A: ffmpeg.wasm；Route B: WebCodecs）。
 //!
 //! 两段式执行避免 MutexGuard 跨 await：
-//! 1. 锁内 `prepare_web_job`（校验类型/求码率/选引擎/克隆字节）
+//! 1. 锁内 `prepare_web_job`（校验类型/求码率/选引擎/共享输入字节句柄 `Arc<[u8]>`）
 //! 2. await `exec_ffmpeg_wasm` / `exec_webcodecs`（JS 胶水跑引擎，进度经回调上报）
 //! 3. 锁内 `finish_web_job`（webm 时长补丁 → store_output）
 //!
@@ -73,7 +73,7 @@ pub fn cancel_active() {
 /// 已解出锁的任务参数（锁不跨 await）。engine/kind 决定运行期分发，
 /// pix_fmt 仅 ffmpeg-wasm 分支消费（MP4=10-bit，GIF/APNG=alpha）。
 pub struct WebJob {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub name: String,
     pub bitrate: u32,
     pub fps: f64,
@@ -92,8 +92,7 @@ impl Transcoder {
     /// 阶段 1（锁内，同步）：校验类型、按媒体类型 + WebCodecs caps 选引擎
     /// （矩阵见 `Engine::for_web`）、求 duration/因子/bitrate（复用
     /// effective_duration + resolve_factor——因子惰性初始化与 GIF×0.75 patch
-    /// 与桌面完全一致）、克隆输入字节。
-    // ponytail: 克隆一次输入字节（典型 ≤5MB）换锁不跨 await；内存实测吃紧改 Rc/Bytes 共享
+    /// 与桌面完全一致）、共享输入字节句柄（O(1) `Arc` 克隆，不整份拷贝）。
     pub fn prepare_web_job(&mut self, webcodecs_ok: bool) -> Result<WebJob, TranscodeError> {
         let media_type = self
             .media_file
@@ -104,10 +103,10 @@ impl Transcoder {
             MediaType::Video(v) => self.video_bitrate(&v)?.1,
             MediaType::Image(_) => 0,
         };
-        let data = match self.media_file.bytes() {
-            Some(bytes) => bytes.to_vec(),
-            None => return Err(TranscodeError::InvalidMediaType),
-        };
+        let data = self
+            .media_file
+            .bytes_arc()
+            .ok_or(TranscodeError::InvalidMediaType)?;
         let name = self.media_file.display_name();
         // webm 显式解码器（"" = 默认）：VP9 alpha 依赖它，见 MediaFile::webm_decoder
         let decoder = self.media_file.webm_decoder().unwrap_or("");
@@ -178,7 +177,7 @@ pub(crate) async fn exec_ffmpeg_wasm(
         }
     });
 
-    let data = job.data.as_slice();
+    let data = job.data.as_ref();
     let name = job.name.as_str();
     let bitrate = job.bitrate;
     let fps = job.fps;
@@ -228,7 +227,7 @@ pub(crate) async fn exec_webcodecs(
         }
     });
 
-    let data = job.data.as_slice();
+    let data = job.data.as_ref();
     let name = job.name.as_str();
     let bitrate = job.bitrate;
     let fps = job.fps;

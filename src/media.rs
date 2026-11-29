@@ -3,6 +3,7 @@ use ffmpeg_the_third as ffmpeg;
 use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 网页端浏览器必须整份驻留输入并创建多份转码副本；64 MiB 单文件、128 MiB
 /// 队列总量避免普通多选直接推过 wasm 线性内存上限。
@@ -18,9 +19,10 @@ pub enum Source {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Path(PathBuf),
     /// 网页端：前端已读入内存的文件字节 + 原始文件名（扩展名判定用）。
+    /// 使用 `Arc<[u8]>` 共享只读缓冲，避免探测/转码/预览反复整份拷贝。
     /// 桌面端不构造它，但 desktop 单测（bitrate 链）会用，故不能按平台裁掉。
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    Bytes { data: Vec<u8>, name: String },
+    Bytes { data: Arc<[u8]>, name: String },
 }
 
 #[derive(Debug, Clone)]
@@ -42,7 +44,10 @@ impl MediaFile {
     /// 桌面端不调用，但 desktop 单测用它构造 MediaFile，故不能按平台裁掉。
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn from_bytes(data: Vec<u8>, name: String) -> Self {
-        Self::from_source(Source::Bytes { data, name })
+        Self::from_source(Source::Bytes {
+            data: Arc::from(data),
+            name,
+        })
     }
 
     fn from_source(source: Source) -> Self {
@@ -123,11 +128,11 @@ impl MediaFile {
         self.duration
     }
 
-    /// Bytes 源的字节引用；Path 源 None。
+    /// Bytes 源的共享只读切片句柄（O(1) 引用计数克隆，避免探针/转码/预览整份拷贝）。
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub fn bytes(&self) -> Option<&[u8]> {
+    pub fn bytes_arc(&self) -> Option<Arc<[u8]>> {
         match &self.source {
-            Source::Bytes { data, .. } => Some(data),
+            Source::Bytes { data, .. } => Some(Arc::clone(data)),
             Source::Path(_) => None,
         }
     }
@@ -584,5 +589,15 @@ mod tests {
         assert!((no_pts.unwrap() - 0.35).abs() < 1e-9);
 
         assert_eq!(estimate_packet_duration(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn from_bytes_shares_arc_buffer_on_clone() {
+        let a = MediaFile::from_bytes(vec![1, 2, 3, 4], "clip.mp4".into());
+        let b = a.clone();
+        let buf_a = a.bytes_arc().unwrap();
+        let buf_b = b.bytes_arc().unwrap();
+        assert!(Arc::ptr_eq(&buf_a, &buf_b));
+        assert_eq!(buf_a.as_ref(), &[1, 2, 3, 4]);
     }
 }

@@ -144,6 +144,15 @@ fn probing_entries(removed: &[(usize, TaskEntry)]) -> Vec<TaskEntry> {
         .collect()
 }
 
+/// 统计队列当前常驻内存的总字节数（输入 + 已生成输出）。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn queue_memory_bytes(tasks: &[TaskEntry]) -> u64 {
+    tasks.iter().fold(0u64, |acc, e| {
+        acc.saturating_add(e.mirror.input_size)
+            .saturating_add(e.mirror.output_size.unwrap_or(0))
+    })
+}
+
 /// 全部界面状态（signals）。`Signal<T>` 为 Copy，可按值传递。
 #[derive(Clone, Copy)]
 pub struct UiState {
@@ -372,12 +381,7 @@ impl UiState {
             );
             return;
         }
-        let queued = self
-            .tasks
-            .read()
-            .iter()
-            .map(|e| e.mirror.input_size)
-            .sum::<u64>();
+        let queued = queue_memory_bytes(&self.tasks.read());
         if queued.saturating_add(data.len() as u64) > crate::media::MAX_WEB_QUEUE_BYTES as u64 {
             self.push_toast(
                 ToastKind::Warn,
@@ -459,9 +463,9 @@ impl UiState {
                         );
                         return;
                     };
-                    match (t.media_file.display_name(), t.media_file.bytes()) {
-                        (name, Some(bytes)) => (name, bytes.to_vec()),
-                        (name, None) => (name, Vec::new()),
+                    match (t.media_file.display_name(), t.media_file.bytes_arc()) {
+                        (name, Some(bytes)) => (name, bytes),
+                        (name, None) => (name, Arc::from([])),
                     }
                 };
                 let probe = crate::transcoder::web::native_probe(&name, &data).await;
@@ -1022,6 +1026,21 @@ mod tests {
             Some(0),
             "reprobe entry must resolve to its reinserted index"
         );
+    }
+
+    #[test]
+    fn queue_memory_bytes_counts_inputs_and_outputs() {
+        let mut a = TaskEntry::new(MediaFile::from_bytes(vec![1; 100], "a.png".into()));
+        a.mirror.output_size = Some(40);
+        let mut b = TaskEntry::new(MediaFile::from_bytes(vec![2; 200], "b.mp4".into()));
+        b.mirror.output_size = Some(60);
+        let c = TaskEntry::new(MediaFile::from_bytes(vec![3; 50], "c.gif".into()));
+        assert_eq!(super::queue_memory_bytes(&[a, b, c]), 450);
+
+        let mut huge = TaskEntry::new(MediaFile::from_bytes(vec![], "huge.mp4".into()));
+        huge.mirror.input_size = u64::MAX - 10;
+        huge.mirror.output_size = Some(100);
+        assert_eq!(super::queue_memory_bytes(&[huge]), u64::MAX);
     }
 }
 

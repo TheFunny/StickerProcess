@@ -131,10 +131,9 @@ pub fn PreviewModal() -> Element {
                     .transcoder
                     .lock()
                     .ok()
-                    .and_then(|t| t.media_file.bytes().map(|b| b.to_vec()))
-                    .unwrap_or_default();
+                    .and_then(|t| t.media_file.bytes_arc());
                 let mime = input_mime(&key.0);
-                let url = object_url_for(mime, &bytes);
+                let url = object_url_for(mime, bytes.as_deref().unwrap_or(&[]));
                 // 只缓存成功值：失败（空串）不入缓存，下次渲染重试
                 if url.is_empty() {
                     if let Some((_, old)) = slot.take() {
