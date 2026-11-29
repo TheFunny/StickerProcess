@@ -1038,6 +1038,9 @@ if (!window.__stp_keys) {{
     window.__stp_keys = true;
     window.addEventListener('keydown', (e) => {{
         if (e.key === 'Escape') {{
+            if (document.activeElement && document.activeElement.matches('input.num')) {{
+                return;
+            }}
             dioxus.send('escape');
             return;
         }}
@@ -1060,7 +1063,15 @@ if (!window.__stp_keys) {{
         const isMac = navigator.platform.toUpperCase().includes('MAC');
         const mod = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
         if (!mod || e.altKey || e.repeat) return;
-        if (e.key === 'Enter') {{ e.preventDefault(); dioxus.send('run'); }}
+        if (e.key === 'Enter') {{
+            e.preventDefault();
+            if (document.activeElement && document.activeElement.matches('input.num')) {{
+                document.activeElement.blur();
+                setTimeout(() => dioxus.send('run'), 20);
+            }} else {{
+                dioxus.send('run');
+            }}
+        }}
         {open_branch}
     }}, true);
     dioxus.send('ready');
