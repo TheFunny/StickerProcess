@@ -154,6 +154,22 @@ fn sync_preview_allowlist(list: &[TaskEntry]) {
     crate::preview::sync_allowed(paths);
 }
 
+/// 桌面后台探测并发上限：按 CPU 核心数夹在 2..=8，避免批量拖入上百个文件时
+/// 同时打开过多 ffmpeg/IO 解码句柄或打满 tokio blocking pool。
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_concurrency_limit() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(probe_concurrency_limit()))
+}
+
 /// 统计队列当前常驻内存的总字节数（输入 + 已生成输出）。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn queue_memory_bytes(tasks: &[TaskEntry]) -> u64 {
@@ -445,6 +461,19 @@ impl UiState {
         spawn(async move {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                let Ok(permit) = probe_semaphore().acquire().await else {
+                    return;
+                };
+                // 等待并发名额期间任务可能已被删除或离开 Probing，提前让出名额。
+                let still_probing = {
+                    let list = ctx.tasks.read();
+                    Self::entry_index(&list, &entry)
+                        .and_then(|i| list.get(i))
+                        .is_some_and(|e| e.mirror.status == Status::Probing)
+                };
+                if !still_probing {
+                    return;
+                }
                 // 探测在克隆上做、不持 transcoder 锁：挂起的 IO 不会把锁永久占住，
                 // 超时后的 Alert 回写与 Re-run/删除仍可安全在主线程 lock。
                 let file = task_arc
@@ -459,6 +488,7 @@ impl UiState {
                     },
                 )
                 .await;
+                drop(permit);
                 // 扁平化 JoinError 包装（与 runner 同一模式）
                 let result = match awaited {
                     Ok(inner) => inner,
@@ -1088,6 +1118,46 @@ mod tests {
         huge.mirror.input_size = u64::MAX - 10;
         huge.mirror.output_size = Some(100);
         assert_eq!(super::queue_memory_bytes(&[huge]), u64::MAX);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn probe_concurrency_limit_is_clamped() {
+        let limit = super::probe_concurrency_limit();
+        assert!((2..=8).contains(&limit));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn probe_semaphore_bounds_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let sem = Arc::clone(&sem);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire().await.unwrap();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(completed.load(Ordering::SeqCst), 8);
     }
 }
 
