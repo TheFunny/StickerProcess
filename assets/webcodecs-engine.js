@@ -48,11 +48,15 @@
   }
   // 超时兜底：无 H.264 解码器的浏览器里 <video> 不报错而是永久挂起
   // （networkState=2 无事件）；缺它任务会永远卡 Probing。
-  const withTimeout = (promise, ms, msg) =>
-    Promise.race([
+  const withTimeout = (promise, ms, msg) => {
+    let timer;
+    return Promise.race([
       promise,
-      new Promise((_, rej) => setTimeout(() => rej(new Error(msg)), ms)),
-    ]);
+      new Promise((_, rej) => {
+        timer = setTimeout(() => rej(new Error(msg)), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
 
   // 逐帧解码累加时长（μs→s）；image.duration 缺失按 100ms（GIF/APNG 同款）。
   const sumFrameDurations = async (d) => {
@@ -74,15 +78,23 @@
       const ext = extOf(name);
       if (ext === "gif") {
         const d = new ImageDecoder({ data, type: "image/gif" });
-        await d.tracks.ready;
-        return { duration: await sumFrameDurations(d), apng: false };
+        try {
+          await d.tracks.ready;
+          return { duration: await sumFrameDurations(d), apng: false };
+        } finally {
+          d.close?.();
+        }
       }
       if (ext === "png" || ext === "apng") {
         const d = new ImageDecoder({ data, type: "image/png" });
-        await d.tracks.ready;
-        // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
-        if (d.tracks.selectedTrack.frameCount <= 1) return { duration: 0, apng: false };
-        return { duration: await sumFrameDurations(d), apng: true };
+        try {
+          await d.tracks.ready;
+          // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
+          if (d.tracks.selectedTrack.frameCount <= 1) return { duration: 0, apng: false };
+          return { duration: await sumFrameDurations(d), apng: true };
+        } finally {
+          d.close?.();
+        }
       }
       if (ext === "mp4" || ext === "webm") {
         const url = URL.createObjectURL(new Blob([data], { type: ext === "webm" ? "video/webm" : "video/mp4" }));
@@ -142,10 +154,9 @@
   // 缺失路径在静态服务器/Pages 上常被兜底成 HTML 200（本仓库部署就用 404.html
   // 兜 SPA），只看 res.ok 会把缺件报成可用——必须同时看 content-type 与长度。
   window.stickerCompatAssets = async () => {
-    const base = location.href.replace(/\/[^/]*$/, "");
     const reachable = async (file) => {
       try {
-        const res = await fetch(`${base}/${file}`, { method: "HEAD" });
+        const res = await fetch(new URL(file, location.href).href, { method: "HEAD" });
         if (!res.ok) return false;
         const type = res.headers.get("Content-Type") || "";
         const len = Number(res.headers.get("Content-Length")) || 0;
@@ -174,20 +185,28 @@
   async function transcodeImage(data, name, maxW, maxH, onProgress) {
     const mime = MIME_BY_EXT[extOf(name)] || "image/png";
     const decoder = new ImageDecoder({ data, type: mime });
-    await decoder.tracks.ready;
-    const { image } = await decoder.decode({ frameIndex: 0 });
-    const dims = fitDims(image.displayWidth, image.displayHeight, maxW, maxH, false);
-    const c = new OffscreenCanvas(dims.width, dims.height);
-    const ctx = c.getContext("2d");
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(image, 0, 0, dims.width, dims.height);
-    image.close();
-    onProgress(0.9);
-    const blob = await c.convertToBlob({ type: "image/png" });
-    const out = new Uint8Array(await blob.arrayBuffer());
-    onProgress(1);
-    return out;
+    let dims;
+    try {
+      await decoder.tracks.ready;
+      const { image } = await decoder.decode({ frameIndex: 0 });
+      try {
+        dims = fitDims(image.displayWidth, image.displayHeight, maxW, maxH, false);
+        const c = new OffscreenCanvas(dims.width, dims.height);
+        const ctx = c.getContext("2d");
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(image, 0, 0, dims.width, dims.height);
+        onProgress(0.9);
+        const blob = await c.convertToBlob({ type: "image/png" });
+        const out = new Uint8Array(await blob.arrayBuffer());
+        onProgress(1);
+        return out;
+      } finally {
+        image.close();
+      }
+    } finally {
+      decoder.close?.();
+    }
   }
 
   // ---- 视频（仅 MP4）→ VP9 webm（无 alpha；GIF/APNG 归 A 引擎）----
@@ -212,6 +231,21 @@
       );
       const dims = fitDims(v.videoWidth, v.videoHeight, maxW, maxH, true);
       const frameRate = fps > 0 ? fps : 30;
+      const encConfig = {
+        codec: vp9CodecFor(dims.width, dims.height),
+        width: dims.width,
+        height: dims.height,
+        bitrate,
+        framerate: frameRate,
+        latencyMode: "quality",
+        // ponytail: alpha:'keep' 真机不支持；MP4 无透明需求，GIF/APNG 走 A 引擎
+      };
+      if (typeof VideoEncoder.isConfigSupported === "function") {
+        const sup = await VideoEncoder.isConfigSupported(encConfig).catch(() => null);
+        if (sup && !sup.supported) {
+          throw new Error(`VP9 ${encConfig.codec} (${dims.width}x${dims.height}) not supported by browser`);
+        }
+      }
 
       const muxer = new WebMMuxer.Muxer({
         target: new WebMMuxer.ArrayBufferTarget(),
@@ -223,16 +257,17 @@
         output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
         error: (e) => { encodeError = e; },
       });
-      encoder.configure({
-        codec: vp9CodecFor(dims.width, dims.height),
-        width: dims.width, height: dims.height,
-        bitrate, framerate: frameRate,
-        latencyMode: "quality",
-        // ponytail: alpha:'keep' 真机不支持；MP4 无透明需求，GIF/APNG 走 A 引擎
-      });
+      encoder.configure(encConfig);
+
+      const c = new OffscreenCanvas(dims.width, dims.height);
+      const ctx = c.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
 
       let frameNo = 0;
       let lastUs = -1;
+      let nextDueUs = 0;
+      const stepUs = fps > 0 ? 1e6 / fps : 0;
       const durUs = Math.round((v.duration || 0) * 1e6);
       const gop = Math.max(1, Math.round(frameRate * 2));
 
@@ -241,46 +276,86 @@
       const playMs = 30000 + Math.ceil(v.duration || 10) * 20000;
       await withTimeout(
         new Promise((res, rej) => {
-        let settled = false;
-        const fail = (e) => { if (!settled) { settled = true; rej(e); } };
-        abortPlayback = fail;
-        const grab = async (_now, meta) => {
-          if (settled) return;
-          try {
-            if (cancelRequested) return fail(new Error("cancelled"));
-            if (encodeError) return fail(encodeError);
-            const tsUs = Math.round(meta.mediaTime * 1e6);
-            if (tsUs > lastUs) {
-              lastUs = tsUs;
-              const bmp = await createImageBitmap(v);
-              const c = new OffscreenCanvas(dims.width, dims.height);
-              const ctx = c.getContext("2d");
-              ctx.imageSmoothingEnabled = true;
-              ctx.imageSmoothingQuality = "high";
-              ctx.drawImage(bmp, 0, 0, dims.width, dims.height);
-              bmp.close();
-              const vf = new VideoFrame(c, {
-                timestamp: tsUs,
-                duration: Math.round(1e6 / frameRate),
-              });
-              encoder.encode(vf, { keyFrame: frameNo % gop === 0 });
-              vf.close();
-              frameNo++;
-              if (durUs > 0) onProgress(Math.min(tsUs / durUs, 0.99));
+          let settled = false;
+          let ended = false;
+          let inFlight = null;
+          const fail = (e) => { if (!settled) { settled = true; rej(e); } };
+          const maybeResolve = () => {
+            if (!settled && ended && !inFlight) {
+              settled = true;
+              res();
             }
-            v.requestVideoFrameCallback(grab);
-          } catch (e) { fail(e); }
-        };
-        v.onended = () => { if (!settled) { settled = true; res(); } };
-        v.onerror = () => fail(new Error("video playback failed"));
-        v.requestVideoFrameCallback(grab);
-        v.play().catch((e) => fail(e));
+          };
+          abortPlayback = fail;
+          const grab = (_now, meta) => {
+            if (settled || ended) return;
+            inFlight = (async () => {
+              if (cancelRequested) return fail(new Error("cancelled"));
+              if (encodeError) return fail(encodeError);
+              const tsUs = Math.round(meta.mediaTime * 1e6);
+              if (tsUs > lastUs && (fps <= 0 || tsUs >= nextDueUs)) {
+                lastUs = tsUs;
+                if (fps > 0) {
+                  nextDueUs = Math.max(nextDueUs + stepUs, tsUs + 1);
+                }
+                if ((encoder.encodeQueueSize ?? 0) > 8) {
+                  v.pause?.();
+                  while (
+                    !settled &&
+                    !cancelRequested &&
+                    !encodeError &&
+                    (encoder.encodeQueueSize ?? 0) > 4
+                  ) {
+                    await new Promise((r) => setTimeout(r, 10));
+                  }
+                  if (!settled && !cancelRequested && !encodeError && !ended) {
+                    await v.play?.().catch(() => {});
+                  }
+                }
+                if (settled || cancelRequested || encodeError) return;
+                const bmp = await createImageBitmap(v);
+                try {
+                  ctx.clearRect(0, 0, dims.width, dims.height);
+                  ctx.drawImage(bmp, 0, 0, dims.width, dims.height);
+                } finally {
+                  bmp.close();
+                }
+                const vf = new VideoFrame(c, {
+                  timestamp: tsUs,
+                  duration: Math.round(1e6 / frameRate),
+                });
+                encoder.encode(vf, { keyFrame: frameNo % gop === 0 });
+                vf.close();
+                frameNo++;
+                if (durUs > 0) onProgress(Math.min(tsUs / durUs, 0.99));
+              } else if (tsUs > lastUs) {
+                lastUs = tsUs;
+              }
+            })()
+              .catch(fail)
+              .finally(() => {
+                inFlight = null;
+                if (ended) {
+                  maybeResolve();
+                } else if (!settled) {
+                  v.requestVideoFrameCallback(grab);
+                }
+              });
+          };
+          v.onended = () => {
+            ended = true;
+            maybeResolve();
+          };
+          v.onerror = () => fail(new Error("video playback failed"));
+          v.requestVideoFrameCallback(grab);
+          v.play().catch(fail);
         }),
         playMs,
         "mp4 playback stalled (watchdog)"
       );
 
       await encoder.flush();
+      if (encodeError) throw encodeError;
       encoder.close();
       muxer.finalize();
       onProgress(1);
