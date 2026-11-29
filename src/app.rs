@@ -711,7 +711,11 @@ impl UiState {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let settings = self.settings.peek().clone();
-            let output_dir = PathBuf::from(&settings.output_dir);
+            if settings.output_dir.trim().is_empty() {
+                self.push_toast(ToastKind::Error, "Output folder is not set");
+                return;
+            }
+            let output_dir = PathBuf::from(settings.output_dir.trim());
             if !output_dir.exists()
                 && let Err(e) = std::fs::create_dir(&output_dir)
             {

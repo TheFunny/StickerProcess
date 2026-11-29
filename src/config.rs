@@ -141,16 +141,21 @@ impl Settings {
     /// 只看存在性，不碰磁盘写——可写性要真正建文件才知道，见 `output_dir_writable`。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn output_dir_state(&self) -> OutputDirState {
-        if self.output_dir.is_empty() {
+        let trimmed = self.output_dir.trim();
+        if trimmed.is_empty() {
             return OutputDirState::Missing;
         }
-        let path = std::path::Path::new(&self.output_dir);
+        let path = std::path::Path::new(trimmed);
         if path.is_dir() {
             return OutputDirState::Ok;
         }
-        // 父目录在、且路径本身没被别的东西占着 → 开跑时 create_dir 会成功
+        // 父目录在（含当前目录相对路径 parent == ""）、且路径本身没被别的东西占着 → 开跑时 create_dir 会成功
         match path.parent() {
-            Some(parent) if parent.is_dir() && !path.exists() => OutputDirState::WillCreate,
+            Some(parent)
+                if (parent.as_os_str().is_empty() || parent.is_dir()) && !path.exists() =>
+            {
+                OutputDirState::WillCreate
+            }
             _ => OutputDirState::Missing,
         }
     }
@@ -160,7 +165,7 @@ impl Settings {
     /// 副作用的 syscall，**别放进每键一次的渲染路径**：仅失焦与开跑前调用。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn output_dir_writable(&self) -> bool {
-        let dir = std::path::Path::new(&self.output_dir);
+        let dir = std::path::Path::new(self.output_dir.trim());
         if !dir.is_dir() {
             return false;
         }
@@ -517,9 +522,18 @@ mod tests {
             .into_owned();
         assert_eq!(s.output_dir_state(), OutputDirState::Missing);
 
-        // 空串 = 未设置
+        // 空串 / 纯空白 = 未设置
         s.output_dir = String::new();
         assert_eq!(s.output_dir_state(), OutputDirState::Missing);
+        s.output_dir = "   ".into();
+        assert_eq!(s.output_dir_state(), OutputDirState::Missing);
+
+        // 单段相对路径（父目录为 ""）且当前目录不存在同名项 → WillCreate
+        let rel = format!("sp_rel_not_exist_{}", std::process::id());
+        if !std::path::Path::new(&rel).exists() {
+            s.output_dir = rel;
+            assert_eq!(s.output_dir_state(), OutputDirState::WillCreate);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

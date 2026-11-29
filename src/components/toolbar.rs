@@ -91,20 +91,25 @@ pub fn Toolbar() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let extra_btn = rsx! {};
 
-    // 输出目录状态（桌面）：红框与提示文案都从它派生；可写性只在失焦时真写一次
+    // 输出目录状态（桌面）：红框与提示文案都从它派生；可写性按路径缓存，仅失焦时真写一次
     #[cfg(not(target_arch = "wasm32"))]
-    let mut dir_write_ok = use_signal(|| None::<bool>);
+    let mut dir_write_ok = use_signal(|| None::<(String, bool)>);
     // 正在编辑路径时不弹说明行——逐键变化会让提示反复出现/消失，把下面的
     // 任务列表顶来顶去（红框不引起重排，编辑期间保留）。
     #[cfg(not(target_arch = "wasm32"))]
     let mut dir_editing = use_signal(|| false);
     #[cfg(not(target_arch = "wasm32"))]
-    let dir_state = ctx.settings.read().output_dir_state();
+    let (current_dir, dir_state) = {
+        let s = ctx.settings.read();
+        (s.output_dir.clone(), s.output_dir_state())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let write_failed = dir_write_ok().is_some_and(|(p, ok)| p == current_dir && !ok);
     #[cfg(not(target_arch = "wasm32"))]
     let (dir_bad, dir_hint) = match dir_state {
         OutputDirState::Missing => (true, Some(("Folder not found", " danger"))),
         // 存在但是写不进去（只读/ACL）：以前会一路通过校验、跑到写盘才炸
-        OutputDirState::Ok if dir_write_ok() == Some(false) => {
+        OutputDirState::Ok if write_failed => {
             (true, Some(("Folder is not writable", " danger")))
         }
         OutputDirState::WillCreate => (false, Some(("Will be created when you run", ""))),
@@ -142,8 +147,9 @@ pub fn Toolbar() -> Element {
                     onblur: move |_| {
                         dir_editing.set(false);
                         // 真写一个临时文件才算数；有副作用，故只挂失焦而不是每键
-                        let ok = ctx.settings.peek().output_dir_writable();
-                        dir_write_ok.set(Some(ok));
+                        let s = ctx.settings.peek().clone();
+                        let ok = s.output_dir_writable();
+                        dir_write_ok.set(Some((s.output_dir, ok)));
                     },
                 }
                 button {
