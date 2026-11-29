@@ -131,6 +131,16 @@ fn reinsert_removed(list: &mut Vec<TaskEntry>, removed: Vec<(usize, TaskEntry)>)
     }
 }
 
+/// 从待撤销条目中挑出仍处于 `Probing` 状态的任务（删除期间原探测若完成已被丢弃，
+/// 回插后必须重新派发探测，否则任务永驻 Probing、Run 永久不可用）。
+fn probing_entries(removed: &[(usize, TaskEntry)]) -> Vec<TaskEntry> {
+    removed
+        .iter()
+        .filter(|(_, entry)| entry.mirror.status == Status::Probing)
+        .map(|(_, entry)| entry.clone())
+        .collect()
+}
+
 /// 全部界面状态（signals）。`Signal<T>` 为 Copy，可按值传递。
 #[derive(Clone, Copy)]
 pub struct UiState {
@@ -489,11 +499,12 @@ impl UiState {
             return;
         };
         drop(tasks);
-        // Run 已接管该任务（镜像 = Processing）则止步：with_task 会在主线程
-        // 撞 worker 持有的锁（UI 冻结），且无条件写 Pending 会抹掉运行中状态。
-        if matches!(
+        // 仅回写仍处于 Probing 的任务：
+        // - Run 已接管（Processing）时不撞 worker 锁也不抹掉运行状态；
+        // - 并发探测或探测超时后（Pending/Done/Alert）不重复覆盖已有状态。
+        if !matches!(
             ctx.tasks.read().get(index),
-            Some(e) if e.mirror.status == Status::Processing
+            Some(e) if e.mirror.status == Status::Probing
         ) {
             return;
         }
@@ -624,9 +635,19 @@ impl UiState {
             return;
         }
         self.undo.set(None);
+        let to_reprobe = probing_entries(&slot.removed);
         // removed 按原下标升序，逐个回插即还原原序
         self.tasks
             .with_mut(|list| reinsert_removed(list, slot.removed));
+        for entry in to_reprobe {
+            let index = {
+                let list = self.tasks.read();
+                Self::entry_index(&list, &entry)
+            };
+            if let Some(index) = index {
+                self.spawn_probe(index);
+            }
+        }
         // 撤销后这条通知立刻退场（它的定时器随后找不到 id，自然空转）
         self.toasts
             .with_mut(|list| list.retain(|t| t.id != toast_id));
@@ -955,6 +976,29 @@ mod tests {
             vec![(7, TaskEntry::new(MediaFile::new(Path::new("x.mp4"))))],
         );
         assert_eq!(names(&list), ["a.mp4", "x.mp4"]);
+    }
+
+    #[test]
+    fn undo_collects_only_probing_entries_for_reprobe() {
+        let mut removed = vec![
+            (0, TaskEntry::new(MediaFile::new(Path::new("probing.mp4")))),
+            (1, TaskEntry::new(MediaFile::new(Path::new("done.mp4")))),
+            (2, TaskEntry::new(MediaFile::new(Path::new("pending.mp4")))),
+        ];
+        removed[1].1.mirror.status = Status::Done;
+        removed[2].1.mirror.status = Status::Pending;
+
+        let reprobe = super::probing_entries(&removed);
+        assert_eq!(reprobe.len(), 1);
+        assert_eq!(reprobe[0].mirror.input_path, "probing.mp4");
+
+        let mut list = entries(&["keep.mp4"]);
+        reinsert_removed(&mut list, removed);
+        assert_eq!(
+            UiState::entry_index(&list, &reprobe[0]),
+            Some(0),
+            "reprobe entry must resolve to its reinserted index"
+        );
     }
 }
 
