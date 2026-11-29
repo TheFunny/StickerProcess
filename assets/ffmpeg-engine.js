@@ -22,11 +22,25 @@
   let loading = null;
   // 核心下载的中止控制器：取消与总超时都 abort 它，挂起的 fetch 随之 reject。
   let loadAbort = null;
+  // 每次发起加载或取消递增，防止 ff.load() 已处于 await 阶段时 cancel 漏杀迟到的实例。
+  let loadGen = 0;
   // ponytail: 整段下载 300s 总时长上限，不做停滞检测；慢网误杀时再加大或改 reader 停滞计时。
   const CORE_TIMEOUT_MS = 300000;
 
+  function assertFetchOk(res, url) {
+    if (!res.ok) {
+      throw new Error(`failed to fetch ${url}: HTTP ${res.status}`);
+    }
+    const type = res.headers?.get("Content-Type") || "";
+    if (type.includes("text/html")) {
+      throw new Error(`unexpected HTML response for ${url}`);
+    }
+  }
+
   async function toBlobURL(url, mime, signal) {
-    const b = await (await fetch(url, { signal })).blob();
+    const res = await fetch(url, { signal });
+    assertFetchOk(res, url);
+    const b = await res.blob();
     return URL.createObjectURL(new Blob([b], { type: mime }));
   }
 
@@ -34,6 +48,7 @@
   // 无 Content-Length/无 ReadableStream 时退化为整块 blob + 一次 100%。
   async function fetchBlobProgress(url, onProgress, signal) {
     const res = await fetch(url, { signal });
+    assertFetchOk(res, url);
     const total = Number(res.headers.get("Content-Length")) || 0;
     if (!res.body || !total) {
       const b = await res.blob();
@@ -60,33 +75,44 @@
   function loadCore(onCoreProgress) {
     if (ffmpeg) return Promise.resolve(ffmpeg);
     if (!loading) {
+      const gen = ++loadGen;
       const ctl = new AbortController();
       loadAbort = ctl;
       const timer = setTimeout(() => ctl.abort(new Error("core download timed out")), CORE_TIMEOUT_MS);
       const p = (async () => {
-        const base = location.href.replace(/\/[^/]*$/, "");
         const noop = () => {};
         const progress = onCoreProgress || noop;
         const { signal } = ctl;
         const fresh = [];
         try {
           if (!coreUrls) {
-            fresh.push(await toBlobURL(`${base}/ffmpeg-core-st.js`, "text/javascript", signal));
-            fresh.push(await fetchBlobProgress(`${base}/ffmpeg-core-st.wasm`, progress, signal)
+            const coreJsUrl = new URL("ffmpeg-core-st.js", location.href).href;
+            const coreWasmUrl = new URL("ffmpeg-core-st.wasm", location.href).href;
+            fresh.push(await toBlobURL(coreJsUrl, "text/javascript", signal));
+            fresh.push(await fetchBlobProgress(coreWasmUrl, progress, signal)
               .then((b) => URL.createObjectURL(b)));
+            if (gen !== loadGen) {
+              for (const url of fresh) URL.revokeObjectURL(url);
+              throw new Error("cancelled");
+            }
             coreUrls = fresh;
           }
           const ff = new FFmpeg();
           // ST core (no pthreads): no COOP/COEP required.
           await ff.load({ coreURL: coreUrls[0], wasmURL: coreUrls[1] });
+          if (gen !== loadGen) {
+            ff.terminate();
+            throw new Error("cancelled");
+          }
           ffmpeg = ff;
           return ff;
         } catch (error) {
-          // 加载失败视为核心可能损坏：撤销全部 URL 并丢弃缓存，下次从头下。
-          // coreUrls 一旦赋值即包含 fresh，去重后每个 URL 只撤销一次
-          //（wasm 下载中途挂掉时 coreUrls 还是 null，此时才靠 fresh 兜底）。
-          for (const url of coreUrls ?? fresh) URL.revokeObjectURL(url);
-          coreUrls = null;
+          // 若在核心已完整缓存后仅因用户取消中断 ff.load()，保留 coreUrls 供下次复用；
+          // 否则视为核心可能损坏，撤销全部 URL 并丢弃缓存。
+          if (!(gen !== loadGen && coreUrls !== null)) {
+            for (const url of coreUrls ?? fresh) URL.revokeObjectURL(url);
+            coreUrls = null;
+          }
           throw error;
         } finally {
           clearTimeout(timer);
@@ -153,6 +179,7 @@
   };
 
   window.stickerFfmpegCancel = () => {
+    loadGen += 1;
     if (loadAbort) loadAbort.abort(new Error("cancelled"));
     if (ffmpeg) ffmpeg.terminate();
     ffmpeg = null;

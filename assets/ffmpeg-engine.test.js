@@ -150,3 +150,68 @@ test("uses fixed safe virtual FS input names without colliding with out.webm", a
     assert.deepEqual(inst.deleted.slice(-2), [expected, "out.webm"]);
   }
 });
+
+test("rejects HTTP 404 and HTML SPA fallback without creating Blob URLs", async () => {
+  for (const [status, contentType] of [
+    [404, "text/plain"],
+    [200, "text/html; charset=utf-8"],
+  ]) {
+    const s = fakeBrowser();
+    global.fetch = async () => {
+      s.fetches += 1;
+      return new Response("not found", {
+        status,
+        headers: { "Content-Length": "9", "Content-Type": contentType },
+      });
+    };
+    while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await assert.rejects(() => global.stickerFfmpegReady(() => {}));
+    assert.equal(s.objectUrls.length, 0);
+    assert.equal(s.instances.length, 0);
+  }
+});
+
+test("cancel during pending ff.load terminates late worker and keeps cached coreUrls", async () => {
+  const s = fakeBrowser();
+  const requested = [];
+  global.location = { href: "http://localhost/StickerProcess/?x=a/b#/c/d" };
+  global.fetch = async (url) => {
+    requested.push(url);
+    s.fetches += 1;
+    return new Response(new Uint8Array([1]), {
+      status: 200,
+      headers: { "Content-Length": "1", "Content-Type": "application/wasm" },
+    });
+  };
+
+  let resolveFirstLoad;
+  const origLoad = global.FFmpegWASM.FFmpeg.prototype.load;
+  let loadCalls = 0;
+  global.FFmpegWASM.FFmpeg.prototype.load = function (opts) {
+    loadCalls += 1;
+    if (loadCalls === 1) {
+      this.coreURL = opts.coreURL;
+      this.wasmURL = opts.wasmURL;
+      return new Promise((res) => { resolveFirstLoad = res; });
+    }
+    return origLoad.call(this, opts);
+  };
+
+  while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
+  const pending = global.stickerFfmpegReady(() => {});
+  while (!resolveFirstLoad) await new Promise((resolve) => setTimeout(resolve, 2));
+
+  global.stickerFfmpegCancel();
+  resolveFirstLoad();
+  await assert.rejects(() => pending, /cancelled/);
+  assert.equal(s.instances[0].terminated, true, "late-resolving cancelled worker must be terminated");
+  assert.equal(s.revoked.length, 0, "valid coreUrls should remain cached after cancel");
+
+  await global.stickerFfmpegReady(() => {});
+  assert.equal(s.fetches, 2, "must reuse cached coreUrls instead of re-fetching");
+  assert.deepEqual(requested, [
+    "http://localhost/StickerProcess/ffmpeg-core-st.js",
+    "http://localhost/StickerProcess/ffmpeg-core-st.wasm",
+  ]);
+});
