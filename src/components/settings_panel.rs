@@ -167,10 +167,10 @@ pub fn SettingsPanel() -> Element {
             },
             onkeydown: move |evt: Event<KeyboardData>| {
                 if evt.data.key() == dioxus::html::Key::Escape {
-                    ctx.show_settings.set(false);
+                    ctx.close_settings();
                 }
             },
-            onclick: move |_| ctx.show_settings.set(false),
+            onclick: move |_| ctx.close_settings(),
             div {
                 class: "modal modal-settings",
                 onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
@@ -181,7 +181,7 @@ pub fn SettingsPanel() -> Element {
                         class: "btn icon",
                         title: "Close",
                         "aria-label": "Close settings",
-                        onclick: move |_| ctx.show_settings.set(false),
+                        onclick: move |_| ctx.close_settings(),
                         crate::components::icon::IconClose {}
                     }
                 }

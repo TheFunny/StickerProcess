@@ -179,6 +179,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
             div { class: "row-main",
                 span { class: "{status_class}", "{entry.mirror.status.label()}" }
                 button {
+                    id: "task-row-{entry.id}",
                     class: "path row-open",
                     onkeydown: move |evt: Event<KeyboardData>| {
                         let key = evt.data.key();
@@ -187,6 +188,16 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                         {
                             evt.prevent_default();
                             ctx.remove_task(index);
+                        } else if key == dioxus::html::Key::ArrowDown || key == dioxus::html::Key::ArrowUp {
+                            evt.prevent_default();
+                            let delta = if key == dioxus::html::Key::ArrowDown { 1 } else { -1 };
+                            let target = {
+                                let ids: Vec<u64> = ctx.tasks.read().iter().map(|e| e.id).collect();
+                                adjacent_row_id(&ids, index, delta)
+                            };
+                            if let Some(id) = target {
+                                crate::app::focus_element(&format!("task-row-{id}"));
+                            }
                         } else if key == dioxus::html::Key::Enter
                             || matches!(&key, dioxus::html::Key::Character(s) if s.as_str() == " ")
                         {
@@ -313,6 +324,12 @@ fn format_elapsed(ms: u64) -> String {
     }
 }
 
+/// 计算列表上下箭头导航的目标行 id，越界返回 None。
+fn adjacent_row_id(ids: &[u64], current_index: usize, delta: isize) -> Option<u64> {
+    let target = current_index.checked_add_signed(delta)?;
+    ids.get(target).copied()
+}
+
 /// 拆分展示路径为 `(文件名, 可选父目录)`，同时兼容 `/` 与 `\` 分隔符。
 fn split_display_path(path: &str) -> (&str, Option<&str>) {
     match path.rfind(['/', '\\']) {
@@ -333,7 +350,16 @@ fn split_display_path(path: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::split_display_path;
+    use super::{adjacent_row_id, split_display_path};
+
+    #[test]
+    fn adjacent_row_id_handles_bounds() {
+        let ids = [10, 20, 30];
+        assert_eq!(adjacent_row_id(&ids, 0, -1), None);
+        assert_eq!(adjacent_row_id(&ids, 0, 1), Some(20));
+        assert_eq!(adjacent_row_id(&ids, 1, -1), Some(10));
+        assert_eq!(adjacent_row_id(&ids, 2, 1), None);
+    }
 
     #[test]
     fn split_display_path_separates_file_and_parent() {

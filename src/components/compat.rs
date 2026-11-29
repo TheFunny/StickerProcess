@@ -54,10 +54,10 @@ pub fn CompatModal() -> Element {
             },
             onkeydown: move |evt: Event<KeyboardData>| {
                 if evt.data.key() == dioxus::html::Key::Escape {
-                    ctx.show_compat.set(false);
+                    ctx.close_compat();
                 }
             },
-            onclick: move |_| ctx.show_compat.set(false),
+            onclick: move |_| ctx.close_compat(),
             div {
                 class: "modal modal-settings",
                 onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
@@ -67,7 +67,7 @@ pub fn CompatModal() -> Element {
                         class: "btn icon",
                         title: "Close",
                         "aria-label": "Close compatibility report",
-                        onclick: move |_| ctx.show_compat.set(false),
+                        onclick: move |_| ctx.close_compat(),
                         crate::components::icon::IconClose {}
                     }
                 }

@@ -222,6 +222,13 @@ pub struct ActiveTask {
     pub max_retry: u8,
 }
 
+/// 异步安排浏览器焦点回到指定 DOM 元素（关闭弹窗/菜单或上下键导航行时使用）。
+pub fn focus_element(id: &str) {
+    let _ = document::eval(&format!(
+        "requestAnimationFrame(() => document.getElementById('{id}')?.focus())"
+    ));
+}
+
 /// 全部界面状态（signals）。`Signal<T>` 为 Copy，可按值传递。
 #[derive(Clone, Copy)]
 pub struct UiState {
@@ -234,6 +241,8 @@ pub struct UiState {
     pub show_preview: Signal<Option<usize>>,
     /// 兼容性报告弹窗开关。
     pub show_compat: Signal<bool>,
+    /// 工具栏溢出菜单开关（纳入全局 Esc 与快捷键门禁）。
+    pub menu_open: Signal<bool>,
     pub running: Signal<bool>,
     pub overall_progress: Signal<f32>,
     /// [桌面] 有未落盘的设置修改（关窗兜底 flush 据此决定是否补写）。
@@ -779,6 +788,25 @@ impl UiState {
     /// 更新任务系数；已完成任务会自动退回 Pending。
     pub fn set_task_factor(&mut self, index: usize, factor: f64) {
         self.with_task(index, |t| apply_factor_update(t, factor));
+    }
+
+    pub fn close_settings(&mut self) {
+        self.show_settings.set(false);
+        focus_element("settings-btn");
+    }
+
+    pub fn close_compat(&mut self) {
+        self.show_compat.set(false);
+        focus_element("more-btn");
+    }
+
+    pub fn close_preview(&mut self) {
+        let row_id = (*self.show_preview.peek())
+            .and_then(|i| self.tasks.peek().get(i).map(|e| e.id));
+        self.show_preview.set(None);
+        if let Some(id) = row_id {
+            focus_element(&format!("task-row-{id}"));
+        }
     }
 
     /// 移除单个任务（任意状态）。删除一律留撤销槽——误点 ✕ 与按 Delete 同一个口。
@@ -1441,6 +1469,7 @@ pub fn App() -> Element {
         show_settings: use_signal(|| false),
         show_preview: use_signal(|| None),
         show_compat: use_signal(|| false),
+        menu_open: use_signal(|| false),
         running: use_signal(|| false),
         overall_progress: use_signal(|| 0.0f32),
         progress: use_signal(|| None),
@@ -1528,17 +1557,21 @@ pub fn App() -> Element {
                     }
                 };
                 if msg == "escape" {
-                    if ctx.show_settings.cloned() {
-                        ctx.show_settings.set(false);
+                    if ctx.menu_open.cloned() {
+                        ctx.menu_open.set(false);
+                        focus_element("more-btn");
+                    } else if ctx.show_settings.cloned() {
+                        ctx.close_settings();
                     } else if ctx.show_preview.cloned().is_some() {
-                        ctx.show_preview.set(None);
+                        ctx.close_preview();
                     } else if ctx.show_compat.cloned() {
-                        ctx.show_compat.set(false);
+                        ctx.close_compat();
                     }
                     continue;
                 }
-                // 弹窗打开时不代理快捷键（此刻 Run 按钮也是禁用的）
-                if ctx.show_settings.cloned()
+                // 弹窗或菜单打开时不代理快捷键（此刻 Run 按钮或菜单正接管焦点）
+                if ctx.menu_open.cloned()
+                    || ctx.show_settings.cloned()
                     || ctx.show_preview.cloned().is_some()
                     || ctx.show_compat.cloned()
                 {

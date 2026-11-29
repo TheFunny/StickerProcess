@@ -46,7 +46,6 @@ pub fn Toolbar() -> Element {
     let mut ctx = use_context::<UiState>();
     let running = ctx.running.cloned();
     let cancelling = ctx.cancel.cloned();
-    let mut menu_open = use_signal(|| false);
     let theme = ctx.settings.read().theme.clone();
     // 不 clone 任务列表：只读一遍算标志（工具栏会随 tasks 信号重渲染）
     let (has_done, has_failed_or_over, runnable, empty) = {
@@ -86,7 +85,7 @@ pub fn Toolbar() -> Element {
             title: "Download all finished stickers as a ZIP archive",
             disabled: running || !has_done,
             onclick: move |_| {
-                menu_open.set(false);
+                ctx.menu_open.set(false);
                 ctx.download_all();
             },
             "Download All"
@@ -241,6 +240,7 @@ pub fn Toolbar() -> Element {
             }
             div { class: "spacer" }
             button {
+                id: "settings-btn",
                 class: "btn icon",
                 title: "Settings",
                 "aria-label": "Settings",
@@ -275,20 +275,23 @@ pub fn Toolbar() -> Element {
                     class: "btn icon",
                     title: "More actions",
                     "aria-label": "More actions",
-                    "aria-expanded": if menu_open() { "true" } else { "false" },
+                    "aria-expanded": if (ctx.menu_open)() { "true" } else { "false" },
                     "aria-haspopup": "menu",
-                    onclick: move |_| menu_open.set(!menu_open()),
+                    onclick: move |_| {
+                        let open = (ctx.menu_open)();
+                        ctx.menu_open.set(!open);
+                    },
                     crate::components::icon::IconMore {}
                 }
-                if menu_open() {
+                if (ctx.menu_open)() {
                     // 点击外部关闭（透明满屏捕获层）
-                    div { class: "menu-catch", onclick: move |_| menu_open.set(false) }
+                    div { class: "menu-catch", onclick: move |_| ctx.menu_open.set(false) }
                     div {
                         class: "menu",
                         role: "menu",
                         "aria-label": "More actions",
                         tabindex: -1,
-                        // 打开即把焦点移入菜单；Esc 关闭并把焦点还给 ⋯ 按钮（与其它弹窗一致）
+                        // 打开即把焦点移入菜单；Esc / Tab 关闭并把焦点还给 ⋯ 按钮
                         onmounted: move |evt: Event<MountedData>| {
                             spawn(async move {
                                 let _ = evt.data.set_focus(true).await;
@@ -297,8 +300,12 @@ pub fn Toolbar() -> Element {
                         onkeydown: move |evt: Event<KeyboardData>| {
                             let key = evt.data.key();
                             if key == dioxus::html::Key::Escape {
-                                menu_open.set(false);
-                                let _ = document::eval("document.getElementById('more-btn')?.focus()");
+                                ctx.menu_open.set(false);
+                                crate::app::focus_element("more-btn");
+                            } else if key == dioxus::html::Key::Tab {
+                                evt.prevent_default();
+                                ctx.menu_open.set(false);
+                                crate::app::focus_element("more-btn");
                             } else if key == dioxus::html::Key::ArrowDown || key == dioxus::html::Key::ArrowUp {
                                 evt.prevent_default();
                                 let dir: i32 = if key == dioxus::html::Key::ArrowDown { 1 } else { -1 };
@@ -313,7 +320,7 @@ pub fn Toolbar() -> Element {
                             role: "menuitem",
                             disabled: running || !has_failed_or_over,
                             onclick: move |_| {
-                                menu_open.set(false);
+                                ctx.menu_open.set(false);
                                 ctx.retry_failed();
                             },
                             "Retry Failed"
@@ -323,7 +330,7 @@ pub fn Toolbar() -> Element {
                             role: "menuitem",
                             disabled: running || !has_done,
                             onclick: move |_| {
-                                menu_open.set(false);
+                                ctx.menu_open.set(false);
                                 ctx.clear_done();
                             },
                             "Clear Done"
@@ -333,7 +340,7 @@ pub fn Toolbar() -> Element {
                             role: "menuitem",
                             disabled: running || empty,
                             onclick: move |_| {
-                                menu_open.set(false);
+                                ctx.menu_open.set(false);
                                 ctx.clear_all();
                             },
                             "Clear All"
@@ -343,7 +350,7 @@ pub fn Toolbar() -> Element {
                             class: "menu-item",
                             role: "menuitem",
                             onclick: move |_| {
-                                menu_open.set(false);
+                                ctx.menu_open.set(false);
                                 ctx.show_compat.set(true);
                             },
                             "Compatibility Report"
@@ -356,7 +363,7 @@ pub fn Toolbar() -> Element {
                                 role: "menuitemradio",
                                 "aria-checked": if theme == value { "true" } else { "false" },
                                 onclick: move |_| {
-                                    menu_open.set(false);
+                                    ctx.menu_open.set(false);
                                     ctx.update_settings(move |s| s.theme = value.to_string());
                                 },
                                 span { "{label}" }

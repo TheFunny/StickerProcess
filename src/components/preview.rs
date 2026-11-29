@@ -193,7 +193,7 @@ pub fn PreviewModal() -> Element {
             },
             onkeydown: move |evt: Event<KeyboardData>| {
                 match evt.data.key() {
-                    dioxus::html::Key::Escape => ctx.show_preview.set(None),
+                    dioxus::html::Key::Escape => ctx.close_preview(),
                     dioxus::html::Key::ArrowLeft if index > 0 => {
                         evt.prevent_default();
                         ctx.show_preview.set(Some(index - 1));
@@ -205,7 +205,7 @@ pub fn PreviewModal() -> Element {
                     _ => {}
                 }
             },
-            onclick: move |_| ctx.show_preview.set(None),
+            onclick: move |_| ctx.close_preview(),
             div {
                 class: "modal preview-modal",
                 onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
@@ -257,7 +257,7 @@ pub fn PreviewModal() -> Element {
                             class: "btn icon",
                             title: "Close",
                             "aria-label": "Close preview",
-                            onclick: move |_| ctx.show_preview.set(None),
+                            onclick: move |_| ctx.close_preview(),
                             crate::components::icon::IconClose {}
                         }
                     }
