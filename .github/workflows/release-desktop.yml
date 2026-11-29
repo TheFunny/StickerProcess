@@ -103,8 +103,11 @@ jobs:
       - name: Install Rust toolchain (macOS)
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
 
-      - name: Install ffmpeg & pkg-config
-        run: brew install ffmpeg pkg-config
+      - name: Fetch prebuilt ffmpeg static libs
+        run: |
+          bash scripts/fetch-ffmpeg-static-mac.sh
+          echo "FFMPEG_DIR=$GITHUB_WORKSPACE/ffmpeg-dist" >> "$GITHUB_ENV"
+          echo "FFMPEG_STATIC=1" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry (shared)
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
@@ -134,8 +137,13 @@ jobs:
         run: |
           export DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib"
           dx bundle --platform macos --package-types macos --package-types dmg --release
+          otool -L target/dx/StickerProcess/bundle/macos/macos/StickerProcess.app/Contents/MacOS/StickerProcess
+          if otool -L target/dx/StickerProcess/bundle/macos/macos/StickerProcess.app/Contents/MacOS/StickerProcess | grep -E '/opt/homebrew|/usr/local'; then
+            echo "Unexpected non-system dylib dependency!" >&2
+            exit 1
+          fi
           mkdir -p dist
-          cp target/dx/StickerProcess/bundle/macos/*.dmg dist/
+          cp target/dx/StickerProcess/bundle/macos/macos/*.dmg dist/
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

@@ -14,7 +14,7 @@
 - **网页版**：<https://thefunny.github.io/StickerProcess/>
 - **桌面版**：<https://github.com/TheFunny/StickerProcess/releases/latest>
   - Windows：`*-setup-webview.exe`（含 WebView2 离线安装器，Win10/11 通用）、`*-setup-no-webview.exe`（需系统已装 WebView2，Win11 自带）、`*-portable.exe`（免安装便携版）
-  - macOS：`*.dmg`（Apple Silicon；若系统提示"已损坏/无法验证"，可执行 `xattr -cr /Applications/StickerProcess.app` 后打开；当前构建需本机通过 Homebrew 安装 `ffmpeg`）
+  - macOS：`*.dmg`（Apple Silicon，内置静态 libav 零外部依赖；若系统提示"已损坏/无法验证"，可执行 `xattr -cr /Applications/StickerProcess.app` 后打开）
 
 ## 使用
 
@@ -41,15 +41,17 @@ cargo build --release                        # 发布构建（自包含 exe，�
 ### 桌面端（macOS）
 
 ```bash
-brew install ffmpeg pkg-config               # 安装 ffmpeg 与 pkg-config
-cargo run                                    # 开发运行（未装 pkg-config 时可传 FFMPEG_DIR=/opt/homebrew/opt/ffmpeg）
+bash scripts/fetch-ffmpeg-static-mac.sh      # 获取预构建静态 ffmpeg 到 ffmpeg-dist/（arm64）
+export FFMPEG_DIR="$PWD/ffmpeg-dist"
+export FFMPEG_STATIC=1
+cargo run                                    # 开发运行
 cargo test                                   # 单元测试
 # 打包 .app 与 .dmg（DYLD_FALLBACK_LIBRARY_PATH 用于解决 rust-objcopy 查找 libLLVM.dylib）：
 DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib" \
   dx bundle --platform macos --package-types macos --package-types dmg --release
 ```
 
-> macOS 下配置文件位于 `~/Library/Application Support/StickerProcess/settings.toml`，默认输出目录为 `~/Downloads/StickerProcess`；Sidecar 会自动探测 `PATH` 及 `/opt/homebrew/bin/ffmpeg`、`/usr/local/bin/ffmpeg`。
+> 本地开发也可改用 Homebrew 共享库（`brew install ffmpeg pkg-config`，不设 `FFMPEG_STATIC`）。macOS 下配置文件位于 `~/Library/Application Support/StickerProcess/settings.toml`，默认输出目录为 `~/Downloads/StickerProcess`；Sidecar 会自动探测 `PATH` 及 `/opt/homebrew/bin/ffmpeg`、`/usr/local/bin/ffmpeg`，未安装时自动回退内置 `In-process (libav)`。
 
 ### 网页端（WASM）
 

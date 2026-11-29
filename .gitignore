@@ -17,3 +17,4 @@
 # tarball 落在仓库根，正常路径会删掉——万一被中断别误提交）
 /ffmpeg-dist/
 /ffmpeg-static-x64-win.tar.xz
+/ffmpeg-static-*-mac.tar.xz

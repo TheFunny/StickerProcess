@@ -34,23 +34,12 @@ fn configure_macos() {
     }
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
 
-    // 静态 libvpx（如存在于 FFMPEG_DIR/lib）及系统库 / Apple frameworks
+    // 静态 libvpx（如存在于 FFMPEG_DIR/lib）及系统压缩/编码转换库
     if lib_dir.join("libvpx.a").is_file() {
         println!("cargo:rustc-link-lib=static=vpx");
     }
     for lib in ["iconv", "z", "bz2"] {
         println!("cargo:rustc-link-lib={lib}");
-    }
-    for fw in [
-        "VideoToolbox",
-        "AudioToolbox",
-        "CoreMedia",
-        "CoreVideo",
-        "CoreFoundation",
-        "CoreServices",
-        "Security",
-    ] {
-        println!("cargo:rustc-link-lib=framework={fw}");
     }
 }
 
