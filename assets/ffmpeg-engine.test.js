@@ -14,6 +14,7 @@ function fakeBrowser({ loadFails = 0 } = {}) {
       this.terminated = false;
       this.coreURL = null;
       this.wasmURL = null;
+      this.deleted = [];
       state.instances.push(this);
     }
     async load({ coreURL, wasmURL }) {
@@ -34,7 +35,7 @@ function fakeBrowser({ loadFails = 0 } = {}) {
     async readFile() { return new Uint8Array([1]); }
     on() {}
     off() {}
-    async deleteFile() {}
+    async deleteFile(name) { this.deleted.push(name); }
     terminate() { this.terminated = true; }
   }
 
@@ -120,4 +121,32 @@ test("a failed core load revokes both Blob URLs and re-downloads next time", asy
   assert.equal(s.fetches, 4, "recovery must re-download the discarded core");
   assert.equal(s.objectUrls.length, 4);
   assert.equal(s.instances.length, 2);
+});
+
+test("uses fixed safe virtual FS input names without colliding with out.webm", async () => {
+  const s = fakeBrowser();
+  while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
+
+  for (const [raw, expected] of [
+    ["out.webm", "in.webm"],
+    ["-flag.gif", "in.gif"],
+    ["clip:1.apng", "in.apng"],
+  ]) {
+    await global.stickerFfmpegTranscode(
+      new Uint8Array([1]).buffer,
+      raw,
+      1000,
+      0,
+      "yuva420p",
+      "",
+      "",
+      () => {},
+    );
+    const inst = s.instances[0];
+    assert.equal(inst.written, expected);
+    const idx = inst.lastArgs.indexOf("-i");
+    assert.notEqual(idx, -1);
+    assert.equal(inst.lastArgs[idx + 1], expected);
+    assert.deepEqual(inst.deleted.slice(-2), [expected, "out.webm"]);
+  }
 });

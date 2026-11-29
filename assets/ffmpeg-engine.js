@@ -101,11 +101,18 @@
 
   window.stickerFfmpegReady = async (onCoreProgress) => { await loadCore(onCoreProgress); return true; };
 
+  function safeInputName(name) {
+    const m = /\.([a-z0-9]+)$/i.exec(name || "");
+    const ext = m ? m[1].toLowerCase() : "bin";
+    return `in.${ext}`;
+  }
+
   window.stickerFfmpegTranscode = async (data, name, bitrate, fps, pixFmt, decoder, vf, onProgress) => {
     const ff = await loadCore();
+    const inName = safeInputName(name);
     // wasm 传入的 data 背靠 wasm 内存，不可 detach——ffmpeg.wasm writeFile 要
     // transfer 所有权，必须先拷到独立 ArrayBuffer
-    await ff.writeFile(name, new Uint8Array(data).slice());
+    await ff.writeFile(inName, new Uint8Array(data).slice());
     // 单例跨任务复用：exec 结束必须 off，否则监听器随任务数累积，
     // 旧任务的 onProgress 持续向已完行发幽灵进度。
     const handler = ({ progress }) => onProgress(Math.min(progress, 1));
@@ -117,7 +124,7 @@
     // 输入侧解码器（webm VP9 alpha 需 libvpx-vp9）须在 -i 之前；"" = 默认解码。
     const args = [
       ...(decoder ? ["-c:v", decoder] : []),
-      "-i", name,
+      "-i", inName,
       ...(vf ? ["-vf", vf] : []),
     ];
     if (fps > 0) args.push("-r", String(fps));
@@ -139,7 +146,7 @@
       out = await ff.readFile("out.webm");
     } finally {
       ff.off("progress", handler);
-      await ff.deleteFile(name).catch(() => {});
+      await ff.deleteFile(inName).catch(() => {});
       await ff.deleteFile("out.webm").catch(() => {});
     }
     return out;
