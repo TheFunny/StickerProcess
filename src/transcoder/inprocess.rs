@@ -140,18 +140,11 @@ impl Transcoder {
                 tb
             }
         };
-        let (in_pix, in_w, in_h) = (decoder.format(), decoder.width(), decoder.height());
         let mut sar = decoder.aspect_ratio();
         if sar.numerator() == 0 {
             sar = Rational(1, 1);
         }
-
-        // 强制 fps 与 sidecar `-r` 语义对齐：fps 滤镜复制/丢帧到目标 CFR
-        // （置于 scale 之后，保留 alpha 通道）；未强制时沿用源流帧率仅作元数据。
-        let scale = scale_filter(self.target_width, self.target_height);
-        let spec = video_filter_spec(scale.as_deref(), self.target_fps);
-        let mut graph = build_graph(in_w, in_h, in_pix, in_tb, sar, out_pix, spec.as_deref())?;
-        let filter_out_tb = sink_time_base(&mut graph, in_tb);
+        let stream_orient = stream_orientation(&istream);
 
         // 编码器（open 推迟到首帧：宽高以滤镜输出为准；setter 都在 Video 包装上）
         let codec = ffmpeg::codec::encoder::find_by_name("libvpx-vp9")
@@ -192,6 +185,10 @@ impl Transcoder {
         let mut last_pts: Option<i64> = None;
         let mut decoded_frames = 0u64;
         let mut enc: Option<ffmpeg::codec::encoder::video::Encoder> = None;
+        let mut graph_state: Option<(ffmpeg::filter::Graph, Rational, Orientation)> = None;
+        let (target_w, target_h, target_fps) =
+            (self.target_width, self.target_height, self.target_fps);
+        let fallback_dims = (decoder.width(), decoder.height(), decoder.format());
 
         // 收编码器包并写盘（enc 已 open）
         macro_rules! write_packets {
@@ -215,17 +212,24 @@ impl Transcoder {
 
         // 拉滤镜输出直到 EAGAIN/Eof，逐帧送编码器（首帧处 open + write_header）
         macro_rules! drain_filter {
-            () => {
+            () => {{
+                let (graph, filter_out_tb, orient) = graph_state.as_mut().unwrap();
                 loop {
                     if self.cancel_flag.load(Ordering::Relaxed) {
                         return Err(TranscodeError::Cancelled);
                     }
-                    match sink_frame(&mut graph, &mut oframe) {
+                    match sink_frame(graph, &mut oframe) {
                         Ok(()) => {
+                            let oriented = if orient.is_identity() {
+                                None
+                            } else {
+                                Some(transform_video_frame(&oframe, *orient))
+                            };
+                            let frame_ref = oriented.as_ref().unwrap_or(&oframe);
                             if enc.is_none() {
                                 let mut enc_video = enc_video_opt.take().unwrap();
-                                enc_video.set_width(oframe.width());
-                                enc_video.set_height(oframe.height());
+                                enc_video.set_width(frame_ref.width());
+                                enc_video.set_height(frame_ref.height());
                                 enc_video.set_format(out_pix);
                                 if let Some(fps) = fps {
                                     enc_video.set_frame_rate(Some(fps));
@@ -250,12 +254,21 @@ impl Transcoder {
                             // VFR/异常源可能出现 pts=None 或非单调的帧；libvpx
                             // 拿到 NOPTS/回退时间戳会产生损坏输出。统一走
                             // next_pts：重缩放并钳位为 last+1ms，保证严格递增。
-                            let pts = next_pts(last_pts, oframe.pts(), filter_out_tb, OUT_TB);
+                            let pts = next_pts(last_pts, oframe.pts(), *filter_out_tb, OUT_TB);
                             last_pts = Some(pts);
-                            oframe.set_pts(Some(pts));
-                            // 解码器（apng/png）把每帧标成 I 帧，libvpx 见 I 即强制关键帧，
-                            // 整段全 K 帧 → 体积膨胀约 18×。CLI 在编码前同样清为 NONE。
-                            oframe.set_kind(ffmpeg::util::picture::Type::None);
+                            let send_owned;
+                            let send_ref = if let Some(mut f) = oriented {
+                                f.set_pts(Some(pts));
+                                f.set_kind(ffmpeg::util::picture::Type::None);
+                                send_owned = f;
+                                &send_owned
+                            } else {
+                                oframe.set_pts(Some(pts));
+                                // 解码器（apng/png）把每帧标成 I 帧，libvpx 见 I 即强制关键帧，
+                                // 整段全 K 帧 → 体积膨胀约 18×。CLI 在编码前同样清为 NONE。
+                                oframe.set_kind(ffmpeg::util::picture::Type::None);
+                                &oframe
+                            };
                             if duration > 0.0 {
                                 let seconds = pts as f64 * OUT_TB.numerator() as f64
                                     / OUT_TB.denominator() as f64;
@@ -263,7 +276,7 @@ impl Transcoder {
                             }
                             let encoder = enc.as_mut().unwrap();
                             encoder
-                                .send_frame(&oframe)
+                                .send_frame(send_ref)
                                 .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
                             write_packets!(encoder);
                         }
@@ -272,7 +285,46 @@ impl Transcoder {
                         Err(e) => return Err(TranscodeError::Filter(e.to_string())),
                     }
                 }
-            };
+            }};
+        }
+
+        macro_rules! push_decoded {
+            () => {{
+                if graph_state.is_none() {
+                    let orient = frame_orientation(&iframe)
+                        .or(stream_orient)
+                        .unwrap_or(Orientation::IDENTITY);
+                    let (sw, sh) = if orient.swaps_axes {
+                        (target_h, target_w)
+                    } else {
+                        (target_w, target_h)
+                    };
+                    let scale = scale_filter(sw, sh);
+                    let spec = video_filter_spec(scale.as_deref(), target_fps);
+                    let in_w = if iframe.width() > 0 {
+                        iframe.width()
+                    } else {
+                        fallback_dims.0
+                    };
+                    let in_h = if iframe.height() > 0 {
+                        iframe.height()
+                    } else {
+                        fallback_dims.1
+                    };
+                    let in_pix = if iframe.format() != Pixel::None {
+                        iframe.format()
+                    } else {
+                        fallback_dims.2
+                    };
+                    let mut graph =
+                        build_graph(in_w, in_h, in_pix, in_tb, sar, out_pix, spec.as_deref())?;
+                    let filter_out_tb = sink_time_base(&mut graph, in_tb);
+                    graph_state = Some((graph, filter_out_tb, orient));
+                }
+                let (graph, _, _) = graph_state.as_mut().unwrap();
+                push_frame(graph, &iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+                drain_filter!();
+            }};
         }
 
         for res in ictx.packets() {
@@ -291,9 +343,7 @@ impl Transcoder {
                 match decoder.receive_frame(&mut iframe) {
                     Ok(()) => {
                         decoded_frames += 1;
-                        push_frame(&mut graph, &iframe)
-                            .map_err(|e| TranscodeError::Filter(e.to_string()))?;
-                        drain_filter!();
+                        push_decoded!();
                     }
                     Err(ffmpeg::Error::Eof) => break,
                     Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
@@ -310,9 +360,7 @@ impl Transcoder {
             match decoder.receive_frame(&mut iframe) {
                 Ok(()) => {
                     decoded_frames += 1;
-                    push_frame(&mut graph, &iframe)
-                        .map_err(|e| TranscodeError::Filter(e.to_string()))?;
-                    drain_filter!();
+                    push_decoded!();
                 }
                 Err(ffmpeg::Error::Eof) => break,
                 // EAGAIN 在 drain 阶段等于"暂时没帧"：已无输入可喂，continue 会
@@ -324,7 +372,8 @@ impl Transcoder {
         if decoded_frames == 0 {
             return Err(TranscodeError::Decoder("no frame decoded".into()));
         }
-        push_flush(&mut graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+        push_flush(&mut graph_state.as_mut().unwrap().0)
+            .map_err(|e| TranscodeError::Filter(e.to_string()))?;
         drain_filter!();
         if enc.is_none() {
             return Err(TranscodeError::Decoder("no filtered frame".into()));
@@ -365,26 +414,15 @@ impl Transcoder {
                 tb
             }
         };
-        let (in_pix, in_w, in_h) = (decoder.format(), decoder.width(), decoder.height());
         let mut sar = decoder.aspect_ratio();
         if sar.numerator() == 0 {
             sar = Rational(1, 1);
         }
-        let scale = scale_filter(self.target_width, self.target_height);
-        let mut graph = build_graph(
-            in_w,
-            in_h,
-            in_pix,
-            in_tb,
-            sar,
-            Pixel::RGBA,
-            scale.as_deref(),
-        )?;
+        let stream_orient = stream_orientation(&istream);
 
         let mut iframe = VideoFrame::empty();
         let mut oframe = VideoFrame::empty();
-        // 首个解码帧入滤镜：每 packet 单次 receive——EAGAIN 就是"喂下一个包"，
-        // 本就不需要内层循环（旧 loop{match} 触发 clippy never_loop）
+        // 先解码首帧再建滤镜图：EXIF / 容器旋转与实际像素格式可能在首帧才确定
         let mut got = false;
         for res in ictx.packets() {
             let (stream, ipacket) = res.map_err(|e| TranscodeError::Decoder(e.to_string()))?;
@@ -399,8 +437,6 @@ impl Transcoder {
                 .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
             match decoder.receive_frame(&mut iframe) {
                 Ok(()) => {
-                    push_frame(&mut graph, &iframe)
-                        .map_err(|e| TranscodeError::Filter(e.to_string()))?;
                     got = true;
                     break;
                 }
@@ -410,8 +446,54 @@ impl Transcoder {
             }
         }
         if !got {
+            decoder
+                .send_eof()
+                .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
+            match decoder.receive_frame(&mut iframe) {
+                Ok(()) => got = true,
+                Err(ffmpeg::Error::Eof) => {}
+                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
+                Err(e) => return Err(TranscodeError::Decoder(e.to_string())),
+            }
+        }
+        if !got {
             return Err(TranscodeError::Decoder("no frame decoded".into()));
         }
+
+        let orient = frame_orientation(&iframe)
+            .or(stream_orient)
+            .unwrap_or(Orientation::IDENTITY);
+        let (sw, sh) = if orient.swaps_axes {
+            (self.target_height, self.target_width)
+        } else {
+            (self.target_width, self.target_height)
+        };
+        let scale = scale_filter(sw, sh);
+        let in_w = if iframe.width() > 0 {
+            iframe.width()
+        } else {
+            decoder.width()
+        };
+        let in_h = if iframe.height() > 0 {
+            iframe.height()
+        } else {
+            decoder.height()
+        };
+        let in_pix = if iframe.format() != Pixel::None {
+            iframe.format()
+        } else {
+            decoder.format()
+        };
+        let mut graph = build_graph(
+            in_w,
+            in_h,
+            in_pix,
+            in_tb,
+            sar,
+            Pixel::RGBA,
+            scale.as_deref(),
+        )?;
+        push_frame(&mut graph, &iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
 
         // 滤镜 flush 后取输出帧（静态图单帧）
         push_flush(&mut graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
@@ -425,6 +507,11 @@ impl Transcoder {
             }
         }
         let out_frame = out_frame.ok_or(TranscodeError::Filter("no filtered frame".into()))?;
+        let out_frame = if orient.is_identity() {
+            out_frame
+        } else {
+            transform_video_frame(&out_frame, orient)
+        };
         // png 编码进内存（PNG 裸流即文件格式，无需 muxer；alpha 对不透明源无害）
         let codec = ffmpeg::codec::encoder::find_by_name("png")
             .ok_or(TranscodeError::EncoderNotFound("png"))?;
@@ -575,6 +662,137 @@ fn sink_time_base(graph: &mut ffmpeg::filter::Graph, fallback: Rational) -> Rati
     } else {
         fallback
     }
+}
+
+/// 由 display matrix 推导的轴向旋转/镜像方向（仅支持 90° 倍数与翻转）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Orientation {
+    swaps_axes: bool,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+impl Orientation {
+    const IDENTITY: Self = Self {
+        swaps_axes: false,
+        flip_x: false,
+        flip_y: false,
+    };
+
+    fn is_identity(self) -> bool {
+        !self.swaps_axes && !self.flip_x && !self.flip_y
+    }
+
+    /// 解析 FFmpeg `AV_PKT_DATA_DISPLAYMATRIX` / `AV_FRAME_DATA_DISPLAYMATRIX`（3×3 定点矩阵）。
+    /// `p' = a*p + c*q`, `q' = b*p + d*q`。
+    fn from_display_matrix(m: &[i32; 9]) -> Self {
+        let (a, b, c, d) = (i64::from(m[0]), i64::from(m[1]), i64::from(m[3]), i64::from(m[4]));
+        if a.abs() >= b.abs() && d.abs() >= c.abs() && a != 0 && d != 0 {
+            Self {
+                swaps_axes: false,
+                flip_x: a < 0,
+                flip_y: d < 0,
+            }
+        } else if b.abs() > a.abs() && c.abs() > d.abs() && b != 0 && c != 0 {
+            Self {
+                swaps_axes: true,
+                flip_x: c < 0,
+                flip_y: b < 0,
+            }
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    fn map_point(self, x: usize, y: usize, w: usize, h: usize) -> (usize, usize) {
+        if self.swaps_axes {
+            let dx = if self.flip_x { h - 1 - y } else { y };
+            let dy = if self.flip_y { w - 1 - x } else { x };
+            (dx, dy)
+        } else {
+            let dx = if self.flip_x { w - 1 - x } else { x };
+            let dy = if self.flip_y { h - 1 - y } else { y };
+            (dx, dy)
+        }
+    }
+}
+
+fn decode_display_matrix(bytes: &[u8]) -> Option<[i32; 9]> {
+    if bytes.len() < 36 {
+        return None;
+    }
+    let mut matrix = [0i32; 9];
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (slot, chunk) in matrix.iter_mut().zip(chunks) {
+        *slot = i32::from_ne_bytes(*chunk);
+    }
+    Some(matrix)
+}
+
+fn stream_orientation(stream: &ffmpeg::Stream) -> Option<Orientation> {
+    let params = stream.parameters();
+    let raw = unsafe { &*params.as_ptr() };
+    let sd = unsafe {
+        ffmpeg::ffi::av_packet_side_data_get(
+            raw.coded_side_data,
+            raw.nb_coded_side_data,
+            ffmpeg::ffi::AVPacketSideDataType::DISPLAYMATRIX,
+        )
+    };
+    if sd.is_null() {
+        return None;
+    }
+    let bytes = unsafe {
+        let sd_ref = &*sd;
+        if sd_ref.data.is_null() || sd_ref.size < 36 {
+            return None;
+        }
+        std::slice::from_raw_parts(sd_ref.data, 36)
+    };
+    decode_display_matrix(bytes).map(|m| Orientation::from_display_matrix(&m))
+}
+
+fn frame_orientation(frame: &VideoFrame) -> Option<Orientation> {
+    let sd = frame.side_data(ffmpeg::frame::side_data::Type::DisplayMatrix)?;
+    decode_display_matrix(sd.data()).map(|m| Orientation::from_display_matrix(&m))
+}
+
+/// 按 `orient` 在纯 Rust 中旋转/翻转各平面像素（静态 libavfilter 未编入 transpose/flip）。
+fn transform_video_frame(src: &VideoFrame, orient: Orientation) -> VideoFrame {
+    let (dst_w, dst_h) = if orient.swaps_axes {
+        (src.height(), src.width())
+    } else {
+        (src.width(), src.height())
+    };
+    let mut dst = VideoFrame::new(src.format(), dst_w, dst_h);
+    dst.set_pts(src.pts());
+    dst.set_color_space(src.color_space());
+    dst.set_color_range(src.color_range());
+    dst.set_color_primaries(src.color_primaries());
+    dst.set_color_transfer_characteristic(src.color_transfer_characteristic());
+
+    let bpp = match src.format() {
+        Pixel::RGBA => 4usize,
+        Pixel::YUV420P10LE => 2usize,
+        _ => 1usize,
+    };
+    for p in 0..src.planes() {
+        let pw = src.plane_width(p) as usize;
+        let ph = src.plane_height(p) as usize;
+        let src_stride = src.stride(p);
+        let dst_stride = dst.stride(p);
+        let src_data = src.data(p);
+        let dst_data = dst.data_mut(p);
+        for y in 0..ph {
+            for x in 0..pw {
+                let (dx, dy) = orient.map_point(x, y, pw, ph);
+                let s_off = y * src_stride + x * bpp;
+                let d_off = dy * dst_stride + dx * bpp;
+                dst_data[d_off..d_off + bpp].copy_from_slice(&src_data[s_off..s_off + bpp]);
+            }
+        }
+    }
+    dst
 }
 
 /// 编码器 open 失败映射：EncoderNotFound 单列（本机无 libvpx 时显式报错，
@@ -806,6 +1024,84 @@ mod tests {
         );
 
         let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
+    }
+
+    #[test]
+    fn orientation_parses_display_matrix_rotations_and_flips() {
+        let mut m = [0i32; 9];
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 0.0) };
+        assert_eq!(Orientation::from_display_matrix(&m), Orientation::IDENTITY);
+
+        // 90 deg CW: top-left (0,0) -> (h-1, 0)
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 90.0) };
+        let cw90 = Orientation::from_display_matrix(&m);
+        assert!(cw90.swaps_axes);
+        assert_eq!(cw90.map_point(0, 0, 4, 2), (1, 0));
+        assert_eq!(cw90.map_point(3, 0, 4, 2), (1, 3));
+        assert_eq!(cw90.map_point(0, 1, 4, 2), (0, 0));
+
+        // -90 deg (270 CW / 90 CCW): top-left (0,0) -> (0, w-1)
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), -90.0) };
+        let ccw90 = Orientation::from_display_matrix(&m);
+        assert!(ccw90.swaps_axes);
+        assert_eq!(ccw90.map_point(0, 0, 4, 2), (0, 3));
+        assert_eq!(ccw90.map_point(3, 0, 4, 2), (0, 0));
+
+        // 180 deg
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 180.0) };
+        let rot180 = Orientation::from_display_matrix(&m);
+        assert!(!rot180.swaps_axes);
+        assert_eq!(rot180.map_point(0, 0, 4, 2), (3, 1));
+
+        // horizontal flip
+        unsafe {
+            ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 0.0);
+            ffmpeg::ffi::av_display_matrix_flip(m.as_mut_ptr(), 1, 0);
+        }
+        let hflip = Orientation::from_display_matrix(&m);
+        assert_eq!(
+            hflip,
+            Orientation {
+                swaps_axes: false,
+                flip_x: true,
+                flip_y: false
+            }
+        );
+        assert_eq!(hflip.map_point(0, 1, 4, 2), (3, 1));
+    }
+
+    #[test]
+    fn transform_video_frame_rotates_rgba_and_10bit_yuv() {
+        // RGBA 4x2 -> 2x4 on 90 CW
+        let mut rgba = VideoFrame::new(Pixel::RGBA, 4, 2);
+        let stride = rgba.stride(0);
+        {
+            let data = rgba.data_mut(0);
+            data[0..4].copy_from_slice(&[10, 20, 30, 40]); // (0, 0)
+            data[stride + 3 * 4..stride + 3 * 4 + 4].copy_from_slice(&[50, 60, 70, 80]); // (3, 1)
+        }
+        let mut m = [0i32; 9];
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 90.0) };
+        let cw90 = Orientation::from_display_matrix(&m);
+        let out_rgba = transform_video_frame(&rgba, cw90);
+        assert_eq!((out_rgba.width(), out_rgba.height()), (2, 4));
+        let o_stride = out_rgba.stride(0);
+        let o_data = out_rgba.data(0);
+        // (0,0) -> (1,0), (3,1) -> (0,3)
+        assert_eq!(&o_data[4..8], &[10, 20, 30, 40]);
+        assert_eq!(&o_data[3 * o_stride..3 * o_stride + 4], &[50, 60, 70, 80]);
+
+        // YUV420P10LE 4x2 -> 2x4 on 90 CW (2 bytes per sample)
+        let mut yuv = VideoFrame::new(Pixel::YUV420P10LE, 4, 2);
+        let y_stride = yuv.stride(0);
+        yuv.data_mut(0)[0..2].copy_from_slice(&0x0311u16.to_ne_bytes());
+        yuv.data_mut(0)[y_stride..y_stride + 2].copy_from_slice(&0x0222u16.to_ne_bytes());
+        let out_yuv = transform_video_frame(&yuv, cw90);
+        assert_eq!((out_yuv.width(), out_yuv.height()), (2, 4));
+        let oy = out_yuv.data(0);
+        // (0,0) -> (1,0), (0,1) -> (0,0)
+        assert_eq!(&oy[2..4], &0x0311u16.to_ne_bytes());
+        assert_eq!(&oy[0..2], &0x0222u16.to_ne_bytes());
     }
 
     /// Force FPS 双引擎帧数对齐：sidecar `-r` 与 inprocess `fps` 滤镜应产出
