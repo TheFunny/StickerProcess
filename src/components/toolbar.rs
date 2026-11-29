@@ -74,12 +74,13 @@ pub fn Toolbar() -> Element {
         format!("Transcode every task that is not done yet ({run_shortcut})")
     };
 
-    // web：产物驻内存，一键顺序下载全部 Done（400ms 间隔防浏览器多文件拦截）
+    // web：产物驻内存，一键打包全部 Done 为单个 ZIP 下载
     #[cfg(target_arch = "wasm32")]
     let extra_btn = rsx! {
         button {
             class: "menu-item",
             role: "menuitem",
+            title: "Download all finished stickers as a ZIP archive",
             disabled: running || !has_done,
             onclick: move |_| {
                 menu_open.set(false);

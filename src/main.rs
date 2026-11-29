@@ -13,6 +13,7 @@ mod media;
 mod runner;
 mod timers;
 mod transcoder;
+mod zip;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod preview; // wry 自定义协议，桌面专属

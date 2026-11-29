@@ -533,54 +533,72 @@ impl UiState {
         }
     }
 
-    /// 一键下载全部 Done 任务的产物（web：字节驻内存，顺序触发浏览器下载，
-    /// 400ms 间隔防多文件拦截）。只预收集 Arc+文件名（O(1)/项），字节在循环内
-    /// 逐个锁取——先全量克隆再下载是 N×512KB 的双份峰值（产物本就驻内存）。
+    /// 一键下载全部 Done 任务的产物（web：纯 Rust Store-mode 打包成单个 `.zip`
+    /// 同步触发一次浏览器下载——保留点击手势、避免多文件拦截，且无需逐份克隆输出字节）。
     #[cfg(target_arch = "wasm32")]
     pub fn download_all(&mut self) {
-        let items: Vec<(
-            std::sync::Arc<std::sync::Mutex<crate::transcoder::Transcoder>>,
-            String,
-        )> = self
-            .tasks
-            .cloned()
-            .iter()
-            .filter(|e| e.mirror.status == Status::Done)
-            .map(|e| {
-                let name = e
+        let mut builder = crate::zip::ZipBuilder::new();
+        let mut missing = 0usize;
+        let mut bundle_err = None;
+        {
+            let tasks = self.tasks.read();
+            for entry in tasks.iter().filter(|e| e.mirror.status == Status::Done) {
+                let name = entry
                     .mirror
                     .output_file_name
-                    .clone()
-                    .unwrap_or_else(|| "sticker.webm".into());
-                (std::sync::Arc::clone(&e.transcoder), name)
-            })
-            .collect();
-        let mut ctx = *self;
-        spawn(async move {
-            let mut failed = 0usize;
-            for (transcoder, name) in items {
-                // 锁内克隆单项字节、下载完立即释放，不跨 await 持锁（wasm 单线程）
-                let ok = {
-                    let bytes = transcoder.lock().ok().and_then(|t| t.output_bytes.clone());
-                    bytes
-                        .as_deref()
-                        .is_some_and(|b| crate::transcoder::web::sticker_download(b, &name).is_ok())
-                };
-                if !ok {
-                    log::error!("download failed: glue missing or output gone");
-                    failed += 1;
+                    .as_deref()
+                    .unwrap_or("sticker.webm");
+                let added = entry
+                    .transcoder
+                    .lock()
+                    .ok()
+                    .and_then(|t| t.output_bytes.as_deref().map(|b| builder.add_file(name, b)));
+                match added {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        bundle_err = Some(e);
+                        break;
+                    }
+                    None => missing += 1,
                 }
-                crate::timers::sleep(std::time::Duration::from_millis(400)).await;
             }
-            // wasm 无日志后端：只写 log 等于点了按钮没反应（行内单文件下载
-            // 同因早已改 toast）。汇总一条，避免 N 个失败叠 N 条通知。
-            if failed > 0 {
-                ctx.push_toast(
-                    ToastKind::Error,
-                    format!("Download failed for {failed} file(s)"),
-                );
+        }
+        if let Some(e) = bundle_err {
+            self.push_toast(ToastKind::Error, format!("Failed to bundle ZIP archive: {e}"));
+            return;
+        }
+        if builder.is_empty() {
+            self.push_toast(
+                ToastKind::Error,
+                "No finished files available to download",
+            );
+            return;
+        }
+        let zip_bytes = match builder.finish() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.push_toast(ToastKind::Error, format!("Failed to finalize ZIP archive: {e}"));
+                return;
             }
-        });
+        };
+        let d = js_sys::Date::new(&js_sys::Date::now().into());
+        let zip_name = format!(
+            "stickers-{:04}{:02}{:02}-{:02}{:02}{:02}.zip",
+            d.get_full_year(),
+            d.get_month() + 1,
+            d.get_date(),
+            d.get_hours(),
+            d.get_minutes(),
+            d.get_seconds()
+        );
+        if crate::transcoder::web::sticker_download(&zip_bytes, &zip_name).is_err() {
+            self.push_toast(ToastKind::Error, "Failed to download ZIP archive");
+        } else if missing > 0 {
+            self.push_toast(
+                ToastKind::Warn,
+                format!("Skipped {missing} file(s) with missing output"),
+            );
+        }
     }
     /// 重试单个任务：Alert/SizeExcess → Pending（保留用户系数，重跑由 Run 触发）。
     pub fn retry_task(&mut self, index: usize) {
