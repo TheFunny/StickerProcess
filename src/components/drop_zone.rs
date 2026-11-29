@@ -278,7 +278,9 @@ pub fn DropZone(children: Element) -> Element {
             },
             {children}
             if dragging() {
-                div { class: "drop-overlay", "Release to add files" }
+                div { class: "drop-overlay",
+                    span { class: "drop-overlay-card", "Release to add files" }
+                }
             }
         }
     }

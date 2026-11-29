@@ -44,6 +44,13 @@ pub fn TaskList() -> Element {
     };
 
     #[cfg(target_arch = "wasm32")]
+    let empty_lead = "Drop files here, or click to add";
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+    let empty_lead = "Drop files here, or click to add (⌘O)";
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+    let empty_lead = "Drop files here, or click to add (Ctrl+O)";
+
+    #[cfg(target_arch = "wasm32")]
     let web_limits_line = rsx! {
         p { class: "empty-sub",
             "Browser limits: ≤ 64 MiB/file · ≤ 128 MiB queue · animated WebP exports first frame"
@@ -55,8 +62,8 @@ pub fn TaskList() -> Element {
     rsx! {
         div { class: "task-list grow", role: "list",
             if count == 0 {
-                div { class: "empty-hint",
-                    p { class: "empty-lead", "Drop files here, or click \"Add File\"" }
+                label { class: "empty-hint", r#for: "add-file-input",
+                    p { class: "empty-lead", "{empty_lead}" }
                     p { class: "empty-sub", "{resolution_line}" }
                     p { class: "empty-sub", "{formats}" }
                     p { class: "empty-sub",
@@ -111,10 +118,10 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
     // 输出产物：名字降为元信息（12px 弱化），大小才是结果本身。
     // 达标与否除颜色外必须有文字标记（色觉障碍用户 + WCAG 1.4.1 不只是颜色）
     let output = entry.mirror.output_size.map(|size| {
-        let (mark, kb) = (if is_excess { "!" } else { "✓" }, size as f64 / 1024.0);
+        let mark = if is_excess { "!" } else { "✓" };
         (
             entry.mirror.output_file_name.clone().unwrap_or_default(),
-            format!("{mark} {kb:.2}KB"),
+            format!("{mark} {}", crate::app::format_bytes(size)),
         )
     });
     let size_class = if is_excess { "size-excess" } else { "size-ok" };
@@ -178,6 +185,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
             },
             div { class: "row-main",
                 span { class: "{status_class}", "{entry.mirror.status.label()}" }
+                span { class: "type-tag", if entry.mirror.is_video { "VID" } else { "IMG" } }
                 button {
                     id: "task-row-{entry.id}",
                     class: "path row-open",

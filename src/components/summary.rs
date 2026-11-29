@@ -7,16 +7,6 @@ use crate::app::UiState;
 use crate::transcoder::Status;
 use dioxus::prelude::*;
 
-/// 人类可读的大小（KB 进位到 MB）。
-fn format_size(bytes: u64) -> String {
-    let kb = bytes as f64 / 1024.0;
-    if kb >= 1024.0 {
-        format!("{:.1} MB", kb / 1024.0)
-    } else {
-        format!("{kb:.1} KB")
-    }
-}
-
 #[component]
 pub fn SummaryBar() -> Element {
     let ctx = use_context::<UiState>();
@@ -80,7 +70,7 @@ pub fn SummaryBar() -> Element {
                 span { class: "summary-item summary-failed", "{failed} failed" }
             }
             if bytes > 0 {
-                span { class: "summary-item", "{format_size(bytes)} total" }
+                span { class: "summary-item", "{crate::app::format_bytes(bytes)} total" }
             }
             {download_btn}
         }

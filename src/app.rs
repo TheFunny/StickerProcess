@@ -222,6 +222,15 @@ pub struct ActiveTask {
     pub max_retry: u8,
 }
 
+/// 人类可读的字节大小（≥1 MiB 进位到 MB，统一两位小数）。
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} KB", bytes as f64 / 1024.0)
+    }
+}
+
 /// 异步安排浏览器焦点回到指定 DOM 元素（关闭弹窗/菜单或上下键导航行时使用）。
 pub fn focus_element(id: &str) {
     let _ = document::eval(&format!(
@@ -1458,6 +1467,16 @@ mod tests {
         assert!(has_duplicate_bytes(&bytes_list, "x.png", 3));
         assert!(!has_duplicate_bytes(&bytes_list, "x.png", 4));
         assert!(!has_duplicate_bytes(&bytes_list, "y.png", 3));
+    }
+
+    #[test]
+    fn format_bytes_formats_kb_and_mb() {
+        use super::format_bytes;
+
+        assert_eq!(format_bytes(0), "0.00 KB");
+        assert_eq!(format_bytes(1536), "1.50 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
+        assert_eq!(format_bytes(1536 * 1024), "1.50 MB");
     }
 }
 

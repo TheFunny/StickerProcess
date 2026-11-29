@@ -292,6 +292,12 @@ body {
   gap: 6px;
   text-align: center;
   color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.empty-hint:hover {
+  border-color: var(--accent);
+  background: var(--surface-alt);
 }
 
 .empty-lead {
@@ -387,6 +393,18 @@ body {
   white-space: nowrap;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.type-tag {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--fg-muted);
+  letter-spacing: 0.03em;
 }
 
 .badge.probing {
@@ -616,9 +634,21 @@ body {
   border: 3px dashed var(--accent);
   border-radius: 8px;
   background: var(--accent-soft);
+  backdrop-filter: blur(2px);
   color: var(--accent);
   font-size: 22px;
   pointer-events: none;
+}
+
+.drop-overlay-card {
+  padding: 12px 22px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
 }
 
 /* Toast 通知（右下角堆叠，自动消失） */

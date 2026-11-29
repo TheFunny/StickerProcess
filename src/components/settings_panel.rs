@@ -81,11 +81,6 @@ pub fn SettingsPanel() -> Element {
                     }
                 }
                 option { value: "inprocess", "In-process (libav)" }
-                option {
-                    value: "webcodecs",
-                    disabled: true,
-                    "WebCodecs (web only)"
-                }
             }
         }
     };
@@ -404,11 +399,13 @@ pub fn SettingsPanel() -> Element {
                             reset_armed.set(false);
                             let next = *reset_nonce.peek() + 1;
                             reset_nonce.set(next);
-                            // 恢复默认值但保留用户已选择的输出目录
+                            // 恢复默认值但保留用户已选择的输出目录与主题外观
                             ctx.update_settings(|s| {
                                 let dir = s.output_dir.clone();
+                                let theme = s.theme.clone();
                                 *s = Settings::default();
                                 s.output_dir = dir;
+                                s.theme = theme;
                             });
                         },
                         if reset_armed() { "Confirm reset?" } else { "Reset Defaults" }

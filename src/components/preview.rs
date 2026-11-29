@@ -153,11 +153,11 @@ pub fn PreviewModal() -> Element {
     };
     let input_video = input_is_video(&entry.mirror.input_path);
 
-    let input_kb = kb(entry.mirror.input_size);
+    let input_kb = crate::app::format_bytes(entry.mirror.input_size);
     let output_side_label = entry
         .mirror
         .output_size
-        .map(|s| format!("Output ({})", kb(s)))
+        .map(|s| format!("Output ({})", crate::app::format_bytes(s)))
         .unwrap_or_else(|| "Output".into());
     let compare = compare_text(&entry, ratio);
     // 产物动作的平台差异（桌面定位 / web 下载）
@@ -349,10 +349,6 @@ pub fn PreviewModal() -> Element {
     }
 }
 
-fn kb(bytes: u64) -> String {
-    format!("{:.2} KB", bytes as f64 / 1024.0)
-}
-
 #[cfg(target_arch = "wasm32")]
 fn path_ext_str(path: &Path) -> String {
     path.extension()
@@ -396,7 +392,7 @@ fn release_cache(cache: &RefCell<Option<((String, u64), String)>>) {
 
 /// 对比行文案：未转码 / 达标 / 超限（含体积变化百分比）。
 fn compare_text(entry: &TaskEntry, ratio: Option<f64>) -> String {
-    let input = kb(entry.mirror.input_size);
+    let input = crate::app::format_bytes(entry.mirror.input_size);
     let Some(out) = entry.mirror.output_size else {
         return format!("{input} \u{2192} not transcoded");
     };
@@ -413,7 +409,7 @@ fn compare_text(entry: &TaskEntry, ratio: Option<f64>) -> String {
     } else {
         String::new()
     };
-    let arrow = format!("{input} \u{2192} {}{delta}", kb(out));
+    let arrow = format!("{input} \u{2192} {}{delta}", crate::app::format_bytes(out));
     match ratio {
         // 超限时不能再说 "within limit"（原先只有颜色变红，文字照旧）
         Some(r) if r > 1.0 => format!("{arrow}  \u{2717} over limit ({r:.2}x)"),
