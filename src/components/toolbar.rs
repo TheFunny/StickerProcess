@@ -21,6 +21,19 @@ fn file_accept() -> String {
     crate::media::dotted_exts().join(",")
 }
 
+fn is_macos_runtime() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        cfg!(target_os = "macos")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.navigator().platform().ok())
+            .is_some_and(|p| p.to_ascii_uppercase().contains("MAC"))
+    }
+}
+
 /// 主题三档（溢出菜单里的单选项）。
 const THEMES: [(&str, &str); 3] = [
     ("system", "System (follow OS)"),
@@ -44,16 +57,15 @@ pub fn Toolbar() -> Element {
         )
     };
     // Run 不可用时说明原因（disabled 按钮的 title 只有在去掉 pointer-events 后才显示）
-    let run_shortcut = if cfg!(target_os = "macos") {
-        "⌘↩"
-    } else {
-        "Ctrl+Enter"
+    let macos = is_macos_runtime();
+    let run_shortcut = if macos { "⌘↩" } else { "Ctrl+Enter" };
+    #[cfg(not(target_arch = "wasm32"))]
+    let add_file_title = {
+        let open_shortcut = if macos { "⌘O" } else { "Ctrl+O" };
+        format!("Add files ({open_shortcut})")
     };
-    let open_shortcut = if cfg!(target_os = "macos") {
-        "⌘O"
-    } else {
-        "Ctrl+O"
-    };
+    #[cfg(target_arch = "wasm32")]
+    let add_file_title = "Add files".to_string();
     let run_title = if empty {
         "Add files first".to_string()
     } else if !runnable {
@@ -176,7 +188,7 @@ pub fn Toolbar() -> Element {
             // Enter/Space 原生打开选择框。运行中也允许追加，与拖拽一致。
             label {
                 class: "btn file-pick",
-                title: "Add files ({open_shortcut})",
+                title: "{add_file_title}",
                 "Add File"
             input {
                 id: "add-file-input",
