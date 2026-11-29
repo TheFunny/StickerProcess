@@ -1,0 +1,17 @@
+{
+  "name": "Sticker Process",
+  "short_name": "StickerProcess",
+  "description": "Convert images and videos into Telegram stickers locally in your browser.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#3b82f6",
+  "icons": [
+    {
+      "src": "favicon.png",
+      "sizes": "any",
+      "type": "image/png"
+    }
+  ]
+}

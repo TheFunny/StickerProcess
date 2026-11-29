@@ -1181,6 +1181,24 @@ pub fn App() -> Element {
         });
     });
 
+    // 网页端 PWA：注册 Service Worker 离线缓存壳与 29.5 MB ffmpeg-core-st.wasm
+    #[cfg(target_arch = "wasm32")]
+    use_effect(move || {
+        document::eval(
+            "if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+                navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+            }",
+        );
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let pwa_head = rsx! {
+        document::Link { rel: "manifest", href: "manifest.webmanifest" }
+        document::Meta { name: "theme-color", content: "#3b82f6" }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let pwa_head = rsx! {};
+
     rsx! {
         // 浏览器标签页 + 分享卡片（OG）：资源路径全部相对页面 base（同 glue
         // 注入套路；favicon.png/og-image.png 随 assets 手动 cp 到 web 根）。
@@ -1191,6 +1209,7 @@ pub fn App() -> Element {
         document::Meta { property: "og:type", content: "website" }
         document::Meta { property: "og:image", content: "og-image.png" }
         document::Link { rel: "icon", r#type: "image/png", href: "favicon.png" }
+        {pwa_head}
         style { {include_str!("app.css")} }
         DropZone {
             Toolbar {}
