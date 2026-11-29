@@ -34,6 +34,7 @@ fn input_is_video(path: &str) -> bool {
 #[component]
 pub fn PreviewModal() -> Element {
     let mut ctx = use_context::<UiState>();
+    let mut bg_mode = use_signal(|| "checker");
     // 桌面输出直接走 preview://；web 侧输出用 Blob URL，避免 base64 放大。
     #[cfg(target_arch = "wasm32")]
     let output_cache = use_hook(|| Rc::new(RefCell::new(None::<((String, u64), String)>)));
@@ -59,7 +60,11 @@ pub fn PreviewModal() -> Element {
         }
         return rsx! {};
     };
-    let Some(entry) = ctx.tasks.read().get(index).cloned() else {
+    let (total, entry) = {
+        let tasks = ctx.tasks.read();
+        (tasks.len(), tasks.get(index).cloned())
+    };
+    let Some(entry) = entry else {
         return rsx! {};
     };
 
@@ -170,6 +175,11 @@ pub fn PreviewModal() -> Element {
         entry.mirror.status,
         crate::transcoder::Status::Done | crate::transcoder::Status::SizeExcess
     ) && output_url.is_none();
+    let path_meta = match entry.mirror.duration {
+        Some(d) => format!("{} \u{00b7} {d:.1}s", entry.mirror.input_path),
+        None => entry.mirror.input_path.clone(),
+    };
+    let bg_cls = bg_mode();
     rsx! {
         div {
             class: "modal-backdrop",
@@ -182,31 +192,97 @@ pub fn PreviewModal() -> Element {
                 });
             },
             onkeydown: move |evt: Event<KeyboardData>| {
-                if evt.data.key() == dioxus::html::Key::Escape {
-                    ctx.show_preview.set(None);
+                match evt.data.key() {
+                    dioxus::html::Key::Escape => ctx.show_preview.set(None),
+                    dioxus::html::Key::ArrowLeft if index > 0 => {
+                        evt.prevent_default();
+                        ctx.show_preview.set(Some(index - 1));
+                    }
+                    dioxus::html::Key::ArrowRight if index + 1 < total => {
+                        evt.prevent_default();
+                        ctx.show_preview.set(Some(index + 1));
+                    }
+                    _ => {}
                 }
             },
             onclick: move |_| ctx.show_preview.set(None),
             div {
                 class: "modal preview-modal",
                 onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
-                h2 { class: "modal-title", "Preview" }
-                span { class: "preview-path", title: "{entry.mirror.input_path}", "{entry.mirror.input_path}" }
+                div { class: "modal-head",
+                    div { class: "preview-head-left",
+                        h2 { class: "modal-title", "Preview" }
+                        span { class: "preview-count", "{index + 1} / {total}" }
+                        button {
+                            class: "btn btn-mini btn-icon",
+                            title: "Previous task (\u{2190})",
+                            "aria-label": "Previous task",
+                            disabled: index == 0,
+                            onclick: move |_| {
+                                if index > 0 {
+                                    ctx.show_preview.set(Some(index - 1));
+                                }
+                            },
+                            crate::components::icon::IconChevronLeft {}
+                        }
+                        button {
+                            class: "btn btn-mini btn-icon",
+                            title: "Next task (\u{2192})",
+                            "aria-label": "Next task",
+                            disabled: index + 1 >= total,
+                            onclick: move |_| {
+                                if index + 1 < total {
+                                    ctx.show_preview.set(Some(index + 1));
+                                }
+                            },
+                            crate::components::icon::IconChevronRight {}
+                        }
+                    }
+                    div { class: "preview-head-right",
+                        div { class: "preview-bg-toggle", role: "group", "aria-label": "Preview background",
+                            for (mode, label) in [("checker", "Checker"), ("light", "Light"), ("dark", "Dark")] {
+                                button {
+                                    key: "{mode}",
+                                    class: if bg_cls == mode {
+                                        "btn btn-mini preview-bg-btn active"
+                                    } else {
+                                        "btn btn-mini preview-bg-btn"
+                                    },
+                                    onclick: move |_| bg_mode.set(mode),
+                                    "{label}"
+                                }
+                            }
+                        }
+                        button {
+                            class: "btn icon",
+                            title: "Close",
+                            "aria-label": "Close preview",
+                            onclick: move |_| ctx.show_preview.set(None),
+                            crate::components::icon::IconClose {}
+                        }
+                    }
+                }
+                span { class: "preview-path", title: "{entry.mirror.input_path}", "{path_meta}" }
                 // 行内只放一行省略版，完整原因在这里（可换行/滚动）
                 if let Some(err) = entry.mirror.error.as_deref() {
                     div { class: "preview-error", "{err}" }
                 }
 
                 div { class: "preview-grid",
-                    div { class: "preview-pane",
+                    div { class: "preview-pane bg-{bg_cls}",
                         span { class: "label", "Input ({input_kb})" }
                         if input_video {
-                            video { src: "{input_url}", controls: true }
+                            video {
+                                src: "{input_url}",
+                                controls: true,
+                                loop: true,
+                                onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
+                            }
                         } else {
                             img { src: "{input_url}" }
                         }
                     }
-                    div { class: "preview-pane",
+                    div { class: "preview-pane bg-{bg_cls}",
                         span { class: "label", "{output_side_label}" }
                         {render_output(output_url.as_deref(), entry.mirror.is_video, show_loading)}
                     }
@@ -225,7 +301,7 @@ pub fn PreviewModal() -> Element {
                     // 产物动作：行内标记只读后，这里是"拿到结果"的唯一入口
                     if entry.mirror.output_path.is_some() && entry.mirror.output_size.is_some() {
                         button {
-                            class: "btn",
+                            class: "btn btn-primary",
                             title: "{output_action}",
                             onclick: move |_| {
                                 #[cfg(not(target_arch = "wasm32"))]
@@ -265,11 +341,6 @@ pub fn PreviewModal() -> Element {
                             },
                             "{output_action}"
                         }
-                    }
-                    button {
-                        class: "btn btn-primary",
-                        onclick: move |_| ctx.show_preview.set(None),
-                        "Close"
                     }
                 }
             }
@@ -322,13 +393,26 @@ fn release_cache(cache: &RefCell<Option<((String, u64), String)>>) {
     }
 }
 
-/// 对比行文案：未转码 / 达标 / 超限。
+/// 对比行文案：未转码 / 达标 / 超限（含体积变化百分比）。
 fn compare_text(entry: &TaskEntry, ratio: Option<f64>) -> String {
     let input = kb(entry.mirror.input_size);
     let Some(out) = entry.mirror.output_size else {
         return format!("{input} \u{2192} not transcoded");
     };
-    let arrow = format!("{input} \u{2192} {}", kb(out));
+    let delta = if entry.mirror.input_size > 0 {
+        let pct = ((out as f64 - entry.mirror.input_size as f64)
+            / entry.mirror.input_size as f64
+            * 100.0)
+            .round() as i64;
+        if pct > 0 {
+            format!(" (+{pct}%)")
+        } else {
+            format!(" ({pct}%)")
+        }
+    } else {
+        String::new()
+    };
+    let arrow = format!("{input} \u{2192} {}{delta}", kb(out));
     match ratio {
         // 超限时不能再说 "within limit"（原先只有颜色变红，文字照旧）
         Some(r) if r > 1.0 => format!("{arrow}  \u{2717} over limit ({r:.2}x)"),
@@ -342,7 +426,12 @@ fn compare_text(entry: &TaskEntry, ratio: Option<f64>) -> String {
 fn render_output(url: Option<&str>, is_video: bool, loading: bool) -> Element {
     match url {
         Some(url) if is_video => rsx! {
-            video { src: "{url}", controls: true, loop: true }
+            video {
+                src: "{url}",
+                controls: true,
+                loop: true,
+                onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
+            }
         },
         Some(url) => rsx! {
             img { src: "{url}" }
@@ -353,5 +442,32 @@ fn render_output(url: Option<&str>, is_video: bool, loading: bool) -> Element {
         None => rsx! {
             div { class: "preview-empty", "Not transcoded yet" }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_text;
+    use crate::app::TaskEntry;
+    use crate::media::MediaFile;
+    use std::path::Path;
+
+    #[test]
+    fn compare_text_includes_percentage_delta() {
+        let mut entry = TaskEntry::new(MediaFile::new(Path::new("a.mp4")));
+        entry.mirror.input_size = 100 * 1024;
+        assert_eq!(compare_text(&entry, None), "100.00 KB → not transcoded");
+
+        entry.mirror.output_size = Some(29 * 1024);
+        assert_eq!(
+            compare_text(&entry, Some(0.5)),
+            "100.00 KB → 29.00 KB (-71%)  ✓ within limit (0.50x)"
+        );
+
+        entry.mirror.output_size = Some(112 * 1024);
+        assert_eq!(
+            compare_text(&entry, Some(1.1)),
+            "100.00 KB → 112.00 KB (+12%)  ✗ over limit (1.10x)"
+        );
     }
 }

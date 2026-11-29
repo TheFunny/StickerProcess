@@ -45,6 +45,8 @@ pub struct TaskMirror {
     /// 预览展示输入大小的对比基准。
     pub input_size: u64,
     pub is_video: bool,
+    /// 媒体时长（秒，探测完成后同步）。
+    pub duration: Option<f64>,
     // ---- 以下由修改 Transcoder 的一方负责同步 ----
     pub status: Status,
     pub output_size: Option<u64>,
@@ -87,6 +89,7 @@ impl TaskEntry {
                 input_path,
                 input_size,
                 is_video,
+                duration: None,
                 status: Status::Probing,
                 output_size: None,
                 output_file_name: None,
@@ -266,6 +269,7 @@ impl UiState {
                 task.media_file.r#type(),
                 Some(crate::media::MediaType::Video(_))
             );
+            mirror.duration = task.media_file.duration();
             mirror.factor = task.size_factor;
             mirror.output_size = task.output_size;
             let next_output = task.get_output().cloned();
@@ -779,6 +783,9 @@ impl UiState {
         let Some((index, entry)) = removed else {
             return;
         };
+        if self.show_preview.peek().is_some() {
+            self.show_preview.set(None);
+        }
         let name = entry.mirror.input_path.clone();
         let id = self.push_toast_inner(ToastKind::Info, format!("Removed {name}"), true);
         self.undo.set(Some(UndoSlot {
@@ -849,6 +856,9 @@ impl UiState {
         });
         if removed.is_empty() {
             return;
+        }
+        if self.show_preview.peek().is_some() {
+            self.show_preview.set(None);
         }
         let id = self.push_toast_inner(
             ToastKind::Info,

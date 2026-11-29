@@ -105,3 +105,23 @@ pub fn IconDownload() -> Element {
         }
     }
 }
+
+/// 上一项（预览导航）。
+#[component]
+pub fn IconChevronLeft() -> Element {
+    rsx! {
+        svg { class: "ico ico-stroke", view_box: "0 0 16 16",
+            path { d: "M10 3.5 5.5 8 10 12.5" }
+        }
+    }
+}
+
+/// 下一项（预览导航）。
+#[component]
+pub fn IconChevronRight() -> Element {
+    rsx! {
+        svg { class: "ico ico-stroke", view_box: "0 0 16 16",
+            path { d: "M6 3.5 10.5 8 6 12.5" }
+        }
+    }
+}
