@@ -118,6 +118,19 @@ pub struct UndoSlot {
     pub removed: Vec<(usize, TaskEntry)>,
 }
 
+/// clear_all 的收集件：排空队列并保留原下标以支持撤销恢复。
+fn take_all_for_undo(list: &mut Vec<TaskEntry>) -> Vec<(usize, TaskEntry)> {
+    list.drain(..).enumerate().collect()
+}
+
+/// 网页端按文件名 + 字节长度去重。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn has_duplicate_bytes(tasks: &[TaskEntry], name: &str, len: usize) -> bool {
+    tasks
+        .iter()
+        .any(|e| e.mirror.input_path == name && e.mirror.input_size == len as u64)
+}
+
 /// clear_done 的收集件：按**原下标**拆出 Done 任务、其余保序。抽成函数是因为
 /// 撤销回插依赖"原下标"记账——测试必须驱动同一份实现，复刻循环在 clear_done
 /// 改坏下标记账时照样绿。
@@ -418,7 +431,10 @@ impl UiState {
     pub fn add_files(&mut self, files: Vec<PathBuf>) {
         let mut added = Vec::new();
         let mut skipped = Vec::new();
+        let mut duplicates = Vec::new();
         self.tasks.with_mut(|list| {
+            let mut seen: std::collections::HashSet<String> =
+                list.iter().map(|e| e.mirror.input_path.clone()).collect();
             for path in files {
                 let ext = path
                     .extension()
@@ -426,6 +442,11 @@ impl UiState {
                     .map(|s| s.to_ascii_lowercase());
                 match ext.as_deref() {
                     Some(ext) if crate::media::is_supported(ext) => {
+                        let key = path.to_string_lossy().into_owned();
+                        if !seen.insert(key.clone()) {
+                            duplicates.push(key);
+                            continue;
+                        }
                         list.push(TaskEntry::new(MediaFile::new(&path)));
                         added.push(list.len() - 1);
                     }
@@ -438,18 +459,23 @@ impl UiState {
             sync_preview_allowlist(list);
         });
         self.report_skipped(skipped);
+        self.report_duplicates(duplicates);
         for index in added {
             self.spawn_probe(index);
         }
     }
 
-    /// 网页端：前端文件字节直接入队（扩展名、单项大小、队列总量三项检查）。
+    /// 网页端：前端文件字节直接入队（扩展名、重复项、单项大小、队列总量四项检查）。
     #[cfg(target_arch = "wasm32")]
     pub fn add_file_bytes(&mut self, name: String, data: Vec<u8>) {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
         if !ext.as_deref().is_some_and(crate::media::is_supported) {
             log::warn!("Skipped unsupported file: {name}");
             self.report_skipped(vec![name]);
+            return;
+        }
+        if has_duplicate_bytes(&self.tasks.read(), &name, data.len()) {
+            self.report_duplicates(vec![name]);
             return;
         }
         if data.len() > crate::media::MAX_WEB_INPUT_BYTES {
@@ -490,6 +516,25 @@ impl UiState {
                         many.len(),
                         many[0]
                     ),
+                );
+            }
+        }
+    }
+
+    fn report_duplicates(&mut self, duplicates: Vec<String>) {
+        match duplicates.as_slice() {
+            [] => {}
+            [one] => {
+                let name = std::path::Path::new(one)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(one);
+                self.push_toast(ToastKind::Info, format!("Skipped duplicate file: {name}"));
+            }
+            many => {
+                self.push_toast(
+                    ToastKind::Info,
+                    format!("Skipped {} duplicate files", many.len()),
                 );
             }
         }
@@ -739,6 +784,55 @@ impl UiState {
         self.undo.set(Some(UndoSlot {
             toast_id: id,
             removed: vec![(index, entry)],
+        }));
+    }
+
+    /// 批量重试全部失败（Failed）或超限（Over limit）任务。
+    pub fn retry_failed(&mut self) {
+        if self.running.cloned() {
+            return;
+        }
+        let targets: Vec<usize> = self
+            .tasks
+            .read()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.mirror.status, Status::Alert | Status::SizeExcess))
+            .map(|(i, _)| i)
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for idx in targets {
+            self.with_task(idx, |t| t.status = Status::Pending);
+            self.touch_entry(idx, |e| e.error = None);
+        }
+        self.start_run();
+    }
+
+    /// 清空全部任务（可撤销）。
+    pub fn clear_all(&mut self) {
+        if self.running.cloned() {
+            return;
+        }
+        let mut removed = Vec::new();
+        self.tasks.with_mut(|list| {
+            removed = take_all_for_undo(list);
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
+        });
+        if removed.is_empty() {
+            return;
+        }
+        self.show_preview.set(None);
+        let id = self.push_toast_inner(
+            ToastKind::Info,
+            format!("Removed {} task(s)", removed.len()),
+            true,
+        );
+        self.undo.set(Some(UndoSlot {
+            toast_id: id,
+            removed,
         }));
     }
 
@@ -1295,6 +1389,25 @@ mod tests {
         apply_factor_update(&mut over, 0.5);
         assert_eq!(over.size_factor, Some(0.5));
         assert_eq!(over.status, Status::SizeExcess);
+    }
+
+    #[test]
+    fn clear_all_undo_reinsert_restores_all() {
+        use super::{has_duplicate_bytes, take_all_for_undo};
+
+        let mut list = entries(&["a.mp4", "b.mp4", "c.mp4"]);
+        let removed = take_all_for_undo(&mut list);
+        assert!(list.is_empty());
+        reinsert_removed(&mut list, removed);
+        assert_eq!(names(&list), ["a.mp4", "b.mp4", "c.mp4"]);
+
+        let bytes_list = vec![TaskEntry::new(MediaFile::from_bytes(
+            vec![1, 2, 3],
+            "x.png".into(),
+        ))];
+        assert!(has_duplicate_bytes(&bytes_list, "x.png", 3));
+        assert!(!has_duplicate_bytes(&bytes_list, "x.png", 4));
+        assert!(!has_duplicate_bytes(&bytes_list, "y.png", 3));
     }
 }
 

@@ -47,11 +47,13 @@ pub fn Toolbar() -> Element {
     let running = ctx.running.cloned();
     let mut menu_open = use_signal(|| false);
     let theme = ctx.settings.read().theme.clone();
-    // 不 clone 任务列表：只读一遍算两个标志（工具栏会随 tasks 信号重渲染）
-    let (has_done, runnable, empty) = {
+    // 不 clone 任务列表：只读一遍算标志（工具栏会随 tasks 信号重渲染）
+    let (has_done, has_failed_or_over, runnable, empty) = {
         let list = ctx.tasks.read();
         (
             list.iter().any(|e| e.mirror.status == Status::Done),
+            list.iter()
+                .any(|e| matches!(e.mirror.status, Status::Alert | Status::SizeExcess)),
             list.iter().any(|e| e.mirror.status != Status::Done),
             list.is_empty(),
         )
@@ -303,12 +305,32 @@ pub fn Toolbar() -> Element {
                         button {
                             class: "menu-item",
                             role: "menuitem",
+                            disabled: running || !has_failed_or_over,
+                            onclick: move |_| {
+                                menu_open.set(false);
+                                ctx.retry_failed();
+                            },
+                            "Retry Failed"
+                        }
+                        button {
+                            class: "menu-item",
+                            role: "menuitem",
                             disabled: running || !has_done,
                             onclick: move |_| {
                                 menu_open.set(false);
                                 ctx.clear_done();
                             },
                             "Clear Done"
+                        }
+                        button {
+                            class: "menu-item",
+                            role: "menuitem",
+                            disabled: running || empty,
+                            onclick: move |_| {
+                                menu_open.set(false);
+                                ctx.clear_all();
+                            },
+                            "Clear All"
                         }
                         {extra_btn}
                         button {
