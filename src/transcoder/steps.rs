@@ -32,8 +32,8 @@ impl Transcoder {
 #[cfg(feature = "desktop")]
 const MAX_HEADER_SCAN: usize = 8 * 1024 * 1024;
 
-/// 磁盘补丁：只读最多 8 MiB 定位头部，再原地 seek 写 8 字节。不能用
-/// `fs::write`：它先截断再写，中途失败会毁掉已编码完成的好文件。
+/// 磁盘补丁：只读最多 8 MiB 定位头部，再原地 seek 写 Duration 载荷（4/8 字节）。
+/// 不能用 `fs::write`：它先截断再写，中途失败会毁掉已编码完成的好文件。
 #[cfg(feature = "desktop")]
 fn patch_webm_file(path: &std::path::Path) -> Result<(), TranscodeError> {
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -47,52 +47,184 @@ fn patch_webm_file(path: &std::path::Path) -> Result<(), TranscodeError> {
     let mut data = vec![0u8; scan_len];
     file.read_exact(&mut data)
         .map_err(|_| TranscodeError::DurationPatch("failed to read output header"))?;
-    let at = find_duration_payload(&data)?;
+    let field = find_duration_payload(&data)?;
+    let bytes_4;
+    let bytes_8;
+    let payload: &[u8] = if field.len == 4 {
+        bytes_4 = 100f32.to_be_bytes();
+        &bytes_4
+    } else {
+        bytes_8 = 100f64.to_be_bytes();
+        &bytes_8
+    };
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
         .map_err(|_| TranscodeError::DurationPatch("failed to open output file"))?;
-    file.seek(SeekFrom::Start(at as u64))
-        .and_then(|_| file.write_all(&100f64.to_be_bytes()))
+    file.seek(SeekFrom::Start(field.offset as u64))
+        .and_then(|_| file.write_all(payload))
         .map_err(|_| TranscodeError::DurationPatch("error writing file"))
 }
 
-/// Duration 载荷（8 字节 f64）的起始偏移 = 标记位置 + 3。
-/// 纯函数：桌面原地补丁与网页端 finish_web_job 共用。
-///
-/// 扫描止于首个 Cluster（ID `1F 43 B6 75`）：Duration 恒在 Info 内、先于
-/// 任何 Cluster。不限界的搜索若 Duration 缺失/编码不同，会误中 VP9 载荷
-/// 字节并静默改坏 8 字节视频数据。
-fn find_duration_payload(data: &[u8]) -> Result<usize, TranscodeError> {
-    const MARKER: [u8; 3] = [0x44, 0x89, 0x88];
-    const CLUSTER: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
-    let cluster_at = data
-        .windows(4)
-        .position(|w| w == CLUSTER)
-        .unwrap_or(data.len());
-    let position = data[..cluster_at]
-        .windows(3)
-        .position(|w| w == MARKER)
-        .ok_or(TranscodeError::DurationPatch("binary sequence not found"))?;
-    let end = position + 3 + 8;
-    if end > cluster_at {
-        return Err(TranscodeError::DurationPatch(
-            "binary sequence too close to EOF",
-        ));
+const EBML_SEGMENT_ID: u32 = 0x1853_8067;
+const EBML_INFO_ID: u32 = 0x1549_A966;
+const EBML_CLUSTER_ID: u32 = 0x1F43_B675;
+const EBML_DURATION_ID: u32 = 0x4489;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DurationField {
+    offset: usize,
+    len: usize,
+}
+
+/// 读取 1..=4 字节 EBML Element ID（保留 VINT marker bit）。
+fn read_ebml_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
     }
-    Ok(position + 3)
+    let width = first.leading_zeros() as usize + 1;
+    if width > 4 || pos.checked_add(width)? > data.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &data[pos..pos + width] {
+        id = (id << 8) | u32::from(b);
+    }
+    Some((id, pos + width))
+}
+
+/// 读取 1..=8 字节 EBML VINT 数据长度（去掉 marker bit）；全 1 表示未知长度（`None`）。
+fn read_ebml_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || pos.checked_add(width)? > data.len() {
+        return None;
+    }
+    let mask = 1u8 << (8 - width);
+    let mut val = u64::from(first & !mask);
+    let mut all_ones = (first & !mask) == (mask - 1);
+    for &b in &data[pos + 1..pos + width] {
+        val = (val << 8) | u64::from(b);
+        if b != 0xFF {
+            all_ones = false;
+        }
+    }
+    let size = if all_ones { None } else { Some(val) };
+    Some((size, pos + width))
+}
+
+/// 按 EBML 结构遍历 `Segment` → `Info` → `Duration`（支持 4/8 字节浮点）。
+///
+/// 相比裸字节滑窗扫描：
+/// - `SeekHead` 的 `SeekID` 若包含 Cluster ID（`1F 43 B6 75`）并排在 `Info` 之前，
+///   结构化跳过 SeekHead 不会提前截断扫描；
+/// - 非 `Info` 元素（`SeekHead`/`Void`/`Cluster`）里的伪造 `44 89 88` 不会被误改。
+fn find_duration_payload(data: &[u8]) -> Result<DurationField, TranscodeError> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some((id, after_id)) = read_ebml_id(data, pos) else {
+            break;
+        };
+        let Some((size, payload)) = read_ebml_size(data, after_id) else {
+            break;
+        };
+        let end = match size {
+            Some(n) => payload.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)),
+            None => data.len(),
+        };
+        if id == EBML_SEGMENT_ID {
+            let seg_end = end.min(data.len());
+            let mut spos = payload;
+            while spos < seg_end {
+                let Some((sid, s_after_id)) = read_ebml_id(data, spos) else {
+                    break;
+                };
+                let Some((ssize, s_payload)) = read_ebml_size(data, s_after_id) else {
+                    break;
+                };
+                if sid == EBML_CLUSTER_ID {
+                    break;
+                }
+                let Some(s_len) = ssize else {
+                    break;
+                };
+                let s_end = s_payload
+                    .saturating_add(usize::try_from(s_len).unwrap_or(usize::MAX))
+                    .min(seg_end);
+                if sid == EBML_INFO_ID {
+                    let mut ipos = s_payload;
+                    while ipos < s_end {
+                        let Some((iid, i_after_id)) = read_ebml_id(data, ipos) else {
+                            break;
+                        };
+                        let Some((isize, i_payload)) = read_ebml_size(data, i_after_id) else {
+                            break;
+                        };
+                        let Some(i_len) = isize else {
+                            break;
+                        };
+                        if iid == EBML_DURATION_ID {
+                            if i_len != 4 && i_len != 8 {
+                                return Err(TranscodeError::DurationPatch(
+                                    "unsupported duration element size",
+                                ));
+                            }
+                            let len = i_len as usize;
+                            let field_end = i_payload.checked_add(len);
+                            if field_end.is_some_and(|e| e <= s_end) {
+                                return Ok(DurationField {
+                                    offset: i_payload,
+                                    len,
+                                });
+                            }
+                            return Err(TranscodeError::DurationPatch(
+                                "duration payload truncated",
+                            ));
+                        }
+                        let next = i_payload
+                            .saturating_add(usize::try_from(i_len).unwrap_or(usize::MAX));
+                        if next <= ipos {
+                            break;
+                        }
+                        ipos = next;
+                    }
+                }
+                if s_end <= spos {
+                    break;
+                }
+                spos = s_end;
+            }
+            break;
+        }
+        let Some(_) = size else {
+            break;
+        };
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    Err(TranscodeError::DurationPatch("duration element not found"))
 }
 
 /// 内存字节补丁（网页端 Bytes 源）。
 ///
 /// 载荷写成 100 **Segment Ticks**：TimestampScale 恒为 1e6 ns（1 tick = 1 ms），
 /// 即对外声称 0.1 s，让产物绕过 Telegram 的贴纸时长检测（超长文件会被拒收）。
-/// 桌面生产路径是 patch_webm_file（原地 8 字节写），本函数只被 wasm 的
+/// 桌面生产路径是 patch_webm_file（原地 4/8 字节写），本函数只被 wasm 的
 /// finish_web_job 与回归测试消费。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(super) fn patch_webm_bytes(mut data: Vec<u8>) -> Result<Vec<u8>, TranscodeError> {
-    let at = find_duration_payload(&data)?;
-    data[at..at + 8].copy_from_slice(&100f64.to_be_bytes());
+    let field = find_duration_payload(&data)?;
+    if field.len == 4 {
+        data[field.offset..field.offset + 4].copy_from_slice(&100f32.to_be_bytes());
+    } else {
+        data[field.offset..field.offset + 8].copy_from_slice(&100f64.to_be_bytes());
+    }
     Ok(data)
 }
 
@@ -149,57 +281,150 @@ impl Transcoder {
 mod tests {
     use super::*;
 
-    /// 回归：标记跨块边界时 patch_webm_bytes 的偏移正确（原 run_video 回归用例改指纯函数）。
+    fn vint_size(len: usize) -> Vec<u8> {
+        if len < 0x7F {
+            vec![0x80 | (len as u8)]
+        } else if len < 0x3FFF {
+            vec![0x40 | ((len >> 8) as u8), (len & 0xFF) as u8]
+        } else {
+            let v = len as u32;
+            vec![
+                0x10 | ((v >> 24) as u8 & 0x0F),
+                ((v >> 16) & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                (v & 0xFF) as u8,
+            ]
+        }
+    }
+
+    fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_webm(segment_children: &[u8], unknown_segment_size: bool) -> Vec<u8> {
+        let mut out = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], b"webm");
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        if unknown_segment_size {
+            out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        } else {
+            out.extend_from_slice(&vint_size(segment_children.len()));
+        }
+        out.extend_from_slice(segment_children);
+        out
+    }
+
+    /// 回归：Duration 落在 >2048 偏移与未知长度 Segment 中时，补丁精确覆写 8 字节。
     #[test]
     fn duration_patch_writes_at_marker_offset() {
-        let mut data = vec![0u8; 5000];
-        data[2046..2049].copy_from_slice(&[0x44, 0x89, 0x88]); // 跨 1024 块边界
+        let padding = ebml_elem(&[0xEC], &vec![0u8; 2100]);
+        let mut info_payload = ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes());
+        let dur_elem = ebml_elem(&[0x44, 0x89], &500f64.to_be_bytes());
+        info_payload.extend_from_slice(&dur_elem);
+        let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_payload);
+        let mut seg = Vec::new();
+        seg.extend_from_slice(&padding);
+        seg.extend_from_slice(&info);
+        let data = make_webm(&seg, true);
+        let field = find_duration_payload(&data).unwrap();
+        assert!(field.offset > 2048);
+        assert_eq!(field.len, 8);
         let patched = patch_webm_bytes(data).unwrap();
-        assert_eq!(&patched[2049..2057], &100f64.to_be_bytes());
-        // 前置内容不受影响
-        assert_eq!(&patched[..3], &[0u8, 0, 0]);
+        assert_eq!(
+            &patched[field.offset..field.offset + 8],
+            &100f64.to_be_bytes()
+        );
+    }
+
+    /// 回归：SeekHead 里包含 Cluster ID（1F 43 B6 75）时，Info 里的 Duration 仍须被找到。
+    #[test]
+    fn duration_patch_skips_seekhead_with_cluster_id() {
+        let seek_head = ebml_elem(&[0x11, 0x4D, 0x9B, 0x74], &[0x1F, 0x43, 0xB6, 0x75, 0, 0]);
+        let info = ebml_elem(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &ebml_elem(&[0x44, 0x89], &250f64.to_be_bytes()),
+        );
+        let mut seg = Vec::new();
+        seg.extend_from_slice(&seek_head);
+        seg.extend_from_slice(&info);
+        let data = make_webm(&seg, false);
+        let field = find_duration_payload(&data).unwrap();
+        let patched = patch_webm_bytes(data).unwrap();
+        assert_eq!(
+            &patched[field.offset..field.offset + 8],
+            &100f64.to_be_bytes()
+        );
     }
 
     #[test]
     fn duration_patch_rejects_marker_near_eof() {
-        let mut data = vec![0u8; 10];
-        data[7..10].copy_from_slice(&[0x44, 0x89, 0x88]); // 3+8 字节超出 EOF
+        let info = ebml_elem(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &ebml_elem(&[0x44, 0x89], &500f64.to_be_bytes()),
+        );
+        let mut data = make_webm(&info, true);
+        data.truncate(data.len() - 3); // 截断最后 3 字节载荷
         let err = patch_webm_bytes(data).unwrap_err();
         assert!(matches!(err, TranscodeError::DurationPatch(_)));
     }
 
     #[test]
     fn duration_patch_rejects_missing_marker() {
-        let data = vec![0u8; 64];
+        let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &[0x2A, 0xD7, 0xB1, 0x81, 1]);
+        let data = make_webm(&info, false);
         let err = patch_webm_bytes(data).unwrap_err();
         assert!(matches!(err, TranscodeError::DurationPatch(_)));
     }
 
-    /// 回归：Cluster 载荷里的伪标记不得被改写（误中会静默坏 8 字节视频数据）。
+    /// 回归：SeekHead / Void / Cluster 载荷里的伪标记不得被改写。
     #[test]
     fn duration_patch_refuses_marker_inside_cluster() {
-        let mut data = vec![0u8; 200];
-        data[10..14].copy_from_slice(&[0x1F, 0x43, 0xB6, 0x75]); // Cluster 在前
-        data[50..53].copy_from_slice(&[0x44, 0x89, 0x88]); // 载荷里的伪标记
+        let void_fake = ebml_elem(&[0xEC], &[0x44, 0x89, 0x88, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let info_no_dur = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &[0x2A, 0xD7, 0xB1, 0x81, 1]);
+        let cluster_fake = ebml_elem(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &[0x44, 0x89, 0x88, 1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        let mut seg = Vec::new();
+        seg.extend_from_slice(&void_fake);
+        seg.extend_from_slice(&info_no_dur);
+        seg.extend_from_slice(&cluster_fake);
+        let data = make_webm(&seg, false);
         let err = patch_webm_bytes(data).unwrap_err();
         assert!(matches!(err, TranscodeError::DurationPatch(_)));
     }
 
-    /// 回归：原地补丁只改 8 字节载荷——文件长度与其余字节必须原封不动。
+    /// 回归：原地补丁只改 Duration 载荷——文件长度与其余字节必须原封不动（兼容 4 字节 float）。
     #[test]
     #[cfg(feature = "desktop")]
     fn duration_patch_in_place_preserves_rest() {
-        let mut data = vec![7u8; 300];
-        data[10..13].copy_from_slice(&[0x44, 0x89, 0x88]);
-        let path = std::env::temp_dir().join(format!("sp_patch_{}.webm", std::process::id()));
-        std::fs::write(&path, &data).unwrap();
-        patch_webm_file(&path).unwrap();
-        let got = std::fs::read(&path).unwrap();
-        assert_eq!(got.len(), data.len());
-        assert_eq!(&got[13..21], &100f64.to_be_bytes());
-        assert_eq!(&got[..10], &data[..10]);
-        assert_eq!(&got[21..], &data[21..]);
-        let _ = std::fs::remove_file(&path);
+        for (len, payload) in [
+            (8usize, 500f64.to_be_bytes().to_vec()),
+            (4usize, 500f32.to_be_bytes().to_vec()),
+        ] {
+            let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &ebml_elem(&[0x44, 0x89], &payload));
+            let mut seg = info;
+            seg.extend_from_slice(&ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &[7u8; 32]));
+            let data = make_webm(&seg, false);
+            let field = find_duration_payload(&data).unwrap();
+            assert_eq!(field.len, len);
+
+            let path = std::env::temp_dir().join(format!("sp_patch_{}_{len}.webm", std::process::id()));
+            std::fs::write(&path, &data).unwrap();
+            patch_webm_file(&path).unwrap();
+            let got = std::fs::read(&path).unwrap();
+            assert_eq!(got.len(), data.len());
+            if len == 8 {
+                assert_eq!(&got[field.offset..field.offset + 8], &100f64.to_be_bytes());
+            } else {
+                assert_eq!(&got[field.offset..field.offset + 4], &100f32.to_be_bytes());
+            }
+            assert_eq!(&got[..field.offset], &data[..field.offset]);
+            assert_eq!(&got[field.offset + len..], &data[field.offset + len..]);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     /// 回归：设置关掉补丁时产物必须原样保留（不再因缺标记把任务打成 Alert）。
