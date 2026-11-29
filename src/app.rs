@@ -24,6 +24,15 @@ static TASK_ID: AtomicU64 = AtomicU64::new(1);
 /// ——两处各持一份，跨文件共享不了：比 CSS 长则通知已全透明却继续占着 DOM（实测差
 /// 50ms 时约 67ms 空窗），比 CSS 短则淡出被硬切断。
 const TOAST_FADE_MS: u64 = 350;
+const MAX_VISIBLE_TOASTS: usize = 4;
+
+/// Cap the toast stack to `max` entries, evicting the oldest non-undo toast first.
+fn trim_toasts(list: &mut Vec<Toast>, max: usize) {
+    while list.len() > max {
+        let drop_idx = list.iter().position(|t| !t.undo).unwrap_or(0);
+        list.remove(drop_idx);
+    }
+}
 
 /// 显示镜像：任务行/预览渲染所需的全部字段（不含共享的 Transcoder）。
 ///
@@ -328,12 +337,14 @@ impl UiState {
             undo,
         };
         let id = toast.id;
-        self.toasts.push(toast);
-        if undo {
-            // 撤销槽只有一个：新删除顶掉旧的，旧通知上的 Undo 就成了假按钮
-            self.toasts
-                .with_mut(|list| list.iter_mut().for_each(|t| t.undo = t.id == id));
-        }
+        self.toasts.with_mut(|list| {
+            list.push(toast);
+            if undo {
+                // 撤销槽只有一个：新删除顶掉旧的，旧通知上的 Undo 就成了假按钮
+                list.iter_mut().for_each(|t| t.undo = t.id == id);
+            }
+            trim_toasts(list, MAX_VISIBLE_TOASTS);
+        });
         let hold = match (undo, kind) {
             (true, _) => Some(6000),
             (false, ToastKind::Error) => None,
@@ -348,6 +359,26 @@ impl UiState {
     /// 用户点 ✕：立即渐出并移除。
     pub fn dismiss_toast(&self, id: u64) {
         self.fade_out_toast(id, 0);
+    }
+
+    /// Dismiss all currently visible toasts together.
+    pub fn dismiss_all_toasts(&self) {
+        let mut toasts = self.toasts;
+        let ids: Vec<u64> = toasts.with_mut(|list| {
+            list.iter_mut()
+                .map(|t| {
+                    t.leaving = true;
+                    t.id
+                })
+                .collect()
+        });
+        if ids.is_empty() {
+            return;
+        }
+        spawn_forever(async move {
+            crate::timers::sleep(std::time::Duration::from_millis(TOAST_FADE_MS)).await;
+            toasts.with_mut(|list| list.retain(|t| !ids.contains(&t.id)));
+        });
     }
 
     /// 等 `hold_ms` 后渐出，再等淡出时长移除（自动到期与手动关闭共用）。
@@ -1158,6 +1189,29 @@ mod tests {
         }
         assert!(peak.load(Ordering::SeqCst) <= 2);
         assert_eq!(completed.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn trim_toasts_caps_stack_and_preserves_undo() {
+        use super::{Toast, ToastKind, trim_toasts};
+
+        let make = |id: u64, undo: bool| Toast {
+            id,
+            kind: ToastKind::Info,
+            text: format!("t{id}"),
+            leaving: false,
+            undo,
+        };
+        let mut list = vec![
+            make(1, true),
+            make(2, false),
+            make(3, false),
+            make(4, false),
+            make(5, false),
+        ];
+        trim_toasts(&mut list, 4);
+        let ids: Vec<u64> = list.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 3, 4, 5]);
     }
 }
 

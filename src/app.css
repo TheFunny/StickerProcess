@@ -679,6 +679,19 @@ body {
   font-weight: 600;
 }
 
+.toast-dismiss-all {
+  margin-left: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+  background: var(--surface);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+}
+
+.toast-dismiss-all:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--surface-hover);
+}
+
 /* 设置面板（模态对话框） */
 .modal-backdrop {
   position: fixed;

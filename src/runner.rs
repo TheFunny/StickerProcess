@@ -87,10 +87,81 @@ enum Decision {
 }
 
 enum TaskOutcome {
-    /// 任务结束（Done / Alert / 重试耗尽），继续下一个。
-    Advanced,
-    /// 用户取消，终止整个队列。
+    Done,
+    OverLimit,
+    Failed(String),
     Cancelled,
+}
+
+#[derive(Default)]
+struct BatchSummary {
+    done: usize,
+    over: usize,
+    failed: usize,
+    cancelled: bool,
+    single_error: Option<(String, String)>,
+}
+
+impl BatchSummary {
+    fn record(&mut self, name: &str, outcome: TaskOutcome) {
+        match outcome {
+            TaskOutcome::Done => self.done += 1,
+            TaskOutcome::OverLimit => self.over += 1,
+            TaskOutcome::Failed(err) => {
+                self.failed += 1;
+                if self.single_error.is_none() {
+                    self.single_error = Some((name.to_string(), err));
+                }
+            }
+            TaskOutcome::Cancelled => self.cancelled = true,
+        }
+    }
+}
+
+fn format_batch_summary(summary: &BatchSummary) -> Option<(ToastKind, String)> {
+    let mut parts = Vec::new();
+    if summary.done > 0 {
+        parts.push(format!("{} done", summary.done));
+    }
+    if summary.over > 0 {
+        parts.push(format!("{} over limit", summary.over));
+    }
+    if summary.failed > 0 {
+        parts.push(format!("{} failed", summary.failed));
+    }
+    if summary.cancelled {
+        let msg = if parts.is_empty() {
+            "Run cancelled".to_string()
+        } else {
+            format!("Run cancelled ({})", parts.join(", "))
+        };
+        return Some((ToastKind::Info, msg));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if summary.done == 0
+        && summary.over == 0
+        && summary.failed == 1
+        && let Some((name, err)) = summary.single_error.as_ref()
+    {
+        return Some((ToastKind::Error, format!("{name}: {err}")));
+    }
+    let kind = if summary.failed > 0 {
+        ToastKind::Error
+    } else if summary.over > 0 {
+        ToastKind::Warn
+    } else {
+        ToastKind::Success
+    };
+    Some((kind, format!("Finished: {}", parts.join(", "))))
+}
+
+fn display_file_name(input_path: &str) -> &str {
+    Path::new(input_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(input_path)
 }
 
 /// 每次显式 Run 分配一个新输出；run_single_task 内的尺寸重试继续复用它。
@@ -126,6 +197,7 @@ pub async fn run_all(
     let mut index = 0usize;
     // 输出目录失败每轮只弹一次 toast；其余行靠各自的 Alert + 错误详情呈现
     let mut output_toasted = false;
+    let mut summary = BatchSummary::default();
     // WebCodecs VP9 caps：每次 Run 探一次（glue 已由探测阶段加载，毫秒级）；
     // 桌面恒 true（wasm 分发不执行，值无消费方）
     #[cfg(target_arch = "wasm32")]
@@ -135,8 +207,10 @@ pub async fn run_all(
     // 动态读取队列长度：允许运行中拖入新文件
     while let Some(entry) = ctx.tasks.cloned().get(index).cloned() {
         if *ctx.cancel.peek() {
+            summary.cancelled = true;
             break;
         }
+        let name = display_file_name(&entry.mirror.input_path).to_string();
         // 运行中拖入的新文件可能仍在探测：等镜像出结果再起——否则
         // write_back_probe 在主线程撞 worker 锁（UI 冻结）、wasm 端
         // prepare_web_job 读到空时长误 Alert。探测超时（挂起的 IO）则置 Alert 跳过：
@@ -148,10 +222,10 @@ pub async fn run_all(
                 waited += PROBE_POLL;
             }
             if is_probing(&ctx, index) && !*ctx.cancel.peek() {
-                let msg = format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
-                ctx.touch_entry(index, |e| e.error = Some(msg.clone()));
+                let err = format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
+                ctx.touch_entry(index, |e| e.error = Some(err.clone()));
                 ctx.with_task(index, |t| t.status = Status::Alert);
-                ctx.push_toast(ToastKind::Error, msg);
+                summary.record(&name, TaskOutcome::Failed(err));
                 index += 1;
             }
             continue;
@@ -177,24 +251,30 @@ pub async fn run_all(
             ctx.with_task(index, |t| t.status = Status::Alert);
             if !output_toasted {
                 output_toasted = true;
-                ctx.push_toast(ToastKind::Error, msg);
+                ctx.push_toast(ToastKind::Error, msg.clone());
             }
+            summary.record(&name, TaskOutcome::Failed(msg));
             let total = ctx.tasks.peek().len().max(1);
             ctx.overall_progress.set((index + 1) as f32 / total as f32);
             index += 1;
             continue;
         }
 
-        match run_single_task(&mut ctx, &entry, index, progress_tx.clone(), webcodecs_ok).await {
-            TaskOutcome::Advanced => index += 1,
-            TaskOutcome::Cancelled => {
-                // 复位（progress/状态）由 run_single_task 完成，这里只记日志。
-                log::info!("queue cancelled at '{}'", entry.mirror.input_path);
-                break;
-            }
+        let outcome = run_single_task(&mut ctx, &entry, index, progress_tx.clone(), webcodecs_ok).await;
+        let cancelled = matches!(outcome, TaskOutcome::Cancelled);
+        summary.record(&name, outcome);
+        if cancelled {
+            log::info!("queue cancelled at '{}'", entry.mirror.input_path);
+            break;
         }
+        index += 1;
     }
 
+    if !output_toasted
+        && let Some((kind, msg)) = format_batch_summary(&summary)
+    {
+        ctx.push_toast(kind, msg);
+    }
     ctx.running.set(false);
 }
 
@@ -213,14 +293,11 @@ async fn run_single_task(
     // input_path 在桌面是完整路径（Windows Path 两个分隔符都识别），在 wasm 是
     // file.name（无分隔符）——std 语义都覆盖；非文件路径兜底回原串
     let input_path = &entry.mirror.input_path;
-    let name = Path::new(input_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(input_path.as_str());
+    let name = display_file_name(input_path);
 
     // 取消桥接：watcher 轮询 UI 信号，置位后 run_with_progress 内 kill ffmpeg
     let Some(cancel_flag) = task_arc.lock().ok().map(|t| Arc::clone(&t.cancel_flag)) else {
-        return TaskOutcome::Advanced;
+        return TaskOutcome::Failed("transcoder lock poisoned".to_string());
     };
     // watcher 闭包 move 一份；转码分支再 clone 一份
     let cancel_flag_watcher = Arc::clone(&cancel_flag);
@@ -241,6 +318,7 @@ async fn run_single_task(
 
     let mut retry: u8 = 0;
     let mut cancelled = false;
+    let mut outcome = TaskOutcome::Done;
 
     'attempt: loop {
         if *ctx.cancel.peek() {
@@ -332,7 +410,7 @@ async fn run_single_task(
                         if let Some(w) = watcher.take() {
                             w.cancel();
                         }
-                        return TaskOutcome::Advanced;
+                        return TaskOutcome::Failed("transcoder lock poisoned".to_string());
                     };
                     t.prepare_web_job(webcodecs_ok)
                 };
@@ -390,7 +468,6 @@ async fn run_single_task(
                 // 取消：不标 Alert，错误详情也不写，状态由下方复位
                 cancelled = true;
                 log::info!("{name}: cancelled");
-                ctx.push_toast(ToastKind::Info, format!("Task cancelled: {name}"));
             } else {
                 // 与 iced NextProcess(Err) 一致：标记 Alert 后跳到下一个任务。
                 // 半成品（无 trailer 的 webm 等）与 cancel 路径同法清理，
@@ -406,9 +483,10 @@ async fn run_single_task(
                     t.output_size = None;
                     t.output_bytes = None;
                 }
-                ctx.touch_entry(index, |e| e.error = Some(err.to_string()));
+                let err_text = err.to_string();
+                ctx.touch_entry(index, |e| e.error = Some(err_text.clone()));
                 ctx.with_task(index, |t| t.status = Status::Alert);
-                ctx.push_toast(ToastKind::Error, err.to_string());
+                outcome = TaskOutcome::Failed(err_text);
             }
             break 'attempt;
         };
@@ -452,7 +530,7 @@ async fn run_single_task(
                 }
             })
             .unwrap_or(Decision::Advance);
-        if let Some(msg) = size_err {
+        if let Some(msg) = size_err.clone() {
             ctx.touch_entry(index, |e| e.error = Some(msg));
         }
 
@@ -460,10 +538,6 @@ async fn run_single_task(
             Decision::Retry => {
                 retry += 1;
                 log::info!("{name}: retrying ({retry}/{max_retry})");
-                ctx.push_toast(
-                    ToastKind::Warn,
-                    format!("Output over size limit, retrying ({retry}/{max_retry})"),
-                );
                 continue 'attempt;
             }
             Decision::Advance => {
@@ -484,13 +558,15 @@ async fn run_single_task(
                             }
                             #[cfg(target_arch = "wasm32")]
                             log::info!("{name} -> {kb}");
-                            ctx.push_toast(ToastKind::Success, format!("{name} -> {kb}"));
+                            outcome = TaskOutcome::Done;
                         }
                         Status::SizeExcess => {
                             log::warn!("{name} still over size limit ({kb})");
-                            ctx.push_toast(
-                                ToastKind::Warn,
-                                format!("{name} still over size limit ({kb})"),
+                            outcome = TaskOutcome::OverLimit;
+                        }
+                        Status::Alert => {
+                            outcome = TaskOutcome::Failed(
+                                size_err.unwrap_or_else(|| "failed to check output size".into()),
                             );
                         }
                         _ => {}
@@ -520,7 +596,7 @@ async fn run_single_task(
         ctx.with_task(index, |t| t.status = Status::Pending);
         return TaskOutcome::Cancelled;
     }
-    TaskOutcome::Advanced
+    outcome
 }
 
 #[cfg(test)]
@@ -614,5 +690,65 @@ mod tests {
         assert_eq!(decide(Some(1.0), true, 0, 3), Decision::Advance);
         // check_size 失败 / 拿不到大小 → Advance（调用处置 Alert）
         assert_eq!(decide(None, true, 0, 3), Decision::Advance);
+    }
+
+    #[test]
+    fn batch_summary_formats_expected_messages() {
+        use super::{BatchSummary, ToastKind, format_batch_summary};
+
+        let empty = BatchSummary::default();
+        assert_eq!(format_batch_summary(&empty), None);
+
+        let all_done = BatchSummary {
+            done: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_batch_summary(&all_done),
+            Some((ToastKind::Success, "Finished: 5 done".to_string()))
+        );
+
+        let mixed = BatchSummary {
+            done: 3,
+            over: 1,
+            failed: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_batch_summary(&mixed),
+            Some((
+                ToastKind::Error,
+                "Finished: 3 done, 1 over limit, 2 failed".to_string()
+            ))
+        );
+
+        let single_fail = BatchSummary {
+            failed: 1,
+            single_error: Some(("clip.mp4".to_string(), "invalid data".to_string())),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_batch_summary(&single_fail),
+            Some((ToastKind::Error, "clip.mp4: invalid data".to_string()))
+        );
+
+        let cancelled_partial = BatchSummary {
+            done: 2,
+            cancelled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_batch_summary(&cancelled_partial),
+            Some((ToastKind::Info, "Run cancelled (2 done)".to_string()))
+        );
+
+        let cancelled_empty = BatchSummary {
+            cancelled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_batch_summary(&cancelled_empty),
+            Some((ToastKind::Info, "Run cancelled".to_string()))
+        );
     }
 }

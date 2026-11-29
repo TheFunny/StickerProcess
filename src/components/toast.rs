@@ -49,6 +49,7 @@ impl ToastKind {
 pub fn ToastContainer() -> Element {
     let mut ctx = use_context::<UiState>();
     let toasts = ctx.toasts.cloned();
+    let show_dismiss_all = toasts.len() >= 2;
 
     rsx! {
         div { class: "toast-container", "aria-live": "polite",
@@ -73,6 +74,13 @@ pub fn ToastContainer() -> Element {
                         onclick: move |_| ctx.dismiss_toast(toast.id),
                         crate::components::icon::IconClose {}
                     }
+                }
+            }
+            if show_dismiss_all {
+                button {
+                    class: "btn btn-mini toast-dismiss-all",
+                    onclick: move |_| ctx.dismiss_all_toasts(),
+                    "Dismiss all"
                 }
             }
         }
