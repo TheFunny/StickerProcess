@@ -151,6 +151,7 @@ impl Transcoder {
         let scale = scale_filter(self.target_width, self.target_height);
         let spec = video_filter_spec(scale.as_deref(), self.target_fps);
         let mut graph = build_graph(in_w, in_h, in_pix, in_tb, sar, out_pix, spec.as_deref())?;
+        let filter_out_tb = sink_time_base(&mut graph, in_tb);
 
         // 编码器（open 推迟到首帧：宽高以滤镜输出为准；setter 都在 Video 包装上）
         let codec = ffmpeg::codec::encoder::find_by_name("libvpx-vp9")
@@ -249,7 +250,7 @@ impl Transcoder {
                             // VFR/异常源可能出现 pts=None 或非单调的帧；libvpx
                             // 拿到 NOPTS/回退时间戳会产生损坏输出。统一走
                             // next_pts：重缩放并钳位为 last+1ms，保证严格递增。
-                            let pts = next_pts(last_pts, oframe.pts(), in_tb, OUT_TB);
+                            let pts = next_pts(last_pts, oframe.pts(), filter_out_tb, OUT_TB);
                             last_pts = Some(pts);
                             oframe.set_pts(Some(pts));
                             // 解码器（apng/png）把每帧标成 I 帧，libvpx 见 I 即强制关键帧，
@@ -562,6 +563,20 @@ fn sink_frame(
     graph.get("out").unwrap().sink().frame(frame)
 }
 
+/// 取滤镜图输出端（buffersink）的实际时间基：
+/// `fps` 滤镜会把输出端时间基改为 `1 / target_fps`，`oframe.pts()` 落在该基下。
+fn sink_time_base(graph: &mut ffmpeg::filter::Graph, fallback: Rational) -> Rational {
+    let Some(out) = graph.get("out") else {
+        return fallback;
+    };
+    let raw = unsafe { ffmpeg::ffi::av_buffersink_get_time_base(out.as_ptr()) };
+    if raw.num > 0 && raw.den > 0 {
+        Rational(raw.num, raw.den)
+    } else {
+        fallback
+    }
+}
+
 /// 编码器 open 失败映射：EncoderNotFound 单列（本机无 libvpx 时显式报错，
 /// 不静默回退 sidecar），其余归 Encoder。
 fn map_open_err(e: ffmpeg::Error) -> TranscodeError {
@@ -738,6 +753,57 @@ mod tests {
         assert!(size > 0, "encoded webm must be non-empty");
         let ictx = ffmpeg::format::input(&output).unwrap();
         assert!(ictx.streams().best(ffmpeg::media::Type::Video).is_some());
+
+        let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
+    }
+
+    #[test]
+    fn inprocess_force_fps_preserves_duration() {
+        let input = std::env::temp_dir().join(format!("stp_fps_in_{}.mp4", std::process::id()));
+        let output =
+            std::env::temp_dir().join(format!("stp_fps_out_{}.webm", std::process::id()));
+        let _ = std::fs::remove_file(&input);
+        let _ = std::fs::remove_file(&output);
+
+        // 50 frames at 25fps = 2.0s
+        let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\n".to_vec();
+        let frame_bytes = vec![0x80u8; 32 * 32 * 3 / 2];
+        for _ in 0..50 {
+            y4m.extend_from_slice(b"FRAME\n");
+            y4m.extend_from_slice(&frame_bytes);
+        }
+        std::fs::write(&input, &y4m).unwrap();
+
+        let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
+        t.media_file.set_duration(2.0);
+        t.probe().unwrap();
+        t.target_fps = 10.0;
+        t.duration_patch = false;
+        t.set_output(&output);
+        t.run_inprocess(|_| {}).unwrap();
+
+        let mut ictx = ffmpeg::format::input(&output).unwrap();
+        let stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let stream_index = stream.index();
+        let tb = f64::from(stream.time_base());
+        let mut packets = 0usize;
+        let mut max_pts_sec = 0.0f64;
+        for (s, p) in ictx.packets().flatten() {
+            if s.index() == stream_index {
+                packets += 1;
+                if let Some(pts) = p.pts() {
+                    max_pts_sec = max_pts_sec.max(pts as f64 * tb);
+                }
+            }
+        }
+        assert!(
+            (18..=22).contains(&packets),
+            "expected ~20 packets at 10fps over 2s, got {packets}"
+        );
+        assert!(
+            (1.5..=2.5).contains(&max_pts_sec),
+            "expected max packet pts ~1.9s, got {max_pts_sec}s"
+        );
 
         let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
     }
