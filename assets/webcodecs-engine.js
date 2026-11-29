@@ -110,7 +110,22 @@
             10000,
             "mp4 metadata timeout"
           );
-          return { duration: isFinite(v.duration) ? v.duration : 0, apng: false };
+          if (v.duration === Infinity) {
+            v.currentTime = 1e10;
+            await withTimeout(
+              new Promise((res) => {
+                const done = () => res();
+                v.onseeked = done;
+                v.ontimeupdate = done;
+              }),
+              2000,
+              "seek duration timeout"
+            ).catch(() => {});
+          }
+          const dur = isFinite(v.duration) && v.duration > 0
+            ? v.duration
+            : (isFinite(v.currentTime) && v.currentTime > 0 ? v.currentTime : 0);
+          return { duration: dur, apng: false };
         } finally {
           URL.revokeObjectURL(url);
         }

@@ -200,17 +200,13 @@ impl MediaFile {
             .streams()
             .best(ffmpeg::media::Type::Video)
             .ok_or(ffmpeg::Error::StreamNotFound)?;
+        let video_stream_index = ist.index();
 
         let decoder = ffmpeg::codec::context::Context::from_parameters(ist.parameters())?
             .decoder()
             .video()?;
 
         let id = decoder.id();
-        // 动画 webp / apng 容器无 duration（ffprobe N/A），需累加 packet 时长。
-        let sum_packets = matches!(
-            id,
-            ffmpeg::codec::id::Id::WEBP_ANIM | ffmpeg::codec::id::Id::APNG
-        );
 
         match id {
             ffmpeg::codec::id::Id::PNG
@@ -244,29 +240,67 @@ impl MediaFile {
                         ffmpeg::codec::id::Id::WEBP_ANIM => {
                             MediaType::Video(VideoType::AnimatedWebP)
                         }
+                        ffmpeg::codec::id::Id::VP8 | ffmpeg::codec::id::Id::VP9 => {
+                            MediaType::Video(VideoType::Webm)
+                        }
                         _ => MediaType::Video(VideoType::Mp4),
                     });
                 }
-                MediaType::Video(_) => {}
+                MediaType::Video(_) => {
+                    // 纠正错扩展名的动图容器（如把 GIF/APNG/动画 WebP 改名成 .mp4/.webm）
+                    let corrected = match id {
+                        ffmpeg::codec::id::Id::GIF => Some(VideoType::Gif),
+                        ffmpeg::codec::id::Id::APNG => Some(VideoType::Apng),
+                        ffmpeg::codec::id::Id::WEBP_ANIM => Some(VideoType::AnimatedWebP),
+                        _ => None,
+                    };
+                    if let Some(v_type) = corrected {
+                        self.r#type = Some(MediaType::Video(v_type));
+                    }
+                }
             },
         };
         if duration > 0f64 {
             self.duration = Some(duration);
-        } else if sum_packets {
-            // 容器无 duration：累加 packet pts+duration，取末包上界即总时长。
-            // webp stream tb 1/1000；apng packet duration 即 fcTL 延迟（tb 1/100000，实测）。
-            let mut end = 0f64;
-            for (s, p) in ictx.packets().flatten() {
-                let tb = f64::from(s.time_base());
-                let d = (p.duration().max(0) as f64) * tb;
-                end = end.max(p.pts().unwrap_or(0) as f64 * tb + d);
-            }
-            if end > 0.0 {
-                self.duration = Some(end);
+        } else if matches!(self.r#type, Some(MediaType::Video(_))) {
+            // 容器无 duration（流式 webm、gif、apng、动画 webp）：按视频流 packet span/累加推算。
+            let packet_iter = ictx
+                .packets()
+                .flatten()
+                .filter(|(s, _)| s.index() == video_stream_index)
+                .map(|(s, p)| {
+                    let tb = f64::from(s.time_base());
+                    let pts = p.pts().map(|v| v as f64 * tb);
+                    let dur = (p.duration().max(0) as f64) * tb;
+                    (pts, dur)
+                });
+            if let Some(est) = estimate_packet_duration(packet_iter) {
+                self.duration = Some(est);
             }
         }
         Ok(())
     }
+}
+
+/// 从数据包 `(pts_sec, dur_sec)` 序列推算媒体时长：优先跨度 `max_end - min_pts`
+/// （消除非零 `start_time` 偏移），缺 `pts` 时回退包时长累加。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn estimate_packet_duration(packets: impl Iterator<Item = (Option<f64>, f64)>) -> Option<f64> {
+    let mut min_pts: Option<f64> = None;
+    let mut max_end = 0.0f64;
+    let mut sum_dur = 0.0f64;
+    for (pts, dur) in packets {
+        let dur = dur.max(0.0);
+        sum_dur += dur;
+        if let Some(p) = pts {
+            min_pts = Some(min_pts.map_or(p, |m| m.min(p)));
+            max_end = max_end.max(p + dur);
+        }
+    }
+    let span = min_pts.map(|m| (max_end - m).max(0.0)).unwrap_or(0.0);
+    (span > 0.0)
+        .then_some(span)
+        .or_else(|| (sum_dur > 0.0).then_some(sum_dur))
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -534,5 +568,21 @@ mod tests {
         assert!(media.output().is_some());
         media.clear_output();
         assert!(media.output().is_none());
+    }
+
+    #[test]
+    fn estimate_packet_duration_handles_offsets_and_missing_pts() {
+        let normal = estimate_packet_duration([(Some(0.0), 0.5), (Some(0.5), 0.5)].into_iter());
+        assert!((normal.unwrap() - 1.0).abs() < 1e-9);
+
+        // 非零 start_time 不应被算进时长
+        let offset = estimate_packet_duration([(Some(10.0), 0.5), (Some(10.5), 0.5)].into_iter());
+        assert!((offset.unwrap() - 1.0).abs() < 1e-9);
+
+        // 缺 pts 时累加包时长
+        let no_pts = estimate_packet_duration([(None, 0.1), (None, 0.25)].into_iter());
+        assert!((no_pts.unwrap() - 0.35).abs() < 1e-9);
+
+        assert_eq!(estimate_packet_duration(std::iter::empty()), None);
     }
 }

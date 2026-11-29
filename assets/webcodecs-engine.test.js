@@ -223,3 +223,32 @@ test("video transcode enforces fps, reuses OffscreenCanvas, and waits for in-fli
   assert.deepEqual(encodedTimestamps, [0, 100000], "fps=10 must skip intermediate 16ms/33ms frames and include final in-flight frame");
   assert.equal(flushed, true);
 });
+
+test("native probe resolves Chrome Infinity duration webm via seek fallback", async () => {
+  global.window = global;
+  global.URL.createObjectURL = () => "blob:inf-webm";
+  global.URL.revokeObjectURL = () => {};
+  global.document = {
+    createElement: () => {
+      let time = 0;
+      const el = {
+        preload: "",
+        duration: Infinity,
+        set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+        get currentTime() { return time; },
+        set currentTime(val) {
+          if (val > 1e5) {
+            time = 2.75;
+            el.duration = 2.75;
+            setTimeout(() => el.onseeked?.(), 0);
+          }
+        },
+      };
+      return el;
+    },
+  };
+
+  (0, eval)(source);
+  const res = await global.stickerNativeProbe("stream.webm", new Uint8Array([1]).buffer);
+  assert.deepEqual(res, { duration: 2.75, apng: false });
+});

@@ -805,9 +805,9 @@ fn map_open_err(e: ffmpeg::Error) -> TranscodeError {
     }
 }
 
-/// fps → Rational（毫秒精度）。
+/// fps → Rational（毫秒精度，最低 1/1000 防小正数取整成 0）。
 fn fps_rational(fps: f64) -> Rational {
-    Rational((fps * 1000.0).round() as i32, 1000)
+    Rational(((fps * 1000.0).round() as i32).max(1), 1000)
 }
 
 /// 下一帧输出 pts：重缩放到输出时间基，并钳位为严格递增（last+1ms）。
@@ -831,6 +831,7 @@ mod tests {
     fn fps_rational_millisecond_precision() {
         assert_eq!(fps_rational(25.0), Rational(25_000, 1000));
         assert_eq!(fps_rational(29.97), Rational(29_970, 1000));
+        assert_eq!(fps_rational(0.0001), Rational(1, 1000));
     }
 
     #[test]
