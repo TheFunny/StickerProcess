@@ -93,3 +93,15 @@ pub fn IconCheck() -> Element {
         }
     }
 }
+
+/// 下载输出文件（web 任务行 / 汇总栏）。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[component]
+pub fn IconDownload() -> Element {
+    rsx! {
+        svg { class: "ico ico-stroke", view_box: "0 0 16 16",
+            path { d: "M8 2.8v7.6M5.2 7.8 8 10.6l2.8-2.8" }
+            path { d: "M2.8 11.4v1.8h10.4v-1.8" }
+        }
+    }
+}

@@ -119,8 +119,7 @@ body {
 
 /* 键盘焦点环：与 Add File 同款 accent 外描边。浏览器默认环在暗色底上几乎看不见。
  * 菜单项改内描边：环落在项自身的圆角与 hover 底色范围内，与菜单行对齐。 */
-.btn:focus-visible,
-.btn-link:focus-visible {
+.btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -323,7 +322,28 @@ body {
 }
 
 .task-row .path {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   flex: 1;
+  min-width: 80px;
+  overflow: hidden;
+}
+
+.path-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 父目录优先收缩到 0，确保狭窄窗口下先隐藏目录再截断文件名 */
+.path-dir {
+  flex: 0 999 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -338,7 +358,6 @@ body {
   color: inherit;
   font: inherit;
   text-align: left;
-  min-width: 0;
   cursor: pointer;
 }
 
@@ -1002,16 +1021,6 @@ body {
   border-radius: 5px;
 }
 
-.btn-link {
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-  font: inherit;
-  text-decoration: underline dotted;
-  text-underline-offset: 3px;
-}
-
 /* 移除按钮 hover 红色警示 */
 .btn-mini.btn-remove:hover:not(:disabled) {
   background: var(--danger);
@@ -1019,23 +1028,10 @@ body {
   color: #fff;
 }
 
-/* 输出产物：文件名是动作（打开目录/下载），size 只读 */
-/* 放在 .btn-link 之后 + 提高一级特异性：.btn-link 的 font: inherit 会把 12px 顶掉 */
-.btn-link.out-name {
-  font-size: 12px;
-  color: var(--fg-muted);
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.btn-link.out-name:hover {
-  color: var(--fg);
-}
-
 .out-size {
-  margin-left: 6px;
+  flex: none;
+  white-space: nowrap;
+  margin-left: 0;
   font-size: 14px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;

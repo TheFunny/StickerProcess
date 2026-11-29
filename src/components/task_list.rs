@@ -140,6 +140,11 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
         Some(err) => format!("{}\n{}", entry.mirror.input_path, err),
         None => entry.mirror.input_path.clone(),
     };
+    let (file_name, parent_dir) = split_display_path(&entry.mirror.input_path);
+    #[cfg(target_arch = "wasm32")]
+    let out_icon = rsx! { crate::components::icon::IconDownload {} };
+    #[cfg(not(target_arch = "wasm32"))]
+    let out_icon = rsx! { crate::components::icon::IconOpenExternal {} };
 
     rsx! {
         div {
@@ -180,53 +185,54 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                             ctx.show_preview.set(Some(index));
                         }
                     },
-                    "{entry.mirror.input_path}"
+                    span { class: "path-name", "{file_name}" }
+                    if let Some(dir) = parent_dir {
+                        span { class: "path-dir", "{dir}" }
+                    }
                 }
                 if let Some(pct) = pct {
                     span { class: "pct", "{(pct * 100.0).round()}%" }
-                } else if let Some((name, size)) = output {
-                    // 文件名 = 动作（打开目录 / 下载），size = 只读标记：两者行为分开
-                    span { class: "out-file",
-                        button {
-                            class: "btn-link out-name",
-                            title: "{out_action}",
-                            onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
-                            onclick: move |evt: Event<MouseData>| {
-                                evt.stop_propagation();
-                                // 在文件管理器中定位并选中输出文件
-                                #[cfg(not(target_arch = "wasm32"))]
-                                if let Some(path) = select_path.as_ref() {
-                                    ctx.reveal_output_file(path);
-                                }
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    // web：从内存 output_bytes 触发浏览器下载
-                                    // （已用 CDP 下载目录做过落盘验证）
-                                    let name = entry
-                                        .mirror
-                                        .output_file_name
-                                        .clone()
-                                        .unwrap_or_else(|| "sticker.webm".into());
-                                    let bytes = transcoder
-                                        .lock()
-                                        .ok()
-                                        .and_then(|t| t.output_bytes.clone());
-                                    match bytes {
-                                        Some(bytes)
-                                            if crate::transcoder::web::sticker_download(
-                                                &bytes, &name,
-                                            )
-                                            .is_ok() => {}
-                                        // 失败原先只写 log（wasm 无日志后端 = 静默），给用户看得见的反馈
-                                        _ => {
-                                            ctx.push_toast(ToastKind::Error, "Download failed");
-                                        }
+                } else if let Some((out_name, size)) = output {
+                    span { class: "out-size {size_class}", title: "{out_name}", "{size}" }
+                    button {
+                        class: "btn btn-mini btn-icon",
+                        title: "{out_action} ({out_name})",
+                        "aria-label": "{out_action}",
+                        onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
+                        onclick: move |evt: Event<MouseData>| {
+                            evt.stop_propagation();
+                            // 在文件管理器中定位并选中输出文件
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(path) = select_path.as_ref() {
+                                ctx.reveal_output_file(path);
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                // web：从内存 output_bytes 触发浏览器下载
+                                // （已用 CDP 下载目录做过落盘验证）
+                                let name = entry
+                                    .mirror
+                                    .output_file_name
+                                    .clone()
+                                    .unwrap_or_else(|| "sticker.webm".into());
+                                let bytes = transcoder
+                                    .lock()
+                                    .ok()
+                                    .and_then(|t| t.output_bytes.clone());
+                                match bytes {
+                                    Some(bytes)
+                                        if crate::transcoder::web::sticker_download(
+                                            &bytes, &name,
+                                        )
+                                        .is_ok() => {}
+                                    // 失败原先只写 log（wasm 无日志后端 = 静默），给用户看得见的反馈
+                                    _ => {
+                                        ctx.push_toast(ToastKind::Error, "Download failed");
                                     }
                                 }
-                            },
-                            "{name}"
-                        }
-                        span { class: "out-size {size_class}", "{size}" }
+                            }
+                        },
+                        {out_icon}
                     }
                 }
                 if let Some(elapsed) = elapsed_text {
@@ -298,5 +304,43 @@ fn format_elapsed(ms: u64) -> String {
         format!("{}m{:02}s", secs / 60, secs % 60)
     } else {
         format!("{}.{:01}s", secs, (ms % 1000) / 100)
+    }
+}
+
+/// 拆分展示路径为 `(文件名, 可选父目录)`，同时兼容 `/` 与 `\` 分隔符。
+fn split_display_path(path: &str) -> (&str, Option<&str>) {
+    match path.rfind(['/', '\\']) {
+        Some(pos) => {
+            let file = &path[pos + 1..];
+            let dir = &path[..pos];
+            if file.is_empty() {
+                (path, None)
+            } else if dir.is_empty() {
+                (file, Some(&path[..=pos]))
+            } else {
+                (file, Some(dir))
+            }
+        }
+        None => (path, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_display_path;
+
+    #[test]
+    fn split_display_path_separates_file_and_parent() {
+        assert_eq!(
+            split_display_path("/Users/demo/pack/cat.mp4"),
+            ("cat.mp4", Some("/Users/demo/pack"))
+        );
+        assert_eq!(
+            split_display_path(r"C:\Users\demo\pack\dog.webp"),
+            ("dog.webp", Some(r"C:\Users\demo\pack"))
+        );
+        assert_eq!(split_display_path("/root.png"), ("root.png", Some("/")));
+        assert_eq!(split_display_path("sticker.gif"), ("sticker.gif", None));
+        assert_eq!(split_display_path("/trailing/"), ("/trailing/", None));
     }
 }
