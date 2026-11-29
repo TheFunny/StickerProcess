@@ -179,6 +179,16 @@ fn probe_semaphore() -> &'static tokio::sync::Semaphore {
     SEM.get_or_init(|| tokio::sync::Semaphore::new(probe_concurrency_limit()))
 }
 
+/// 更新任务大小系数；若任务原本已完成，切回 Pending 以便按新系数重跑。
+fn apply_factor_update(t: &mut Transcoder, factor: f64) {
+    if let Some(f) = t.size_factor.as_mut() {
+        *f = factor;
+    }
+    if t.status == Status::Done {
+        t.status = Status::Pending;
+    }
+}
+
 /// 统计队列当前常驻内存的总字节数（输入 + 已生成输出）。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn queue_memory_bytes(tasks: &[TaskEntry]) -> u64 {
@@ -682,9 +692,32 @@ impl UiState {
             );
         }
     }
-    /// 重试单个任务：Alert/SizeExcess → Pending（保留用户系数，重跑由 Run 触发）。
+    /// 重试/重跑单个任务：立即按单任务模式启动转码（保留用户系数）。
     pub fn retry_task(&mut self, index: usize) {
+        self.start_run_single(index);
+    }
+
+    /// 立即仅重跑第 `index` 个任务。
+    pub fn start_run_single(&mut self, index: usize) {
+        if self.running.cloned() {
+            return;
+        }
+        let eligible = self
+            .tasks
+            .read()
+            .get(index)
+            .is_some_and(|e| !matches!(e.mirror.status, Status::Probing | Status::Processing));
+        if !eligible {
+            return;
+        }
         self.with_task(index, |t| t.status = Status::Pending);
+        self.touch_entry(index, |e| e.error = None);
+        self.launch_run(crate::runner::RunScope::Single(index));
+    }
+
+    /// 更新任务系数；已完成任务会自动退回 Pending。
+    pub fn set_task_factor(&mut self, index: usize, factor: f64) {
+        self.with_task(index, |t| apply_factor_update(t, factor));
     }
 
     /// 移除单个任务（任意状态）。删除一律留撤销槽——误点 ✕ 与按 Delete 同一个口。
@@ -799,7 +832,7 @@ impl UiState {
     }
 
     /// 点击 Run：建输出目录后启动异步转码循环。
-    /// 已完成（Done）的任务不重跑——要重转先点行内 Re-run 退回 Pending。
+    /// 已完成（Done）的任务不重跑——要重转点行内 Re-run 或调整系数。
     pub fn start_run(&mut self) {
         if self.running.cloned() || self.tasks.cloned().is_empty() {
             return;
@@ -825,6 +858,10 @@ impl UiState {
             self.push_toast(ToastKind::Info, "Waiting for probing to finish");
             return;
         }
+        self.launch_run(crate::runner::RunScope::All);
+    }
+
+    fn launch_run(&mut self, scope: crate::runner::RunScope) {
         // wasm：无输出目录概念，跳过创建与校验
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -927,7 +964,7 @@ impl UiState {
             }
         });
 
-        spawn(crate::runner::run_all(*self, progress_tx));
+        spawn(crate::runner::run_tasks(*self, progress_tx, scope));
     }
 
     /// 打开输出目录（桌面）。失败弹 toast 而不是只写日志——web 端没有日志后端，
@@ -1239,6 +1276,25 @@ mod tests {
         trim_toasts(&mut list, 4);
         let ids: Vec<u64> = list.iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn apply_factor_update_marks_done_pending_and_keeps_others() {
+        use super::{Status, Transcoder, apply_factor_update};
+
+        let mut done = Transcoder::new(MediaFile::new(Path::new("a.mp4")));
+        done.status = Status::Done;
+        done.size_factor = Some(1.0);
+        apply_factor_update(&mut done, 0.8);
+        assert_eq!(done.size_factor, Some(0.8));
+        assert_eq!(done.status, Status::Pending);
+
+        let mut over = Transcoder::new(MediaFile::new(Path::new("b.mp4")));
+        over.status = Status::SizeExcess;
+        over.size_factor = Some(0.7);
+        apply_factor_update(&mut over, 0.5);
+        assert_eq!(over.size_factor, Some(0.5));
+        assert_eq!(over.status, Status::SizeExcess);
     }
 }
 

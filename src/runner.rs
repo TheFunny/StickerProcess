@@ -86,6 +86,12 @@ enum Decision {
     Advance,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunScope {
+    All,
+    Single(usize),
+}
+
 enum TaskOutcome {
     Done,
     OverLimit,
@@ -190,11 +196,11 @@ fn is_probing(ctx: &UiState, index: usize) -> bool {
         .is_some_and(|e| e.mirror.status == Status::Probing)
 }
 
-pub async fn run_all(
+pub async fn run_tasks(
     mut ctx: UiState,
     progress_tx: tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
+    scope: RunScope,
 ) {
-    let mut index = 0usize;
     // 输出目录失败每轮只弹一次 toast；其余行靠各自的 Alert + 错误详情呈现
     let mut output_toasted = false;
     let mut summary = BatchSummary::default();
@@ -204,70 +210,102 @@ pub async fn run_all(
     let webcodecs_ok = crate::transcoder::web::webcodecs_supported().await;
     #[cfg(not(target_arch = "wasm32"))]
     let webcodecs_ok = true;
-    // 动态读取队列长度：允许运行中拖入新文件
-    while let Some(entry) = ctx.tasks.cloned().get(index).cloned() {
-        if *ctx.cancel.peek() {
-            summary.cancelled = true;
-            break;
-        }
-        let name = display_file_name(&entry.mirror.input_path).to_string();
-        // 运行中拖入的新文件可能仍在探测：等镜像出结果再起——否则
-        // write_back_probe 在主线程撞 worker 锁（UI 冻结）、wasm 端
-        // prepare_web_job 读到空时长误 Alert。探测超时（挂起的 IO）则置 Alert 跳过：
-        // 否则 run_all 与 start_run 的 Probing 守卫让队列与 Run 永久不可用。
-        if matches!(entry.mirror.status, Status::Probing) {
-            let mut waited = std::time::Duration::ZERO;
-            while is_probing(&ctx, index) && !*ctx.cancel.peek() && waited < PROBE_TIMEOUT {
-                crate::timers::sleep(PROBE_POLL).await;
-                waited += PROBE_POLL;
-            }
-            if is_probing(&ctx, index) && !*ctx.cancel.peek() {
-                let err = format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
-                ctx.touch_entry(index, |e| e.error = Some(err.clone()));
-                ctx.with_task(index, |t| t.status = Status::Alert);
-                summary.record(&name, TaskOutcome::Failed(err));
+
+    match scope {
+        RunScope::All => {
+            let mut index = 0usize;
+            // 动态读取队列长度：允许运行中拖入新文件
+            while let Some(entry) = ctx.tasks.cloned().get(index).cloned() {
+                if *ctx.cancel.peek() {
+                    summary.cancelled = true;
+                    break;
+                }
+                let name = display_file_name(&entry.mirror.input_path).to_string();
+                if matches!(entry.mirror.status, Status::Probing) {
+                    let mut waited = std::time::Duration::ZERO;
+                    while is_probing(&ctx, index) && !*ctx.cancel.peek() && waited < PROBE_TIMEOUT
+                    {
+                        crate::timers::sleep(PROBE_POLL).await;
+                        waited += PROBE_POLL;
+                    }
+                    if is_probing(&ctx, index) && !*ctx.cancel.peek() {
+                        let err = format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
+                        ctx.touch_entry(index, |e| e.error = Some(err.clone()));
+                        ctx.with_task(index, |t| t.status = Status::Alert);
+                        summary.record(&name, TaskOutcome::Failed(err));
+                        index += 1;
+                    }
+                    continue;
+                }
+                // Done 不重跑（用户要重转走行内 Re-run）；整体进度按位次照常推进。
+                if entry.mirror.status == Status::Done {
+                    let total = ctx.tasks.peek().len().max(1);
+                    ctx.overall_progress.set((index + 1) as f32 / total as f32);
+                    index += 1;
+                    continue;
+                }
+                let settings = ctx.settings.peek().clone();
+                if let Err(msg) = set_output_for_run(
+                    &entry.transcoder,
+                    &settings.output_dir,
+                    settings.keep_input_name,
+                ) {
+                    ctx.touch_entry(index, |e| e.error = Some(msg.clone()));
+                    ctx.with_task(index, |t| t.status = Status::Alert);
+                    if !output_toasted {
+                        output_toasted = true;
+                        ctx.push_toast(ToastKind::Error, msg.clone());
+                    }
+                    summary.record(&name, TaskOutcome::Failed(msg));
+                    let total = ctx.tasks.peek().len().max(1);
+                    ctx.overall_progress.set((index + 1) as f32 / total as f32);
+                    index += 1;
+                    continue;
+                }
+
+                let outcome =
+                    run_single_task(&mut ctx, &entry, index, progress_tx.clone(), webcodecs_ok)
+                        .await;
+                let cancelled = matches!(outcome, TaskOutcome::Cancelled);
+                summary.record(&name, outcome);
+                if cancelled {
+                    log::info!("queue cancelled at '{}'", entry.mirror.input_path);
+                    break;
+                }
                 index += 1;
             }
-            continue;
         }
-        // Done 不重跑（用户要重转走行内 Re-run）；整体进度按位次照常推进。
-        if entry.mirror.status == Status::Done {
-            let total = ctx.tasks.peek().len().max(1);
-            ctx.overall_progress.set((index + 1) as f32 / total as f32);
-            index += 1;
-            continue;
-        }
-        // 每任务取当前设置（output_dir 等）
-        let settings = ctx.settings.peek().clone();
-
-        if let Err(msg) = set_output_for_run(
-            &entry.transcoder,
-            &settings.output_dir,
-            settings.keep_input_name,
-        ) {
-            // 输出目录对整队列一致：本任务置 Alert 后继续，剩余任务各自失败并留下行内
-            // 错误，不再 break 把它们静默停在 Pending。
-            ctx.touch_entry(index, |e| e.error = Some(msg.clone()));
-            ctx.with_task(index, |t| t.status = Status::Alert);
-            if !output_toasted {
-                output_toasted = true;
-                ctx.push_toast(ToastKind::Error, msg.clone());
+        RunScope::Single(target) => {
+            if let Some(entry) = ctx.tasks.cloned().get(target).cloned() {
+                let name = display_file_name(&entry.mirror.input_path).to_string();
+                let settings = ctx.settings.peek().clone();
+                if let Err(msg) = set_output_for_run(
+                    &entry.transcoder,
+                    &settings.output_dir,
+                    settings.keep_input_name,
+                ) {
+                    ctx.touch_entry(target, |e| e.error = Some(msg.clone()));
+                    ctx.with_task(target, |t| t.status = Status::Alert);
+                    output_toasted = true;
+                    ctx.push_toast(ToastKind::Error, msg.clone());
+                    summary.record(&name, TaskOutcome::Failed(msg));
+                } else {
+                    let outcome = run_single_task(
+                        &mut ctx,
+                        &entry,
+                        target,
+                        progress_tx.clone(),
+                        webcodecs_ok,
+                    )
+                    .await;
+                    let cancelled = matches!(outcome, TaskOutcome::Cancelled);
+                    summary.record(&name, outcome);
+                    if !cancelled {
+                        ctx.overall_progress.set(1.0);
+                    }
+                }
             }
-            summary.record(&name, TaskOutcome::Failed(msg));
-            let total = ctx.tasks.peek().len().max(1);
-            ctx.overall_progress.set((index + 1) as f32 / total as f32);
-            index += 1;
-            continue;
         }
-
-        let outcome = run_single_task(&mut ctx, &entry, index, progress_tx.clone(), webcodecs_ok).await;
-        let cancelled = matches!(outcome, TaskOutcome::Cancelled);
-        summary.record(&name, outcome);
-        if cancelled {
-            log::info!("queue cancelled at '{}'", entry.mirror.input_path);
-            break;
-        }
-        index += 1;
     }
 
     if !output_toasted

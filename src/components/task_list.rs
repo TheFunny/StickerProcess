@@ -251,11 +251,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                             max: 10.0,
                             disabled: running,
                             on_change: move |v| {
-                                ctx.with_task(index, move |t| {
-                                    if let Some(f) = t.size_factor.as_mut() {
-                                        *f = v;
-                                    }
-                                });
+                                ctx.set_task_factor(index, v);
                             },
                         }
                     }
