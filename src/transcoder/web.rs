@@ -415,13 +415,13 @@ async fn inject_scripts(srcs: &[&str], marker: &str) -> Result<(), TranscodeErro
         }
         let script = document
             .create_element("script")
-            .map_err(|_| TranscodeError::Engine("create script element failed".into()))?;
+            .map_err(|_| TranscodeError::Engine("create script element failed".into()))?
+            .dyn_into::<web_sys::HtmlScriptElement>()
+            .map_err(|_| TranscodeError::Engine("cast script element failed".into()))?;
         script
             .set_attribute("src", src)
             .map_err(|_| TranscodeError::Engine("set script src failed".into()))?;
-        script
-            .set_attribute("async", "false")
-            .map_err(|_| TranscodeError::Engine("set script async failed".into()))?;
+        script.set_async(false);
         let head = document
             .head()
             .ok_or_else(|| TranscodeError::Engine("no head on wasm".into()))?;
