@@ -37,7 +37,7 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
 | `src/main.rs` | Binary entry: desktop-only logger init (`pretty_env_logger`; wasm has no log backend) + Dioxus launch with window config (Windows/Linux disables default menu; macOS keeps default menu for `Cmd+C/V/X/A/Q`) |
 |`src/app.rs`|Root component; `UiState` global signals (`settings` is the single source of truth for config); `TaskEntry { transcoder, mirror: TaskMirror }`|
 | `src/config.rs` | `Settings` model (serde+toml), persisted to `%APPDATA%/StickerProcess/settings.toml` (Windows), `~/Library/Application Support/StickerProcess/settings.toml` (macOS), or `$XDG_CONFIG_HOME/StickerProcess/settings.toml` (Linux); macOS default output dir = `~/Downloads/StickerProcess`; `load`/`save`（原子写）+ `sanitize` 数值钳制 + roundtrip tests |
-| `src/runner.rs` | Async transcode loop: `run_all` (skips `Done` tasks) → `run_single_task` (size-based retry, per-task cancel watcher, `TranscodeError` handling, retry/factor logging), progress channel, toasts |
+| `src/runner.rs` | Async transcode loop: `run_tasks` (`RunScope::All` skips `Done` tasks; `RunScope::Single(index)` runs one task immediately for Retry/Re-run) → `run_single_task` (size-based retry, per-task cancel watcher, `TranscodeError` handling, retry/factor logging), progress channel, `BatchSummary` toast |
 | `src/components/` | UI widgets: `toolbar`, `task_list`, `number_field`, `drop_zone`, `progress_bar`, `toast`, `settings_panel`, `preview` |
 | `src/app.css` | Stylesheet embedded via `include_str!`; theme variables (`[data-theme="dark"]`), row/modal/toast polish |
 | `src/media.rs` | `MediaFile` model: type detection by the single `SUPPORTED` `(ext, MediaType)` table (drives入队过滤/`type_of_ext`/`dotted_exts`/空态文案) + `mime_for_ext`（预览三处共用）, `probe()` (ffmpeg codec/duration check incl. animated-webp → `Video(AnimatedWebP)` correction + packet-summed duration), duration, output path; enums; unit tests |
@@ -75,8 +75,10 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
 ## Architecture
 
 - **State**: `UiState` bundles Copy-able signals (`tasks`, `settings`,
-  `show_settings`, `show_preview`, `running`, `overall_progress`, `cancel`,
-  `toasts`) provided to components via context.
+  `show_settings`, `show_preview`, `show_compat`, `menu_open`, `running`,
+  `overall_progress`, `progress`, `active_task`, `active_stage`, `cancel`,
+  `toasts`, `undo`, plus desktop-only `dir_write_ok`/`save_pending`/`save_epoch`)
+  provided to components via context.
 - **Settings (Phase B)**: `config::Settings` is the single source of truth for all
   config (output dir, max retry, video/image size limits, retry shrink factor,
   duration factor table, forced FPS, theme, transcode `engine`, webm 时长补丁开关
@@ -88,9 +90,12 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   只有最新任务写盘，快照→写盘间无 await，保序/无撕裂与原同步写等价），关窗尾写
   由 App 的 wry `CloseRequested` 兜底；wasm 同步写 localStorage（~1KB，无窗口
   钩子语义）。写失败弹去重 toast（无日志后端/无控制台的平台上 log 即静默）。
-  Invalid output dirs (nonexistent, uncreatable parent) render the toolbar and
-  settings inputs with a red border via `Settings::output_dir_valid()`
-  (desktop only — on web both rows are not rendered at all).
+  Invalid or non-writable output dirs render the toolbar and settings inputs
+  with a red border and hint via `Settings::output_dir_state()` + shared
+  `UiState::dir_write_ok` / `check_output_dir_writable()` (checked on blur and
+  `pick_output_dir`; in settings the hint stacks below `.settings-row` and hides
+  while editing — desktop only, on web both rows are not rendered at all).
+  `Reset Defaults` preserves both `output_dir` and `theme`.
   Missing/corrupt file falls back to defaults at load; `sanitize` also **clamps
   the numeric fields** (size limits ≥16 KB, shrink factor / `duration_factors`
   0.05..=10, fps ≤240, non-finite → default) because a hand-edited toml bypasses
@@ -105,7 +110,7 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   Each queued task is a `TaskEntry { transcoder: Arc<Mutex<Transcoder>>, mirror: TaskMirror }`
   shared with background `tokio::task::spawn_blocking` workers via `Arc<Mutex<..>>`
   (deliberately NOT cloned). `TaskMirror` holds **every** render-time field
-  (path/status/output_size/factor/elapsed/error/is_video) so rendering never
+  (path/duration/status/output_size/factor/elapsed/error/is_video) so rendering never
   locks the mutex while a worker holds it during transcoding. 行内转码进度
   **刻意不在镜像里**——它是 `UiState.progress: Signal<Option<(usize, f32)>>`
   （顺序执行单槽即可；放镜像会让 10Hz 写入把整表 `tasks` 信号标脏，空转
@@ -115,23 +120,31 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   re-renders (this broke factor display, then status/error badges).
   Mirror writes go through the two write entries —
   `UiState::with_task(index, …)` for Transcoder-derived fields (locks, applies, syncs
-  status/factor/output_size/output_path/output_file_name) and
+  duration/status/factor/output_size/output_path/output_file_name) and
   `UiState::touch_entry(index, …)` (closure gets `&mut TaskMirror`) for UI-only
   mirrors (elapsed/error). Do not mutate mirrors via raw `tasks.with_mut`
-  elsewhere. Row actions: `retry_task` (Alert/SizeExcess/Done → Pending, factor
-  preserved; renders as "Retry"/"Re-run") and `remove_task` (any status).
+  elsewhere. Task rows prioritize the filename (shrinking parent dir first), show
+  a `VID`/`IMG` type tag, support `↑`/`↓` row navigation (`adjacent_row_id`),
+  and deduplicate files on enqueue (desktop by path, web by name + byte size).
+  Row/queue actions: `retry_task` calls `start_run_single` to re-run that task
+  immediately (factor preserved; renders as "Retry"/"Re-run"), `set_task_factor`
+  flips `Done` → `Pending` when an inline factor changes, `remove_task` /
+  `clear_done` / `clear_all` support undo via `UndoSlot`, and `retry_failed` in
+  `⋯` re-runs all `Alert`/`SizeExcess` tasks.
 - **Async probing**: adding a file creates the `Transcoder` without IO probing
-  (`Status::Probing`); `MediaFile::probe` runs on a background thread and flips the
-  mirror to `Pending`/`Alert`. Run is blocked while any task is probing.
+  (`Status::Probing`); `MediaFile::probe` runs on a background thread (desktop
+  bounded by `probe_semaphore`) and flips the mirror to `Pending`/`Alert`. Run is
+  blocked while any task is probing.
   `Arc::ptr_eq` guards against stale index writes if the queue shifts. Files may
-  also be dropped *while* a run is going, so `run_all` re-checks each entry and
-  waits (50 ms poll) while it is still `Probing`, and `write_back_probe` must
+  also be dropped *while* a run is going, so `run_tasks` (`RunScope::All`) re-checks
+  each entry and waits (50 ms poll) while it is still `Probing`, and `write_back_probe` must
   never touch a mirror that is already `Processing` — `with_task` locks
   synchronously on the main thread, so it would block behind the worker's
   transcode lock (frozen UI) and erase the running state; on wasm it would also
   race `prepare_web_job` into reading an empty duration (spurious `Alert`).
-- **Execution flow**: Run → `runner::run_all` async loop, which **skips `Done`
-  tasks** (re-running one goes through the row's Re-run button → `Pending`).
+- **Execution flow**: Run → `runner::run_tasks(..., RunScope::All)` async loop,
+  which **skips `Done` tasks** (re-running one goes through the row's Re-run button
+  → `RunScope::Single`, or editing its inline factor).
   Per task: assign a timestamped output path once (timestamp + 进程内单调序号防
   毫秒碰撞), set `Processing`, run
   `Transcoder::run_with_progress(engine, …)` inside `spawn_blocking` — `engine`
@@ -144,29 +157,48 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   signal only while that index is still `Processing` — stale post-completion
   updates must not resurrect the progress bar on a Done row. Then `check_size()`. If over limit,
   shrink factor (`factor = factor / excess * retry_shrink_factor`) and retry up to
-  `max_retry`, else advance.
-  Task errors mark `Alert`, push an error toast, and skip to the next task.
-  The `cancel` signal is checked between attempts; mid-task cancel bridges to
+  `max_retry`, else advance. On web, `elapsed_ms` is recorded via `js_sys::Date::now()`
+  and `exec_ffmpeg_wasm` reports `"Loading FFmpeg engine…"` via `active_stage`
+  while fetching/initializing the core.
+  Task errors set inline `.row-error` and mark `Alert`; `run_tasks` accumulates
+  outcomes into `BatchSummary` and emits a single summary toast at run end (single
+  failure includes filename + error) instead of per-task/per-retry toast storms.
+  Visible toasts are capped at `MAX_VISIBLE_TOASTS = 4` (preserving active undo
+  toast), with a `Dismiss all` button shown when ≥2 toasts are visible.
+  The `cancel` signal is checked between attempts (clicking `Cancel` disables the
+  button as `"Cancelling…"`); mid-task cancel bridges to
   `Transcoder.cancel_flag: Arc<AtomicBool>` — sidecar polls it from the event loop
   (so a *silent*, stuck ffmpeg is still killable) and from the image stdout reader,
   inprocess checks the flag each frame and returns `Cancelled`; either way the task
-  resets to `Pending` and the run stops.
+  resets to `Pending` and the run stops. `ProgressBar` shows `ActiveTask`
+  (filename / retry count / web core stage / `"Cancelling…"`) and hides the
+  redundant overall track when `total <= 1`.
 - **Sequential processing**: tasks run one at a time; overall progress = `(index+1)/len`.
-- **File input**: toolbar uses a hidden `<input type="file" multiple>` triggered by a
-  styled label; output-folder picking uses `rfd` (error dialogs were replaced by
+- **File input**: toolbar uses a hidden `<input id="add-file-input" type="file" multiple>`
+  triggered by a styled label (and the empty-state `.empty-hint` `<label>` clicks it too);
+  output-folder picking uses `rfd` (error dialogs were replaced by
   toasts in Phase C). Drag & drop works on the whole window: `ondragover` sets
   highlight, `ondrop` reads files and `FileData::path()` returns full paths on
-  Windows (verified on dioxus 0.7.x).
+  Windows (verified on dioxus 0.7.x); web clears the drop overlay immediately on
+  viewport `dragleave` (`relatedTarget == null`).
 - **Preview (Phase D)**: clicking a task row opens the preview modal
-  (`show_preview`); input streams via the `preview://` custom protocol
-  (`src/preview.rs`, HTTP Range support), output renders from a base64 data URL
-  cached per (output_path, output_size) in the component (no re-encode on
-  10Hz progress updates). Esc closes modals (backdrop autofocuses via
-  `onmounted` + `set_focus`, so no input click needed first).
-- **Row output link**: desktop — clicking the output size/name opens the file manager via `app::reveal_file` (`explorer /select,<path>` on Windows, `open -R <path>` on macOS, `xdg-open` on Linux) and `app::open_folder` opens the output dir. Web — the same click
-  triggers a browser download of `output_bytes` via `stickerDownload`; the
-  toolbar additionally has **Download All** (`UiState::download_all`, sequential
-  with 400 ms spacing) and the Output Dir row is not rendered at all on wasm
+  (`show_preview`); unified `.modal-head` provides `index / total` counter,
+  Prev/Next buttons (`←`/`→`), `Checker`/`Light`/`Dark` backdrop toggle, and close
+  (`×`); input streams via the `preview://` custom protocol (`src/preview.rs`,
+  HTTP Range support), output renders from `preview://` (desktop) or cached Blob URL
+  (web); both input and output `<video>` loop and stop arrow-key propagation.
+  Footer shows size delta % and makes `Download` / `Reveal` the primary button.
+  Closing any modal (`close_settings`/`close_compat`/`close_preview`) restores focus
+  to its trigger (`#settings-btn` / `#more-btn` / `#task-row-{id}`), and Esc closes
+  active modals/menu (`aria-modal="true"`).
+- **Row output link**: output size (`app::format_bytes`) is paired with a compact
+  icon button: desktop — opens the file manager via `app::reveal_file`
+  (`explorer /select,<path>` on Windows, `open -R <path>` on macOS, `xdg-open` on
+  Linux) and `app::open_folder` opens the output dir. Web — the same click
+  triggers a browser download of `output_bytes` via `stickerDownload`; **Download All**
+  (`UiState::download_all`, bundled into a single `.zip` via `src/zip.rs`) is
+  promoted in `SummaryBar` when `done > 0` as well as in the `⋯` menu, and the
+  Output Dir row is not rendered at all on wasm
   (components use the `let`-binding dual-branch pattern; rsx element-level
   `#[cfg]` is NOT parsed).
 - **Status**: `Probing` (async probe in flight), `Pending`, `Processing`,
@@ -192,8 +224,9 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   `runner::run_blocking`. Re-check keeps the previous rows on screen (only the
   button flips to "Re-checking…" and is disabled while probing) — clearing the
   report first collapses the modal to one line and back, which reads as a flash.
-  Opening it must be added to the `native_bridge_js` modal gate (`ctx.show_compat`)
-  or Ctrl+Enter would start a run behind the modal.
+  Opening it (and the `⋯` menu via `ctx.menu_open`) is gated in `native_bridge_js`
+  / the key bridge loop so Ctrl+Enter / Ctrl+O cannot fire behind an open modal or
+  menu (`Tab` in `.menu` closes it and restores focus to `#more-btn`).
 - **Transcoding**:
   - Video bitrate (both engines): `-b:v` computed from target size and
     duration (`256 * 1024 * 8 bits / duration_seconds`), `-bufsize = b:v * 1.5`,
@@ -293,7 +326,7 @@ run lazily initializes it.
 ```bash
 cargo run            # debug
 cargo build --release
-cargo test           # 53 unit tests + 6 #[ignore] (5 libav smoke + 1 env probe)
+cargo test           # 100 unit tests + 6 #[ignore] (5 libav smoke + 1 env probe)
 cargo test -- --ignored   # needs ffmpeg static libs (see "ffmpeg environment")
 
 # web (wasm32): engine matrix runs in browser; core assets in assets/ (29.5MB wasm gitignored)
@@ -302,8 +335,9 @@ cargo check --target wasm32-unknown-unknown --no-default-features --features web
 dx serve --platform web
 ```
 
-Test count: 53 unit tests across media/config/command/preview/app/steps/
-inprocess/runner/number_field/compat, plus 6 ignored tests: 5 integration
+Test count: 100 unit tests across media/config/command/preview/app/steps/
+inprocess/runner/number_field/task_list/progress_bar/compat/zip/sidecar_probe,
+plus 6 ignored tests: 5 integration
 smoke tests (`inprocess_video_smoke`,
 `inprocess_gif_smoke`, `inprocess_image_smoke`,
 `image_has_no_size_factor_after_transcode`,
@@ -382,7 +416,7 @@ offline from the registry cache while `Cargo.lock` stays untouched.
   self-built core, real 10-bit verified); image = webcodecs. Animated webp is
   desktop-only (`Video(AnimatedWebP)` never reaches `for_web`; the last arm
   pins it to ffmpeg-wasm harmlessly — web side keeps it as Image(Webp) →
-  first-frame png). `webcodecs_ok` is probed once per Run in `runner::run_all`
+  first-frame png). `webcodecs_ok` is probed once per Run in `runner::run_tasks`
   (wasm) via `web::probe_details`（glue 返回逐项明细，bool 由明细算——兼容性报告
   消费同一份明细）；the tuple's pix_fmt (`VideoType::pix_fmt`) rides on `WebJob` through
   `stickerFfmpegTranscode`.
@@ -390,10 +424,13 @@ offline from the registry cache while `Cargo.lock` stays untouched.
   cancellation is matched via the enum, never by string comparison.
   `MediaFile::probe` / `Transcoder::probe` return `Result<(), String>` on both
   platforms (the consumers only ever stringify the error).
-- Numeric inputs (`NumberInput`) commit on every valid keystroke (parse → clamp →
-  `on_change`); focus shows a local draft so the cursor doesn't jump, and the
-  non-editing display mirrors the external value directly (retry shrink is
-  immediately visible). There is no separate enter/blur commit step.
+- Numeric inputs (`NumberInput`) hold a local draft while focused (so the cursor
+  doesn't jump) and commit via `commit_draft` (parse → clamp → `on_change`) on
+  `onblur` or `Enter`; `Escape` discards the draft, restores the external value,
+  and blurs without closing any enclosing modal (`native_bridge_js` skips
+  forwarding `Escape` while `input.num` is focused, and blurs `input.num` before
+  `mod+Enter`). Non-editing display mirrors the external value directly (retry
+  shrink is immediately visible).
   `TaskMirror` MUST NOT hand-write `PartialEq`: it derives it, and `TaskEntry::eq`
   compares only that struct — a hand-written field list dropped a mirror field
   before and made dioxus memo silently skip re-renders (broke factor display,
