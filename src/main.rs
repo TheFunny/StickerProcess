@@ -32,17 +32,17 @@ fn main() {
         .init();
     // sidecar 可用性探测（进程内缓存一次；日志记录结果）
     let _ = crate::sidecar_probe::SidecarProbe::probe();
-    let cfg = preview::register(
-        // with_menu(None) 关闭 dioxus 默认菜单栏（File/View 等）
-        Config::new()
-            .with_menu(None::<dioxus::desktop::muda::Menu>)
-            .with_window(
-                WindowBuilder::new()
-                    .with_title("Sticker Process")
-                    .with_inner_size(LogicalSize::new(960.0, 680.0))
-                    .with_min_inner_size(LogicalSize::new(640.0, 480.0)),
-            ),
+    let cfg = Config::new().with_window(
+        WindowBuilder::new()
+            .with_title("Sticker Process")
+            .with_inner_size(LogicalSize::new(960.0, 680.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 480.0)),
     );
+    // Windows/Linux 关闭 dioxus 默认菜单栏（File/View 等）；
+    // macOS 保留默认菜单以维持 Cmd+C/V/X/A/Q 等系统快捷键。
+    #[cfg(not(target_os = "macos"))]
+    let cfg = cfg.with_menu(None::<dioxus::desktop::muda::Menu>);
+    let cfg = preview::register(cfg);
     LaunchBuilder::new()
         .with_cfg(desktop! { cfg })
         .launch(app::App);

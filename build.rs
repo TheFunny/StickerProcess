@@ -5,6 +5,56 @@ fn main() {
         println!("cargo:rustc-check-cfg=cfg(feature, values(\"desktop\"))");
         return;
     }
+
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => configure_windows(),
+        Ok("macos") => configure_macos(),
+        _ => {}
+    }
+}
+
+fn configure_macos() {
+    println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+    println!("cargo:rerun-if-env-changed=FFMPEG_STATIC");
+
+    // 本地开发（动态链接）：不设置 FFMPEG_STATIC 时交由 ffmpeg-sys-the-third
+    // 通过 pkg-config（或 FFMPEG_DIR 下的 dylib）自动链接 Homebrew ffmpeg。
+    let is_static = std::env::var("FFMPEG_STATIC")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !is_static {
+        return;
+    }
+
+    let ffmpeg_dir = std::env::var("FFMPEG_DIR").unwrap_or_else(|_| {
+        panic!("macOS 静态构建需设置 FFMPEG_DIR（含 lib/libavcodec.a 等静态库）");
+    });
+    let lib_dir = std::path::Path::new(&ffmpeg_dir).join("lib");
+    if !lib_dir.is_dir() {
+        panic!("FFMPEG_DIR 无效：{ffmpeg_dir} 下不存在 lib/ 目录");
+    }
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+
+    // 静态 libvpx（如存在于 FFMPEG_DIR/lib）及系统库 / Apple frameworks
+    if lib_dir.join("libvpx.a").is_file() {
+        println!("cargo:rustc-link-lib=static=vpx");
+    }
+    for lib in ["iconv", "z", "bz2"] {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+    for fw in [
+        "VideoToolbox",
+        "AudioToolbox",
+        "CoreMedia",
+        "CoreVideo",
+        "CoreFoundation",
+        "CoreServices",
+        "Security",
+    ] {
+        println!("cargo:rustc-link-lib=framework={fw}");
+    }
+}
+
+fn configure_windows() {
     // vcpkg 静态库用 /MT（LIBCMT），Rust debug 默认引 LIBCMTD —— 冲突告警抑制
     println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMTD");
     println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMT");

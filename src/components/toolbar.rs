@@ -44,12 +44,22 @@ pub fn Toolbar() -> Element {
         )
     };
     // Run 不可用时说明原因（disabled 按钮的 title 只有在去掉 pointer-events 后才显示）
-    let run_title = if empty {
-        "Add files first"
-    } else if !runnable {
-        "Every task is done — use a row's Re-run to transcode it again"
+    let run_shortcut = if cfg!(target_os = "macos") {
+        "⌘↩"
     } else {
-        "Transcode every task that is not done yet (Ctrl+Enter)"
+        "Ctrl+Enter"
+    };
+    let open_shortcut = if cfg!(target_os = "macos") {
+        "⌘O"
+    } else {
+        "Ctrl+O"
+    };
+    let run_title = if empty {
+        "Add files first".to_string()
+    } else if !runnable {
+        "Every task is done — use a row's Re-run to transcode it again".to_string()
+    } else {
+        format!("Transcode every task that is not done yet ({run_shortcut})")
     };
 
     // web：产物驻内存，一键顺序下载全部 Done（400ms 间隔防浏览器多文件拦截）
@@ -135,7 +145,11 @@ pub fn Toolbar() -> Element {
             }
             button {
                 class: "btn icon",
-                title: "Open output folder in Explorer",
+                title: if cfg!(target_os = "macos") {
+                    "Open output folder in Finder"
+                } else {
+                    "Open output folder in Explorer"
+                },
                 "aria-label": "Open output folder",
                 // 目录还不存在时不可点（Explorer 会报错），与"将自动创建"区分开
                 disabled: dir_state != OutputDirState::Ok,
@@ -162,7 +176,7 @@ pub fn Toolbar() -> Element {
             // Enter/Space 原生打开选择框。运行中也允许追加，与拖拽一致。
             label {
                 class: "btn file-pick",
-                title: "Add files (Ctrl+O)",
+                title: "Add files ({open_shortcut})",
                 "Add File"
             input {
                 id: "add-file-input",
@@ -218,7 +232,7 @@ pub fn Toolbar() -> Element {
             if running {
                 button {
                     class: "btn btn-danger run-slot",
-                    title: "Cancel the running job (Ctrl+Enter)",
+                    title: "Cancel the running job ({run_shortcut})",
                     onclick: move |_| ctx.cancel.set(true),
                     "Cancel"
                 }

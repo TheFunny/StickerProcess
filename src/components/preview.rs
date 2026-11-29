@@ -149,6 +149,8 @@ pub fn PreviewModal() -> Element {
     // 产物动作的平台差异（桌面定位 / web 下载）
     let output_action = if cfg!(target_arch = "wasm32") {
         "Download"
+    } else if cfg!(target_os = "macos") {
+        "Reveal in Finder"
     } else {
         "Reveal in Explorer"
     };
@@ -217,10 +219,8 @@ pub fn PreviewModal() -> Element {
                             onclick: move |_| {
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(path) = entry.mirror.output_path.as_ref() {
-                                    // /select 打开资源管理器并选中输出文件
-                                    let _ = std::process::Command::new("explorer")
-                                        .arg(format!("/select,{}", path.display()))
-                                        .spawn();
+                                    // 在文件管理器中定位并选中输出文件
+                                    let _ = crate::app::reveal_file(path);
                                 }
                                 #[cfg(target_arch = "wasm32")]
                                 {

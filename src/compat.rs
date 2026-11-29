@@ -161,10 +161,16 @@ mod desktop {
 
     fn engine_rows() -> Vec<CompatRow> {
         let mut rows = Vec::new();
+        let ffmpeg_name = if cfg!(target_os = "windows") {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let sidecar_label = format!("{ffmpeg_name} (sidecar)");
         match crate::sidecar_probe::SidecarProbe::probe() {
             Some(probe) => {
                 rows.push(CompatRow::new(
-                    "ffmpeg.exe (sidecar)",
+                    sidecar_label,
                     CompatState::Ok,
                     probe.exe.display().to_string(),
                 ));
@@ -189,14 +195,14 @@ mod desktop {
             }
             None => {
                 rows.push(CompatRow::new(
-                    "ffmpeg.exe (sidecar)",
+                    sidecar_label,
                     CompatState::Fail,
                     "not found (app folder or PATH)",
                 ));
                 rows.push(CompatRow::new(
                     "libvpx-vp9 (sidecar)",
                     CompatState::Info,
-                    "n/a — no ffmpeg.exe",
+                    format!("n/a — no {ffmpeg_name}"),
                 ));
             }
         }
@@ -519,11 +525,16 @@ mod tests {
     #[ignore = "spawns a real ffmpeg; run with --ignored"]
     fn sidecar_row_follows_probe() {
         let report = desktop::collect_blocking(&Settings::default());
+        let expected_label = if cfg!(target_os = "windows") {
+            "ffmpeg.exe (sidecar)"
+        } else {
+            "ffmpeg (sidecar)"
+        };
         let row = report
             .sections
             .iter()
             .flat_map(|s| &s.rows)
-            .find(|r| r.label == "ffmpeg.exe (sidecar)")
+            .find(|r| r.label == expected_label)
             .expect("sidecar row present");
         let expected_fail = crate::sidecar_probe::SidecarProbe::probe().is_none();
         assert_eq!(

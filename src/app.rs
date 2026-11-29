@@ -641,12 +641,12 @@ impl UiState {
         }
     }
 
-    /// Ctrl+O：原生多选框，入队口仍是 `add_files`（与 Add File 按钮同一条路）。
+    /// Ctrl+O / Cmd+O：原生多选框，入队口仍是 `add_files`（与 Add File 按钮同一条路）。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn pick_input_files(&mut self) {
         let mut ctx = *self;
         spawn(async move {
-            let exts = crate::media::dotted_exts();
+            let exts: Vec<&str> = crate::media::exts().collect();
             let picked = rfd::AsyncFileDialog::new()
                 .add_filter("Supported media", &exts)
                 .pick_files()
@@ -792,7 +792,7 @@ impl UiState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_output_dir(&mut self) {
         let dir = self.settings.peek().output_dir.clone();
-        if let Err(e) = std::process::Command::new("explorer").arg(&dir).spawn() {
+        if let Err(e) = open_folder(&dir) {
             log::error!("failed to open output dir '{dir}': {e}");
             self.push_toast(
                 ToastKind::Error,
@@ -813,6 +813,35 @@ impl UiState {
             }
         });
     }
+}
+
+/// 在系统文件管理器中打开目录。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_folder(dir: &str) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "windows")]
+    return std::process::Command::new("explorer").arg(dir).spawn();
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    return std::process::Command::new("xdg-open").arg(dir).spawn();
+}
+
+/// 在系统文件管理器中定位并选中指定文件。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reveal_file(path: &std::path::Path) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "windows")]
+    return std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    return std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
 }
 
 /// 窗口级原生监听桥（只装一次）：弹窗焦点陷阱 + 全局快捷键。
@@ -856,7 +885,9 @@ if (!window.__stp_keys) {{
                 }}
             }}
         }}
-        if (!e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+        const isMac = navigator.platform.toUpperCase().includes('MAC');
+        const mod = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+        if (!mod || e.altKey || e.repeat) return;
         if (e.key === 'Enter') {{ e.preventDefault(); dioxus.send('run'); }}
         {open_branch}
     }}, true);
@@ -993,7 +1024,7 @@ pub fn App() -> Element {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            }
+            } | Event::LoopDestroyed
         ) && ctx.save_pending.cloned()
         {
             let mut writer = ctx;

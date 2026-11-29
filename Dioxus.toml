@@ -4,7 +4,7 @@ name = "StickerProcess"
 [bundle]
 identifier = "com.stickerprocess.app"
 publisher = "StickerProcess"
-icon = ["ico/icon.ico"]
+icon = ["ico/icon.ico", "ico/icon.icns"]
 category = "GraphicsAndDesign"
 short_description = "图片/短视频转 Telegram 贴纸工具"
 # ffmpeg.exe 不再随包分发（shared exe 缺 DLL 无法在干净机器上运行）；
@@ -26,3 +26,6 @@ webview_install_mode = { OfflineInstaller = { silent = true } }
 # 安装前钩子：结束正在运行的实例 + 拒绝静默降级覆盖（见 build/nsis-hooks.nsh
 # 与 docs/RELEASE.md「升级防护」）。dx 会把它 !include 进生成的 installer.nsi。
 installer_hooks = "build/nsis-hooks.nsh"
+
+[bundle.macos]
+minimum_system_version = "11.0"

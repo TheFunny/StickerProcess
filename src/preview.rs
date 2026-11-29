@@ -11,11 +11,15 @@ use dioxus::desktop::{Config, wry};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use wry::http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
+use wry::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
 use wry::http::{Request as HttpRequest, Response as HttpResponse, StatusCode};
 
 /// Windows 下 wry 对自定义协议的 workaround 前缀（`{http}://{name}.`）。
+#[cfg(target_os = "windows")]
 pub const URL_PREFIX: &str = "http://preview.";
+/// macOS (WKWebView) / Linux 下 wry 使用原生自定义 scheme。
+#[cfg(not(target_os = "windows"))]
+pub const URL_PREFIX: &str = "preview://";
 
 /// 为本地文件构造预览 URL。
 pub fn media_url(path: &Path) -> String {
@@ -93,6 +97,7 @@ fn full(mime: &'static str, data: Body) -> HttpResponse<Cow<'static, [u8]>> {
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime)
         .header(CONTENT_LENGTH, data.len() as u64)
+        .header(ACCEPT_RANGES, "bytes")
         .body(Cow::Owned(data))
         .unwrap()
 }
@@ -109,6 +114,7 @@ fn partial(
         .header(CONTENT_TYPE, mime)
         .header(CONTENT_LENGTH, end - start + 1)
         .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+        .header(ACCEPT_RANGES, "bytes")
         .body(Cow::Owned(data))
         .unwrap()
 }
@@ -237,7 +243,8 @@ mod tests {
 
     fn request(path: &Path, range: Option<&str>) -> HttpRequest<Vec<u8>> {
         let mut builder = HttpRequest::builder().uri(format!(
-            "http://preview./media?p={}",
+            "{}media?p={}",
+            URL_PREFIX,
             percent_encode(&path.to_string_lossy())
         ));
         if let Some(value) = range {

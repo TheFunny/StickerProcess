@@ -65,7 +65,11 @@ pub fn SettingsPanel() -> Element {
                 option {
                     value: "sidecar",
                     disabled: !sidecar_available,
-                    "Sidecar (ffmpeg.exe){unavailable_suffix}"
+                    if cfg!(target_os = "windows") {
+                        "Sidecar (ffmpeg.exe){unavailable_suffix}"
+                    } else {
+                        "Sidecar (ffmpeg){unavailable_suffix}"
+                    }
                 }
                 option { value: "inprocess", "In-process (libav)" }
                 option {

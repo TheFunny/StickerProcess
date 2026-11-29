@@ -5,6 +5,7 @@
 /output
 /ico/*
 !/ico/icon.ico
+!/ico/icon.icns
 /archive
 /docs/notes.md
 /.cargo/config.toml

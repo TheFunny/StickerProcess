@@ -103,9 +103,11 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
     let size_class = if is_excess { "size-excess" } else { "size-ok" };
     // 与 iced 一致：系数仅在首次转码（自动初始化）后出现
     let factor_value = entry.mirror.factor;
-    // 产物动作落在**文件名**上（size 只读）：桌面在资源管理器定位，web 触发下载
+    // 产物动作落在**文件名**上（size 只读）：桌面在资源管理器/Finder 定位，web 触发下载
     let out_action = if cfg!(target_arch = "wasm32") {
         "Download output"
+    } else if cfg!(target_os = "macos") {
+        "Reveal in Finder"
     } else {
         "Reveal in Explorer"
     };
@@ -156,7 +158,9 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                     class: "path row-open",
                     onkeydown: move |evt: Event<KeyboardData>| {
                         let key = evt.data.key();
-                        if key == dioxus::html::Key::Delete && !running {
+                        if (key == dioxus::html::Key::Delete || key == dioxus::html::Key::Backspace)
+                            && !running
+                        {
                             evt.prevent_default();
                             ctx.remove_task(index);
                         } else if key == dioxus::html::Key::Enter
@@ -180,12 +184,10 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                             onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                             onclick: move |evt: Event<MouseData>| {
                                 evt.stop_propagation();
-                                // /select 打开资源管理器并选中输出文件
+                                // 在文件管理器中定位并选中输出文件
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(path) = select_path.as_ref() {
-                                    let _ = std::process::Command::new("explorer")
-                                        .arg(format!("/select,{}", path.display()))
-                                        .spawn();
+                                    let _ = crate::app::reveal_file(path);
                                 }
                                 #[cfg(target_arch = "wasm32")]
                                 {

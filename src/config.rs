@@ -195,7 +195,7 @@ impl Settings {
 // 桌面：%APPDATA%/StickerProcess/settings.toml（toml 格式，用户已有文件）
 // wasm：localStorage key "StickerProcess.settings"（JSON 格式，体积小无转义负担）
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "windows")]
 fn config_path() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(|base| {
@@ -203,6 +203,32 @@ fn config_path() -> PathBuf {
                 .join("StickerProcess")
                 .join("settings.toml")
         })
+        .unwrap_or_else(|| PathBuf::from("settings.toml"))
+}
+
+#[cfg(target_os = "macos")]
+fn config_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("StickerProcess")
+                .join("settings.toml")
+        })
+        .unwrap_or_else(|| PathBuf::from("settings.toml"))
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "windows"),
+    not(target_os = "macos")
+))]
+fn config_path() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|base| base.join("StickerProcess").join("settings.toml"))
         .unwrap_or_else(|| PathBuf::from("settings.toml"))
 }
 
@@ -325,6 +351,14 @@ pub fn save(settings: &Settings) -> Result<(), String> {
 }
 
 fn default_output_dir() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Downloads")
+            .join("StickerProcess")
+            .to_string_lossy()
+            .into();
+    }
     let mut output = std::env::current_dir().unwrap_or_else(|e| {
         log::error!("Failed to get current directory: {}", e);
         PathBuf::from(".")
@@ -496,7 +530,11 @@ mod tests {
         let mut s = Settings::default();
         assert!(s.output_dir.is_empty());
         s.output_dir = default_output_dir();
-        assert!(s.output_dir.ends_with("output"));
+        if cfg!(target_os = "macos") {
+            assert!(s.output_dir.ends_with("StickerProcess"));
+        } else {
+            assert!(s.output_dir.ends_with("output"));
+        }
     }
 
     #[test]

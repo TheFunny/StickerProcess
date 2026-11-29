@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 static PROBE: OnceLock<SidecarProbe> = OnceLock::new();
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_OUTPUT: u64 = 1024 * 1024;
+const FFMPEG_EXE: &str = if cfg!(target_os = "windows") {
+    "ffmpeg.exe"
+} else {
+    "ffmpeg"
+};
 
 #[derive(Debug, Clone)]
 pub struct SidecarProbe {
@@ -41,14 +46,20 @@ impl SidecarProbe {
         let mut candidates = vec![
             std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe")))
+                .and_then(|p| p.parent().map(|d| d.join(FFMPEG_EXE)))
                 .unwrap_or_default(),
-            PathBuf::from("ffmpeg.exe"),
+            PathBuf::from(FFMPEG_EXE),
         ];
         candidates.extend(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|dir| dir.join("ffmpeg.exe")),
+                .map(|dir| dir.join(FFMPEG_EXE)),
         );
+        // macOS 从 Finder / Spotlight 启动 .app 时 PATH 不含 Homebrew，补充常见路径
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+            candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        }
         candidates
     }
 
@@ -213,8 +224,17 @@ mod tests {
 
     #[test]
     fn probe_timeout_returns_false() {
+        #[cfg(target_os = "windows")]
         let child = Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -227,12 +247,21 @@ mod tests {
 
     #[test]
     fn oversized_probe_output_is_rejected() {
+        #[cfg(target_os = "windows")]
         let child = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-Command",
                 "[Console]::Out.Write(('x' * 1048577))",
             ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let child = Command::new("sh")
+            .args(["-c", "dd if=/dev/zero bs=1024 count=1025 2>/dev/null"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
