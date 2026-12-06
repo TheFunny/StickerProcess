@@ -216,12 +216,6 @@ impl Transcoder {
         }
     }
 
-    /// 同步执行探测（读编码/时长），供后台线程调用。
-    /// wasm：media_file.probe() 直接 Ok（见 media.rs 平台分支）。
-    pub fn probe(&mut self) -> Result<(), String> {
-        self.media_file.probe()
-    }
-
     pub fn set_output<P: AsRef<Path> + ?Sized>(&mut self, output: &P) {
         self.media_file.set_output(output.as_ref().to_path_buf());
     }

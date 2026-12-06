@@ -125,27 +125,33 @@ impl SidecarProbe {
         }
     }
 
-    fn check_vp9(exe: &Path) -> bool {
-        let Some((status, stdout, stderr)) =
-            run_command_bounded(exe, &["-hide_banner", "-encoders"], PROBE_TIMEOUT)
-        else {
-            return false;
-        };
+    fn has_vp9_in_output(
+        status: std::process::ExitStatus,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> bool {
         status.success()
             && [stdout, stderr]
                 .iter()
                 .any(|bytes| String::from_utf8_lossy(bytes).contains("libvpx-vp9"))
     }
 
+    fn check_vp9(exe: &Path) -> bool {
+        let Some((status, stdout, stderr)) =
+            run_command_bounded(exe, &["-hide_banner", "-encoders"], PROBE_TIMEOUT)
+        else {
+            return false;
+        };
+        Self::has_vp9_in_output(status, &stdout, &stderr)
+    }
+
     /// 并发排空 stdout/stderr；每路最多读取 1 MiB，超时或超限后 kill + wait。
+    #[cfg(test)]
     fn run_probe(child: Child, timeout: Duration) -> bool {
         let Some((status, stdout, stderr)) = collect_child_output(child, timeout) else {
             return false;
         };
-        status.success()
-            && [stdout, stderr]
-                .iter()
-                .any(|bytes| String::from_utf8_lossy(bytes).contains("libvpx-vp9"))
+        Self::has_vp9_in_output(status, &stdout, &stderr)
     }
 }
 

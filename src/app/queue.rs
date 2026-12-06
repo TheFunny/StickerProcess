@@ -276,7 +276,7 @@ impl UiState {
                             crate::media::VideoType::Apng,
                         ));
                     }
-                    t.probe()
+                    t.media_file.probe()
                 })();
                 Self::write_back_probe(&mut ctx, &entry, result.map(|()| None));
             }

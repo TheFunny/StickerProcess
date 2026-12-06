@@ -826,7 +826,7 @@ mod tests {
     fn inprocess_video_smoke() {
         let input = std::env::var("SMOKE_INPUT").unwrap_or_else(|_| "input/1.mp4".into());
         let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(&input)));
-        t.probe().unwrap();
+        t.media_file.probe().unwrap();
         t.set_output(&format!("out/_e6_smoke_{}.webm", std::process::id()));
         t.run_inprocess(|_| {}).unwrap();
         let size = std::fs::metadata(t.get_output().unwrap()).unwrap().len();
@@ -839,7 +839,7 @@ mod tests {
         let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
             "input/1.gif",
         )));
-        t.probe().unwrap();
+        t.media_file.probe().unwrap();
         t.set_output(&format!("out/_e6_gif_{}.webm", std::process::id()));
         t.run_inprocess(|_| {}).unwrap();
         let size = std::fs::metadata(t.get_output().unwrap()).unwrap().len();
@@ -852,7 +852,7 @@ mod tests {
         let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
             "input/2024-04-10-315.png",
         )));
-        t.probe().unwrap();
+        t.media_file.probe().unwrap();
         t.set_output(&format!("out/_e6_img_{}.png", std::process::id()));
         t.run_inprocess(|_| {}).unwrap();
         let size = std::fs::metadata(t.get_output().unwrap()).unwrap().len();
@@ -867,7 +867,7 @@ mod tests {
         let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
             "input/2024-04-10-315.png",
         )));
-        t.probe().unwrap();
+        t.media_file.probe().unwrap();
         t.set_output(&format!("out/_e6_imgf_{}.png", std::process::id()));
         t.run_inprocess(|_| {}).unwrap();
         t.check_size().unwrap();
@@ -887,7 +887,7 @@ mod tests {
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
         t.media_file.set_duration(1.0);
-        t.probe().unwrap();
+        t.media_file.probe().unwrap();
         t.set_output(&output);
         let err = t.run_inprocess(|_| {}).unwrap_err();
         assert!(
@@ -922,7 +922,7 @@ mod tests {
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
         t.media_file.set_duration(0.4);
-        t.probe().unwrap();
+        t.media_file.probe().unwrap();
         t.set_output(&output);
         t.run_inprocess(|_| {}).unwrap();
 
@@ -953,7 +953,7 @@ mod tests {
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
         t.media_file.set_duration(2.0);
-        t.probe().unwrap();
+        t.media_file.probe().unwrap();
         t.target_fps = 10.0;
         t.duration_patch = false;
         t.set_output(&output);
@@ -1012,7 +1012,7 @@ mod tests {
             let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
                 "input/1.mp4",
             )));
-            t.probe().unwrap();
+            t.media_file.probe().unwrap();
             t.target_fps = 15.0;
             t.set_output(&out);
             t.run_with_progress(engine, |_| {}).unwrap();
