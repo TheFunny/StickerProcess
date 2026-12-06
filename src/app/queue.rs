@@ -1,0 +1,732 @@
+//! 任务队列管理：入队去重、后台探测、删除与撤销回插、运行启动。
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::platform::sync_preview_allowlist;
+use super::state::{TaskEntry, UiState, UndoSlot};
+use crate::components::toast::ToastKind;
+use crate::media::MediaFile;
+use crate::transcoder::{Status, Transcoder};
+use dioxus::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// clear_all 的收集件：排空队列并保留原下标以支持撤销恢复。
+fn take_all_for_undo(list: &mut Vec<TaskEntry>) -> Vec<(usize, TaskEntry)> {
+    list.drain(..).enumerate().collect()
+}
+
+/// 网页端按文件名 + 字节长度去重。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn has_duplicate_bytes(tasks: &[TaskEntry], name: &str, len: usize) -> bool {
+    tasks
+        .iter()
+        .any(|e| e.mirror.input_path == name && e.mirror.input_size == len as u64)
+}
+
+/// clear_done 的收集件：按**原下标**拆出 Done 任务、其余保序。
+fn split_done(list: Vec<TaskEntry>) -> (Vec<TaskEntry>, Vec<(usize, TaskEntry)>) {
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for (pos, entry) in list.into_iter().enumerate() {
+        if entry.mirror.status == Status::Done {
+            removed.push((pos, entry));
+        } else {
+            kept.push(entry);
+        }
+    }
+    (kept, removed)
+}
+
+/// 把撤销槽里的条目按原下标升序回插。下标越界时贴到末尾以还原原序。
+fn reinsert_removed(list: &mut Vec<TaskEntry>, removed: Vec<(usize, TaskEntry)>) {
+    for (index, entry) in removed {
+        let at = index.min(list.len());
+        list.insert(at, entry);
+    }
+}
+
+/// 从待撤销条目中挑出仍处于 `Probing` 状态的任务（回插后必须重新派发探测）。
+fn probing_entries(removed: &[(usize, TaskEntry)]) -> Vec<TaskEntry> {
+    removed
+        .iter()
+        .filter(|(_, entry)| entry.mirror.status == Status::Probing)
+        .map(|(_, entry)| entry.clone())
+        .collect()
+}
+
+/// 桌面后台探测并发上限：按 CPU 核心数夹在 2..=8。
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_concurrency_limit() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(probe_concurrency_limit()))
+}
+
+/// 更新任务大小系数；若任务原本已完成，切回 Pending 以便按新系数重跑。
+fn apply_factor_update(t: &mut Transcoder, factor: f64) {
+    if let Some(f) = t.size_factor.as_mut() {
+        *f = factor;
+    }
+    if t.status == Status::Done {
+        t.status = Status::Pending;
+    }
+}
+
+/// 统计队列当前常驻内存的总字节数（输入 + 已生成输出）。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn queue_memory_bytes(tasks: &[TaskEntry]) -> u64 {
+    tasks.iter().fold(0u64, |acc, e| {
+        acc.saturating_add(e.mirror.input_size)
+            .saturating_add(e.mirror.output_size.unwrap_or(0))
+    })
+}
+
+impl UiState {
+    /// 添加文件，仅保留受支持的扩展名。每个新任务在后台线程探测时长/编码。
+    /// 桌面专属（web 走 `add_file_bytes`：浏览器只给字节，没有路径）。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn add_files(&mut self, files: Vec<PathBuf>) {
+        let mut added = Vec::new();
+        let mut skipped = Vec::new();
+        let mut duplicates = Vec::new();
+        self.tasks.with_mut(|list| {
+            let mut seen: std::collections::HashSet<String> =
+                list.iter().map(|e| e.mirror.input_path.clone()).collect();
+            for path in files {
+                let ext = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                match ext.as_deref() {
+                    Some(ext) if crate::media::is_supported(ext) => {
+                        let key = path.to_string_lossy().into_owned();
+                        if !seen.insert(key.clone()) {
+                            duplicates.push(key);
+                            continue;
+                        }
+                        list.push(TaskEntry::new(MediaFile::new(&path)));
+                        added.push(list.len() - 1);
+                    }
+                    _ => {
+                        log::warn!("Skipped unsupported file: {}", path.display());
+                        skipped.push(path.display().to_string());
+                    }
+                }
+            }
+            sync_preview_allowlist(list);
+        });
+        self.report_skipped(skipped);
+        self.report_duplicates(duplicates);
+        for index in added {
+            self.spawn_probe(index);
+        }
+    }
+
+    /// 网页端：前端文件字节直接入队（扩展名、重复项、单项大小、队列总量四项检查）。
+    #[cfg(target_arch = "wasm32")]
+    pub fn add_file_bytes(&mut self, name: String, data: Vec<u8>) {
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        if !ext.as_deref().is_some_and(crate::media::is_supported) {
+            log::warn!("Skipped unsupported file: {name}");
+            self.report_skipped(vec![name]);
+            return;
+        }
+        if has_duplicate_bytes(&self.tasks.read(), &name, data.len()) {
+            self.report_duplicates(vec![name]);
+            return;
+        }
+        if data.len() > crate::media::MAX_WEB_INPUT_BYTES {
+            self.push_toast(
+                ToastKind::Warn,
+                format!("{name} exceeds the 64 MiB browser input limit"),
+            );
+            return;
+        }
+        let queued = queue_memory_bytes(&self.tasks.read());
+        if queued.saturating_add(data.len() as u64) > crate::media::MAX_WEB_QUEUE_BYTES as u64 {
+            self.push_toast(
+                ToastKind::Warn,
+                format!("{name} exceeds the 128 MiB browser queue limit"),
+            );
+            return;
+        }
+        let index = self.tasks.with_mut(|list| {
+            list.push(TaskEntry::new(MediaFile::from_bytes(data, name)));
+            list.len() - 1
+        });
+        self.spawn_probe(index);
+    }
+
+    /// 被静默丢弃的文件必须让用户看见；多个时只报数量 + 首例，避免刷屏。
+    fn report_skipped(&mut self, skipped: Vec<String>) {
+        match skipped.as_slice() {
+            [] => {}
+            [one] => {
+                self.push_toast(ToastKind::Warn, format!("Skipped unsupported file: {one}"));
+            }
+            many => {
+                self.push_toast(
+                    ToastKind::Warn,
+                    format!(
+                        "Skipped {} unsupported files (e.g. {})",
+                        many.len(),
+                        many[0]
+                    ),
+                );
+            }
+        }
+    }
+
+    fn report_duplicates(&mut self, duplicates: Vec<String>) {
+        match duplicates.as_slice() {
+            [] => {}
+            [one] => {
+                let name = std::path::Path::new(one)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(one);
+                self.push_toast(ToastKind::Info, format!("Skipped duplicate file: {name}"));
+            }
+            many => {
+                self.push_toast(
+                    ToastKind::Info,
+                    format!("Skipped {} duplicate files", many.len()),
+                );
+            }
+        }
+    }
+
+    /// 后台探测第 index 个任务，完成后回写状态与时长。
+    fn spawn_probe(&mut self, index: usize) {
+        let Some(entry) = self.tasks.cloned().get(index).cloned() else {
+            return;
+        };
+        let task_arc = Arc::clone(&entry.transcoder);
+        let mut ctx = *self;
+        spawn(async move {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let Ok(permit) = probe_semaphore().acquire().await else {
+                    return;
+                };
+                // 等待并发名额期间任务可能已被删除或离开 Probing，提前让出名额。
+                let still_probing = {
+                    let list = ctx.tasks.read();
+                    Self::entry_index(&list, &entry)
+                        .and_then(|i| list.get(i))
+                        .is_some_and(|e| e.mirror.status == Status::Probing)
+                };
+                if !still_probing {
+                    return;
+                }
+                // 探测在克隆上做、不持 transcoder 锁：挂起的 IO 不会把锁永久占住。
+                let file = task_arc
+                    .lock()
+                    .map(|t| t.media_file.clone())
+                    .map_err(|e| e.to_string());
+                let awaited = crate::runner::run_blocking(
+                    move || -> Result<crate::media::MediaFile, String> {
+                        let mut file = file?;
+                        file.probe()?;
+                        Ok(file)
+                    },
+                )
+                .await;
+                drop(permit);
+                let result = match awaited {
+                    Ok(inner) => inner,
+                    Err(e) => Err(format!("join error: {e}")),
+                };
+                Self::write_back_probe(&mut ctx, &entry, result.map(Some));
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                // web：probe() 恒 Ok；时长/APNG 由 JS 原生元数据回填
+                let (name, data) = {
+                    let Ok(t) = task_arc.lock() else {
+                        Self::write_back_probe(
+                            &mut ctx,
+                            &entry,
+                            Err("transcoder lock poisoned".to_string()),
+                        );
+                        return;
+                    };
+                    match (t.media_file.display_name(), t.media_file.bytes_arc()) {
+                        (name, Some(bytes)) => (name, bytes),
+                        (name, None) => (name, Arc::from([])),
+                    }
+                };
+                let probe = crate::transcoder::web::native_probe(&name, &data).await;
+                let result = (|| {
+                    let Ok(mut t) = task_arc.lock() else {
+                        return Err("transcoder lock poisoned".to_string());
+                    };
+                    t.media_file.set_duration(probe.duration);
+                    // 扩展名 png 实为动画 PNG → 纠正为 APNG（走 ffmpeg-wasm 引擎）
+                    if probe.apng {
+                        t.media_file.set_type(crate::media::MediaType::Video(
+                            crate::media::VideoType::Apng,
+                        ));
+                    }
+                    t.probe()
+                })();
+                Self::write_back_probe(&mut ctx, &entry, result.map(|()| None));
+            }
+        });
+    }
+
+    /// 按共享 Transcoder 找当前下标；数字下标会被删除/插入/Undo 改变。
+    fn entry_index(tasks: &[TaskEntry], entry: &TaskEntry) -> Option<usize> {
+        tasks
+            .iter()
+            .position(|e| Arc::ptr_eq(&e.transcoder, &entry.transcoder))
+    }
+
+    /// 探测结果回写（状态翻转 + 错误镜像），含 Arc::ptr_eq 任务校验。
+    fn write_back_probe(
+        ctx: &mut UiState,
+        entry: &TaskEntry,
+        probed: Result<Option<crate::media::MediaFile>, String>,
+    ) {
+        let tasks = ctx.tasks.read();
+        let Some(index) = Self::entry_index(&tasks, entry) else {
+            return;
+        };
+        drop(tasks);
+        // 仅回写仍处于 Probing 的任务
+        if !matches!(
+            ctx.tasks.read().get(index),
+            Some(e) if e.mirror.status == Status::Probing
+        ) {
+            return;
+        }
+        let error = probed.as_ref().err().cloned();
+        let status = if error.is_some() {
+            Status::Alert
+        } else {
+            Status::Pending
+        };
+        ctx.with_task(index, move |t| {
+            // 桌面：探测在克隆上完成，结果整体换回（wasm 原地写过，为 None）
+            if let Ok(Some(file)) = probed {
+                t.media_file = file;
+            }
+            t.status = status;
+        });
+        if let Some(err) = error {
+            ctx.touch_entry(index, |e| e.error = Some(err));
+        }
+    }
+
+    /// 重试/重跑单个任务：立即按单任务模式启动转码（保留用户系数）。
+    pub fn retry_task(&mut self, index: usize) {
+        self.start_run_single(index);
+    }
+
+    /// 立即仅重跑第 `index` 个任务。
+    pub fn start_run_single(&mut self, index: usize) {
+        if self.running.cloned() {
+            return;
+        }
+        let eligible = self
+            .tasks
+            .read()
+            .get(index)
+            .is_some_and(|e| !matches!(e.mirror.status, Status::Probing | Status::Processing));
+        if !eligible {
+            return;
+        }
+        self.with_task(index, |t| t.status = Status::Pending);
+        self.touch_entry(index, |e| e.error = None);
+        self.launch_run(crate::runner::RunScope::Single(index));
+    }
+
+    /// 更新任务系数；已完成任务会自动退回 Pending。
+    pub fn set_task_factor(&mut self, index: usize, factor: f64) {
+        self.with_task(index, |t| apply_factor_update(t, factor));
+    }
+
+    /// 移除单个任务（任意状态）。删除一律留撤销槽——误点 ✕ 与按 Delete 同一个口。
+    pub fn remove_task(&mut self, index: usize) {
+        let removed = self.tasks.with_mut(|list| {
+            if index >= list.len() {
+                return None;
+            }
+            let entry = list.remove(index);
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
+            Some((index, entry))
+        });
+        let Some((index, entry)) = removed else {
+            return;
+        };
+        if self.show_preview.peek().is_some() {
+            self.show_preview.set(None);
+        }
+        let name = entry.mirror.input_path.clone();
+        let id = self.push_toast_inner(ToastKind::Info, format!("Removed {name}"), true);
+        self.undo.set(Some(UndoSlot {
+            toast_id: id,
+            removed: vec![(index, entry)],
+        }));
+    }
+
+    /// 批量重试全部失败（Failed）或超限（Over limit）任务。
+    pub fn retry_failed(&mut self) {
+        if self.running.cloned() {
+            return;
+        }
+        let targets: Vec<usize> = self
+            .tasks
+            .read()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.mirror.status, Status::Alert | Status::SizeExcess))
+            .map(|(i, _)| i)
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for idx in targets {
+            self.with_task(idx, |t| t.status = Status::Pending);
+            self.touch_entry(idx, |e| e.error = None);
+        }
+        self.start_run();
+    }
+
+    /// 清空全部任务（可撤销）。
+    pub fn clear_all(&mut self) {
+        if self.running.cloned() {
+            return;
+        }
+        let mut removed = Vec::new();
+        self.tasks.with_mut(|list| {
+            removed = take_all_for_undo(list);
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
+        });
+        if removed.is_empty() {
+            return;
+        }
+        self.show_preview.set(None);
+        let id = self.push_toast_inner(
+            ToastKind::Info,
+            format!("Removed {} task(s)", removed.len()),
+            true,
+        );
+        self.undo.set(Some(UndoSlot {
+            toast_id: id,
+            removed,
+        }));
+    }
+
+    /// 移除全部已完成（Done）任务。一次删一批，同样可撤销。
+    pub fn clear_done(&mut self) {
+        let mut removed = Vec::new();
+        self.tasks.with_mut(|list| {
+            let (kept, rem) = split_done(std::mem::take(list));
+            *list = kept;
+            removed = rem;
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
+        });
+        if removed.is_empty() {
+            return;
+        }
+        if self.show_preview.peek().is_some() {
+            self.show_preview.set(None);
+        }
+        let id = self.push_toast_inner(
+            ToastKind::Info,
+            format!("Removed {} finished task(s)", removed.len()),
+            true,
+        );
+        self.undo.set(Some(UndoSlot {
+            toast_id: id,
+            removed,
+        }));
+    }
+
+    /// 撤销最近一次删除。核对通知 id 防旧通知误触发。
+    pub fn undo_remove(&mut self, toast_id: u64) {
+        if self.running.cloned() {
+            return;
+        }
+        let Some(slot) = self.undo.cloned() else {
+            return;
+        };
+        if slot.toast_id != toast_id {
+            return;
+        }
+        self.undo.set(None);
+        let to_reprobe = probing_entries(&slot.removed);
+        self.tasks.with_mut(|list| {
+            reinsert_removed(list, slot.removed);
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_preview_allowlist(list);
+        });
+        for entry in to_reprobe {
+            let index = {
+                let list = self.tasks.read();
+                Self::entry_index(&list, &entry)
+            };
+            if let Some(index) = index {
+                self.spawn_probe(index);
+            }
+        }
+        self.toasts
+            .with_mut(|list| list.retain(|t| t.id != toast_id));
+    }
+
+    /// Ctrl+Enter：运行中 → 取消；否则开跑（与工具栏 Run/Cancel 同一状态机）。
+    pub fn start_run_or_cancel(&mut self) {
+        if self.running.cloned() {
+            self.cancel.set(true);
+        } else {
+            self.start_run();
+        }
+    }
+
+    /// 点击 Run：建输出目录后启动异步转码循环。
+    /// 已完成（Done）的任务不重跑——要重转点行内 Re-run 或调整系数。
+    pub fn start_run(&mut self) {
+        if self.running.cloned() || self.tasks.cloned().is_empty() {
+            return;
+        }
+        if !self
+            .tasks
+            .cloned()
+            .iter()
+            .any(|task| task.mirror.status != Status::Done)
+        {
+            self.push_toast(
+                ToastKind::Info,
+                "Nothing to run — every task is done (use Re-run to redo one)",
+            );
+            return;
+        }
+        if self
+            .tasks
+            .cloned()
+            .iter()
+            .any(|task| matches!(task.mirror.status, Status::Probing | Status::Processing))
+        {
+            self.push_toast(ToastKind::Info, "Waiting for probing to finish");
+            return;
+        }
+        self.launch_run(crate::runner::RunScope::All);
+    }
+
+    fn launch_run(&mut self, scope: crate::runner::RunScope) {
+        // wasm：无输出目录概念，跳过创建与校验
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let settings = self.settings.peek().clone();
+            if settings.output_dir.trim().is_empty() {
+                self.push_toast(ToastKind::Error, "Output folder is not set");
+                return;
+            }
+            let output_dir = PathBuf::from(settings.output_dir.trim());
+            if !output_dir.exists()
+                && let Err(e) = std::fs::create_dir(&output_dir)
+            {
+                log::error!("Failed to create output directory: {:?}", e);
+                self.push_toast(
+                    ToastKind::Error,
+                    format!("Failed to create output directory: {e}"),
+                );
+                return;
+            }
+            if !settings.output_dir_writable() {
+                self.push_toast(
+                    ToastKind::Error,
+                    format!("Output folder is not writable: {}", settings.output_dir),
+                );
+                return;
+            }
+        }
+        self.overall_progress.set(0.0);
+        self.cancel.set(false);
+        self.running.set(true);
+
+        let progress_tx = crate::runner::spawn_progress_pump(self.tasks, self.progress);
+        spawn(crate::runner::run_tasks(*self, progress_tx, scope));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Status, TaskEntry, Transcoder, UiState, apply_factor_update, has_duplicate_bytes,
+        probing_entries, queue_memory_bytes, reinsert_removed, split_done, take_all_for_undo,
+    };
+    use crate::media::MediaFile;
+    use std::path::Path;
+
+    fn entries(names: &[&str]) -> Vec<TaskEntry> {
+        names
+            .iter()
+            .map(|n| TaskEntry::new(MediaFile::new(Path::new(n))))
+            .collect()
+    }
+
+    fn names(list: &[TaskEntry]) -> Vec<String> {
+        list.iter().map(|e| e.mirror.input_path.clone()).collect()
+    }
+
+    #[test]
+    fn probe_writeback_follows_task_after_reindex() {
+        let target = TaskEntry::new(MediaFile::new(Path::new("target.mp4")));
+        let mut list = vec![
+            TaskEntry::new(MediaFile::new(Path::new("a.mp4"))),
+            target.clone(),
+        ];
+
+        list.remove(0);
+        list.insert(0, TaskEntry::new(MediaFile::new(Path::new("new.mp4"))));
+
+        assert_eq!(UiState::entry_index(&list, &target), Some(1));
+    }
+
+    #[test]
+    fn undo_reinsert_restores_original_order() {
+        let mut list = entries(&["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"]);
+        list[1].mirror.status = Status::Done;
+        list[3].mirror.status = Status::Done;
+        let (mut kept, removed) = split_done(list);
+        assert_eq!(names(&kept), ["a.mp4", "c.mp4", "e.mp4"]);
+        assert_eq!(removed.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 3]);
+        reinsert_removed(&mut kept, removed);
+        assert_eq!(names(&kept), ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"]);
+    }
+
+    #[test]
+    fn undo_reinsert_clamps_stale_index() {
+        let mut list = entries(&["a.mp4"]);
+        reinsert_removed(
+            &mut list,
+            vec![(7, TaskEntry::new(MediaFile::new(Path::new("x.mp4"))))],
+        );
+        assert_eq!(names(&list), ["a.mp4", "x.mp4"]);
+    }
+
+    #[test]
+    fn undo_collects_only_probing_entries_for_reprobe() {
+        let mut removed = vec![
+            (0, TaskEntry::new(MediaFile::new(Path::new("probing.mp4")))),
+            (1, TaskEntry::new(MediaFile::new(Path::new("done.mp4")))),
+            (2, TaskEntry::new(MediaFile::new(Path::new("pending.mp4")))),
+        ];
+        removed[1].1.mirror.status = Status::Done;
+        removed[2].1.mirror.status = Status::Pending;
+
+        let reprobe = probing_entries(&removed);
+        assert_eq!(reprobe.len(), 1);
+        assert_eq!(reprobe[0].mirror.input_path, "probing.mp4");
+
+        let mut list = entries(&["keep.mp4"]);
+        reinsert_removed(&mut list, removed);
+        assert_eq!(
+            UiState::entry_index(&list, &reprobe[0]),
+            Some(0),
+            "reprobe entry must resolve to its reinserted index"
+        );
+    }
+
+    #[test]
+    fn queue_memory_bytes_counts_inputs_and_outputs() {
+        let mut a = TaskEntry::new(MediaFile::from_bytes(vec![1; 100], "a.png".into()));
+        a.mirror.output_size = Some(40);
+        let mut b = TaskEntry::new(MediaFile::from_bytes(vec![2; 200], "b.mp4".into()));
+        b.mirror.output_size = Some(60);
+        let c = TaskEntry::new(MediaFile::from_bytes(vec![3; 50], "c.gif".into()));
+        assert_eq!(queue_memory_bytes(&[a, b, c]), 450);
+
+        let mut huge = TaskEntry::new(MediaFile::from_bytes(vec![], "huge.mp4".into()));
+        huge.mirror.input_size = u64::MAX - 10;
+        huge.mirror.output_size = Some(100);
+        assert_eq!(queue_memory_bytes(&[huge]), u64::MAX);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn probe_concurrency_limit_is_clamped() {
+        let limit = super::probe_concurrency_limit();
+        assert!((2..=8).contains(&limit));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn probe_semaphore_bounds_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let sem = Arc::clone(&sem);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire().await.unwrap();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(completed.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn apply_factor_update_marks_done_pending_and_keeps_others() {
+        let mut done = Transcoder::new(MediaFile::new(Path::new("a.mp4")));
+        done.status = Status::Done;
+        done.size_factor = Some(1.0);
+        apply_factor_update(&mut done, 0.8);
+        assert_eq!(done.size_factor, Some(0.8));
+        assert_eq!(done.status, Status::Pending);
+
+        let mut over = Transcoder::new(MediaFile::new(Path::new("b.mp4")));
+        over.status = Status::SizeExcess;
+        over.size_factor = Some(0.7);
+        apply_factor_update(&mut over, 0.5);
+        assert_eq!(over.size_factor, Some(0.5));
+        assert_eq!(over.status, Status::SizeExcess);
+    }
+
+    #[test]
+    fn clear_all_undo_reinsert_restores_all() {
+        let mut list = entries(&["a.mp4", "b.mp4", "c.mp4"]);
+        let removed = take_all_for_undo(&mut list);
+        assert!(list.is_empty());
+        reinsert_removed(&mut list, removed);
+        assert_eq!(names(&list), ["a.mp4", "b.mp4", "c.mp4"]);
+
+        let bytes_list = vec![TaskEntry::new(MediaFile::from_bytes(
+            vec![1, 2, 3],
+            "x.png".into(),
+        ))];
+        assert!(has_duplicate_bytes(&bytes_list, "x.png", 3));
+        assert!(!has_duplicate_bytes(&bytes_list, "x.png", 4));
+        assert!(!has_duplicate_bytes(&bytes_list, "y.png", 3));
+    }
+}

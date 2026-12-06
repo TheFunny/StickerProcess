@@ -1,0 +1,288 @@
+//! 全局信号状态、任务显示镜像与基础读写入口。
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::platform::sync_preview_allowlist;
+use crate::components::toast::{Toast, ToastKind};
+use crate::config::{self, Settings};
+use crate::media::MediaFile;
+use crate::transcoder::{Status, Transcoder};
+#[cfg(not(target_arch = "wasm32"))]
+use dioxus::core::spawn_forever;
+use dioxus::prelude::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+static TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 显示镜像：任务行/预览渲染所需的全部字段（不含共享的 Transcoder）。
+///
+/// 刻意派生 `PartialEq`——手写 eq 漏一个字段会让 dioxus memo **静默**跳过重渲染
+/// （历史 bug：系数不显示、状态/错误徽标不刷新）。派生之后不可能再漏。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskMirror {
+    /// 输入文件路径（创建时快照，避免渲染期加锁）。
+    pub input_path: String,
+    /// 预览展示输入大小的对比基准。
+    pub input_size: u64,
+    pub is_video: bool,
+    /// 媒体时长（秒，探测完成后同步）。
+    pub duration: Option<f64>,
+    // ---- 以下由修改 Transcoder 的一方负责同步 ----
+    pub status: Status,
+    pub output_size: Option<u64>,
+    /// 输出文件名（不含路径，随 output_path 同步），任务行直接展示。
+    pub output_file_name: Option<String>,
+    pub factor: Option<f64>,
+    /// 输出文件路径镜像（set_output_dir 时同步），供预览免锁读取。
+    pub output_path: Option<PathBuf>,
+    /// 最近一次成功转码的耗时。
+    pub elapsed_ms: Option<u64>,
+    /// 最近一次失败的错误详情（悬停工具提示展示）。
+    pub error: Option<String>,
+}
+
+/// 队列中的一个任务：稳定行 id + 共享 Transcoder（逻辑层）+ 显示镜像（渲染层）。
+#[derive(Clone, Debug)]
+pub struct TaskEntry {
+    pub id: u64,
+    pub transcoder: Arc<Mutex<Transcoder>>,
+    pub mirror: TaskMirror,
+}
+
+/// 组件 Props 派生需要 PartialEq；只比 id 与显示镜像（两边都锁 Transcoder 比较会死锁）。
+impl PartialEq for TaskEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.mirror == other.mirror
+    }
+}
+
+impl TaskEntry {
+    pub fn new(media: MediaFile) -> Self {
+        let input_path = media.display_name();
+        let is_video = matches!(media.r#type(), Some(crate::media::MediaType::Video(_)));
+        let input_size = media.input_len().unwrap_or(0);
+        log::info!("Added task: {input_path}");
+        Self {
+            id: TASK_ID.fetch_add(1, Ordering::Relaxed),
+            transcoder: Arc::new(Mutex::new(Transcoder::new(media))),
+            mirror: TaskMirror {
+                input_path,
+                input_size,
+                is_video,
+                duration: None,
+                status: Status::Probing,
+                output_size: None,
+                output_file_name: None,
+                output_path: None,
+                factor: None,
+                elapsed_ms: None,
+                error: None,
+            },
+        }
+    }
+
+    /// 输出大小相对上限的倍率（>1.0 即超限），无输出时返回 None。
+    pub fn size_excess_ratio(&self, video_limit: u64, image_limit: u64) -> Option<f64> {
+        crate::transcoder::excess_for(
+            self.mirror.is_video,
+            self.mirror.output_size,
+            video_limit,
+            image_limit,
+        )
+    }
+}
+
+/// 最近一次删除的撤销槽（回插所需的一切都在条目里，含已转码产物）。
+#[derive(Clone)]
+pub struct UndoSlot {
+    /// 与之绑定的通知 id：通知被更晚的删除顶掉后，旧按钮不能再生效。
+    pub toast_id: u64,
+    /// (原下标, 任务)，按原下标升序。
+    pub removed: Vec<(usize, TaskEntry)>,
+}
+
+/// 当前正在运行的任务上下文（供进度条显示文件名与重试轮次）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveTask {
+    pub name: String,
+    pub retry: u8,
+    pub max_retry: u8,
+}
+
+/// 人类可读的字节大小（≥1 MiB 进位到 MB，统一两位小数）。
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} KB", bytes as f64 / 1024.0)
+    }
+}
+
+/// 异步安排浏览器焦点回到指定 DOM 元素（关闭弹窗/菜单或上下键导航行时使用）。
+pub fn focus_element(id: &str) {
+    let _ = document::eval(&format!(
+        "requestAnimationFrame(() => document.getElementById('{id}')?.focus())"
+    ));
+}
+
+/// 全部界面状态（signals）。`Signal<T>` 为 Copy，可按值传递。
+#[derive(Clone, Copy)]
+pub struct UiState {
+    pub tasks: Signal<Vec<TaskEntry>>,
+    /// 全部可配置项（唯一事实源；桌面 300ms 去抖落盘，wasm 即时写 localStorage）。
+    pub settings: Signal<Settings>,
+    /// 设置面板开关。
+    pub show_settings: Signal<bool>,
+    /// 当前打开预览的任务下标。
+    pub show_preview: Signal<Option<usize>>,
+    /// 兼容性报告弹窗开关。
+    pub show_compat: Signal<bool>,
+    /// 工具栏溢出菜单开关（纳入全局 Esc 与快捷键门禁）。
+    pub menu_open: Signal<bool>,
+    pub running: Signal<bool>,
+    pub overall_progress: Signal<f32>,
+    /// [桌面] 有未落盘的设置修改（关窗兜底 flush 据此决定是否补写）。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub save_pending: Signal<bool>,
+    /// [桌面] 设置修改代数：每次修改递增，旧去抖任务见代数不匹配即退场。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub save_epoch: Signal<u64>,
+    /// [桌面] 输出目录可写性探测缓存 `(dir, writable)`，由工具栏与设置面板共用。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub dir_write_ok: Signal<Option<(String, bool)>>,
+    /// 行内转码进度 (任务下标, 0..=1)，仅 Processing 期间有值。
+    /// 刻意不放进 TaskMirror：镜像随 tasks 信号整表订阅，10Hz 进度写入会把
+    /// TaskList/Summary/Toolbar/Preview 全部标脏重跑。
+    pub progress: Signal<Option<(usize, f32)>>,
+    /// 当前正在执行的任务上下文（文件名与重试轮次）。
+    pub active_task: Signal<Option<ActiveTask>>,
+    /// 当前阶段说明（例如首次加载 ffmpeg.wasm 核心）。
+    pub active_stage: Signal<Option<&'static str>>,
+    /// 取消标记：runner 在每次尝试前检查；运行中的任务经 cancel_flag 中断 ffmpeg。
+    pub cancel: Signal<bool>,
+    pub toasts: Signal<Vec<Toast>>,
+    /// 最近一次删除的撤销槽（`undo_remove` 消费）。
+    pub undo: Signal<Option<UndoSlot>>,
+}
+
+impl UiState {
+    /// 锁定第 index 个任务执行 `f`，随后刷新显示镜像并通知订阅者。
+    pub fn with_task<R>(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut Transcoder) -> R,
+    ) -> Option<R> {
+        self.tasks.with_mut(|list| {
+            let entry = list.get_mut(index)?;
+            let mut task = entry.transcoder.lock().ok()?;
+            let out = f(&mut task);
+            let mirror = &mut entry.mirror;
+            mirror.status = task.status.clone();
+            mirror.is_video = matches!(
+                task.media_file.r#type(),
+                Some(crate::media::MediaType::Video(_))
+            );
+            mirror.duration = task.media_file.duration();
+            mirror.factor = task.size_factor;
+            mirror.output_size = task.output_size;
+            let next_output = task.get_output().cloned();
+            let output_changed = mirror.output_path != next_output;
+            mirror.output_path = next_output;
+            mirror.output_file_name = task
+                .get_output()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            drop(task);
+            if output_changed {
+                #[cfg(not(target_arch = "wasm32"))]
+                sync_preview_allowlist(list);
+            }
+            Some(out)
+        })
+    }
+
+    /// UI 专属镜像字段（elapsed/error）的唯一修改入口。
+    /// 派生自 Transcoder 的镜像（status/factor/output_size）请走 `with_task`。
+    pub fn touch_entry(&mut self, index: usize, f: impl FnOnce(&mut TaskMirror)) {
+        self.tasks.with_mut(|list| {
+            if let Some(entry) = list.get_mut(index) {
+                f(&mut entry.mirror);
+            }
+        });
+    }
+
+    /// 修改设置；桌面 300ms 单飞去抖落盘，wasm 即时写 localStorage。
+    pub fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        self.settings.with_mut(f);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.save_pending.set(true);
+            let epoch = self.save_epoch.cloned() + 1;
+            self.save_epoch.set(epoch);
+            let mut ctx = *self;
+            // spawn_forever：去抖任务从设置面板/行内控件的作用域触发，组件在
+            // 300ms 窗口内卸载（关面板）会取消 spawn 的任务 → 保存静默丢失
+            spawn_forever(async move {
+                crate::timers::sleep(std::time::Duration::from_millis(300)).await;
+                if ctx.save_epoch.cloned() == epoch {
+                    ctx.flush_settings();
+                }
+            });
+        }
+
+        // wasm：localStorage 同步写 ~1KB，无窗口生命周期钩子语义，保持即时写
+        #[cfg(target_arch = "wasm32")]
+        self.flush_settings();
+    }
+
+    /// 落盘当前设置快照。成功清 dirty（保留失败态：关窗兜底会再试一次）。
+    pub fn flush_settings(&mut self) {
+        let snapshot = self.settings.cloned();
+        let saved = config::save(&snapshot);
+        #[cfg(not(target_arch = "wasm32"))]
+        if saved.is_ok() {
+            self.save_pending.set(false);
+        }
+        if let Err(e) = saved {
+            log::error!("Failed to save settings: {e}");
+            let text = format!("Failed to save settings: {e}");
+            if !self.toasts.cloned().iter().any(|t| t.text == text) {
+                self.push_toast(ToastKind::Error, text);
+            }
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        self.show_settings.set(false);
+        focus_element("settings-btn");
+    }
+
+    pub fn close_compat(&mut self) {
+        self.show_compat.set(false);
+        focus_element("more-btn");
+    }
+
+    pub fn close_preview(&mut self) {
+        let row_id = (*self.show_preview.peek())
+            .and_then(|i| self.tasks.peek().get(i).map(|e| e.id));
+        self.show_preview.set(None);
+        if let Some(id) = row_id {
+            focus_element(&format!("task-row-{id}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_bytes;
+
+    #[test]
+    fn format_bytes_formats_kb_and_mb() {
+        assert_eq!(format_bytes(0), "0.00 KB");
+        assert_eq!(format_bytes(1536), "1.50 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
+        assert_eq!(format_bytes(1536 * 1024), "1.50 MB");
+    }
+}
