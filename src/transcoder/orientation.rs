@@ -1,0 +1,225 @@
+//! 显示矩阵（DisplayMatrix）方向解析与纯 Rust 像素旋转/翻转。
+//!
+//! 静态 libavfilter 未编入 transpose/hflip/vflip，因此在缩放后的输出帧上
+//! 按 display matrix 在纯 Rust 中执行 90° 倍数旋转与镜像。
+
+use ffmpeg_the_third as ffmpeg;
+use ffmpeg_the_third::format::Pixel;
+use ffmpeg_the_third::frame::video::Video as VideoFrame;
+
+/// 由 display matrix 推导的轴向旋转/镜像方向（仅支持 90° 倍数与翻转）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Orientation {
+    pub(super) swaps_axes: bool,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+impl Orientation {
+    pub(super) const IDENTITY: Self = Self {
+        swaps_axes: false,
+        flip_x: false,
+        flip_y: false,
+    };
+
+    pub(super) fn is_identity(self) -> bool {
+        !self.swaps_axes && !self.flip_x && !self.flip_y
+    }
+
+    /// 解析 FFmpeg `AV_PKT_DATA_DISPLAYMATRIX` / `AV_FRAME_DATA_DISPLAYMATRIX`（3×3 定点矩阵）。
+    /// `p' = a*p + c*q`, `q' = b*p + d*q`。
+    fn from_display_matrix(m: &[i32; 9]) -> Self {
+        let (a, b, c, d) = (
+            i64::from(m[0]),
+            i64::from(m[1]),
+            i64::from(m[3]),
+            i64::from(m[4]),
+        );
+        if a.abs() >= b.abs() && d.abs() >= c.abs() && a != 0 && d != 0 {
+            Self {
+                swaps_axes: false,
+                flip_x: a < 0,
+                flip_y: d < 0,
+            }
+        } else if b.abs() > a.abs() && c.abs() > d.abs() && b != 0 && c != 0 {
+            Self {
+                swaps_axes: true,
+                flip_x: c < 0,
+                flip_y: b < 0,
+            }
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    fn map_point(self, x: usize, y: usize, w: usize, h: usize) -> (usize, usize) {
+        if self.swaps_axes {
+            let dx = if self.flip_x { h - 1 - y } else { y };
+            let dy = if self.flip_y { w - 1 - x } else { x };
+            (dx, dy)
+        } else {
+            let dx = if self.flip_x { w - 1 - x } else { x };
+            let dy = if self.flip_y { h - 1 - y } else { y };
+            (dx, dy)
+        }
+    }
+}
+
+fn decode_display_matrix(bytes: &[u8]) -> Option<[i32; 9]> {
+    if bytes.len() < 36 {
+        return None;
+    }
+    let mut matrix = [0i32; 9];
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (slot, chunk) in matrix.iter_mut().zip(chunks) {
+        *slot = i32::from_ne_bytes(*chunk);
+    }
+    Some(matrix)
+}
+
+pub(super) fn stream_orientation(stream: &ffmpeg::Stream) -> Option<Orientation> {
+    let params = stream.parameters();
+    let raw = unsafe { &*params.as_ptr() };
+    let sd = unsafe {
+        ffmpeg::ffi::av_packet_side_data_get(
+            raw.coded_side_data,
+            raw.nb_coded_side_data,
+            ffmpeg::ffi::AVPacketSideDataType::DISPLAYMATRIX,
+        )
+    };
+    if sd.is_null() {
+        return None;
+    }
+    let bytes = unsafe {
+        let sd_ref = &*sd;
+        if sd_ref.data.is_null() || sd_ref.size < 36 {
+            return None;
+        }
+        std::slice::from_raw_parts(sd_ref.data, 36)
+    };
+    decode_display_matrix(bytes).map(|m| Orientation::from_display_matrix(&m))
+}
+
+pub(super) fn frame_orientation(frame: &VideoFrame) -> Option<Orientation> {
+    let sd = frame.side_data(ffmpeg::frame::side_data::Type::DisplayMatrix)?;
+    decode_display_matrix(sd.data()).map(|m| Orientation::from_display_matrix(&m))
+}
+
+/// 按 `orient` 在纯 Rust 中旋转/翻转各平面像素。
+pub(super) fn transform_video_frame(src: &VideoFrame, orient: Orientation) -> VideoFrame {
+    let (dst_w, dst_h) = if orient.swaps_axes {
+        (src.height(), src.width())
+    } else {
+        (src.width(), src.height())
+    };
+    let mut dst = VideoFrame::new(src.format(), dst_w, dst_h);
+    dst.set_pts(src.pts());
+    dst.set_color_space(src.color_space());
+    dst.set_color_range(src.color_range());
+    dst.set_color_primaries(src.color_primaries());
+    dst.set_color_transfer_characteristic(src.color_transfer_characteristic());
+
+    let bpp = match src.format() {
+        Pixel::RGBA => 4usize,
+        Pixel::YUV420P10LE => 2usize,
+        _ => 1usize,
+    };
+    for p in 0..src.planes() {
+        let pw = src.plane_width(p) as usize;
+        let ph = src.plane_height(p) as usize;
+        let src_stride = src.stride(p);
+        let dst_stride = dst.stride(p);
+        let src_data = src.data(p);
+        let dst_data = dst.data_mut(p);
+        for y in 0..ph {
+            for x in 0..pw {
+                let (dx, dy) = orient.map_point(x, y, pw, ph);
+                let s_off = y * src_stride + x * bpp;
+                let d_off = dy * dst_stride + dx * bpp;
+                dst_data[d_off..d_off + bpp].copy_from_slice(&src_data[s_off..s_off + bpp]);
+            }
+        }
+    }
+    dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orientation_parses_display_matrix_rotations_and_flips() {
+        let mut m = [0i32; 9];
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 0.0) };
+        assert_eq!(Orientation::from_display_matrix(&m), Orientation::IDENTITY);
+
+        // 90 deg CW: top-left (0,0) -> (h-1, 0)
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 90.0) };
+        let cw90 = Orientation::from_display_matrix(&m);
+        assert!(cw90.swaps_axes);
+        assert_eq!(cw90.map_point(0, 0, 4, 2), (1, 0));
+        assert_eq!(cw90.map_point(3, 0, 4, 2), (1, 3));
+        assert_eq!(cw90.map_point(0, 1, 4, 2), (0, 0));
+
+        // -90 deg (270 CW / 90 CCW): top-left (0,0) -> (0, w-1)
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), -90.0) };
+        let ccw90 = Orientation::from_display_matrix(&m);
+        assert!(ccw90.swaps_axes);
+        assert_eq!(ccw90.map_point(0, 0, 4, 2), (0, 3));
+        assert_eq!(ccw90.map_point(3, 0, 4, 2), (0, 0));
+
+        // 180 deg
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 180.0) };
+        let rot180 = Orientation::from_display_matrix(&m);
+        assert!(!rot180.swaps_axes);
+        assert_eq!(rot180.map_point(0, 0, 4, 2), (3, 1));
+
+        // horizontal flip
+        unsafe {
+            ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 0.0);
+            ffmpeg::ffi::av_display_matrix_flip(m.as_mut_ptr(), 1, 0);
+        }
+        let hflip = Orientation::from_display_matrix(&m);
+        assert_eq!(
+            hflip,
+            Orientation {
+                swaps_axes: false,
+                flip_x: true,
+                flip_y: false
+            }
+        );
+        assert_eq!(hflip.map_point(0, 1, 4, 2), (3, 1));
+    }
+
+    #[test]
+    fn transform_video_frame_rotates_rgba_and_10bit_yuv() {
+        // RGBA 4x2 -> 2x4 on 90 CW
+        let mut rgba = VideoFrame::new(Pixel::RGBA, 4, 2);
+        let stride = rgba.stride(0);
+        {
+            let data = rgba.data_mut(0);
+            data[0..4].copy_from_slice(&[10, 20, 30, 40]);
+            data[stride + 3 * 4..stride + 3 * 4 + 4].copy_from_slice(&[50, 60, 70, 80]);
+        }
+        let mut m = [0i32; 9];
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 90.0) };
+        let cw90 = Orientation::from_display_matrix(&m);
+        let out_rgba = transform_video_frame(&rgba, cw90);
+        assert_eq!((out_rgba.width(), out_rgba.height()), (2, 4));
+        let o_stride = out_rgba.stride(0);
+        let o_data = out_rgba.data(0);
+        assert_eq!(&o_data[4..8], &[10, 20, 30, 40]);
+        assert_eq!(&o_data[3 * o_stride..3 * o_stride + 4], &[50, 60, 70, 80]);
+
+        // YUV420P10LE 4x2 -> 2x4 on 90 CW (2 bytes per sample)
+        let mut yuv = VideoFrame::new(Pixel::YUV420P10LE, 4, 2);
+        let y_stride = yuv.stride(0);
+        yuv.data_mut(0)[0..2].copy_from_slice(&0x0311u16.to_ne_bytes());
+        yuv.data_mut(0)[y_stride..y_stride + 2].copy_from_slice(&0x0222u16.to_ne_bytes());
+        let out_yuv = transform_video_frame(&yuv, cw90);
+        assert_eq!((out_yuv.width(), out_yuv.height()), (2, 4));
+        let oy = out_yuv.data(0);
+        assert_eq!(&oy[2..4], &0x0311u16.to_ne_bytes());
+        assert_eq!(&oy[0..2], &0x0222u16.to_ne_bytes());
+    }
+}

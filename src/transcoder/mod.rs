@@ -10,6 +10,8 @@ mod command;
 mod error;
 #[cfg(feature = "desktop")]
 mod inprocess;
+#[cfg(feature = "desktop")]
+mod orientation;
 mod steps;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
