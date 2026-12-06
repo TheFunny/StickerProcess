@@ -1077,75 +1077,7 @@ impl UiState {
         self.cancel.set(false);
         self.running.set(true);
 
-        // 实时进度通道：worker 发送 → 接收端按 ~10Hz 节流合并后写显示镜像
-        let (progress_tx, mut progress_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::runner::ProgressUpdate>();
-        let tasks = self.tasks;
-        let mut progress = self.progress;
-        spawn(async move {
-            use std::collections::HashMap;
-
-            const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-
-            let mut pending: HashMap<usize, f32> = HashMap::new();
-            let mut flush = |pending: &mut HashMap<usize, f32>| {
-                if pending.is_empty() {
-                    return;
-                }
-                let latest: Vec<_> = pending.drain().collect();
-                for (index, pct) in latest {
-                    // 仅 Processing 期间写进度：worker 退出后残留的 100% 更新
-                    // 不得复活 runner 已清掉的进度条（否则 Done 行显示进度
-                    // 而非文件大小）。写独立信号、不碰 tasks——见 UiState::progress。
-                    let processing = tasks
-                        .peek()
-                        .get(index)
-                        .is_some_and(|e| matches!(e.mirror.status, Status::Processing));
-                    if processing {
-                        progress.set(Some((index, pct)));
-                    }
-                }
-            };
-
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                use tokio::time::MissedTickBehavior;
-                let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
-                ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                loop {
-                    let closed = tokio::select! {
-                        _ = ticker.tick() => false,
-                        msg = progress_rx.recv() => match msg {
-                            Some(update) => {
-                                pending.insert(update.index, update.pct.clamp(0.0, 1.0));
-                                continue;
-                            }
-                            None => true,
-                        }
-                    };
-                    flush(&mut pending);
-                    if closed {
-                        break;
-                    }
-                }
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                // wasm：tokio time/select 不可用——轮询收件箱 + setTimeout 步进
-                loop {
-                    crate::timers::sleep(FLUSH_INTERVAL).await;
-                    while let Ok(update) = progress_rx.try_recv() {
-                        pending.insert(update.index, update.pct.clamp(0.0, 1.0));
-                    }
-                    let closed = progress_rx.is_closed();
-                    flush(&mut pending);
-                    if closed {
-                        break;
-                    }
-                }
-            }
-        });
-
+        let progress_tx = crate::runner::spawn_progress_pump(self.tasks, self.progress);
         spawn(crate::runner::run_tasks(*self, progress_tx, scope));
     }
 

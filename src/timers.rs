@@ -19,3 +19,33 @@ pub async fn sleep(duration: std::time::Duration) {
     let promise = js_sys::Promise::new(&mut init);
     let _ = promise.await;
 }
+
+/// 平台无关耗时秒表：桌面走 `std::time::Instant`，wasm 走 `js_sys::Date::now()`。
+pub struct Stopwatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    started_ms: f64,
+}
+
+impl Stopwatch {
+    pub fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            started: std::time::Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            started_ms: js_sys::Date::now(),
+        }
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.started.elapsed().as_millis() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            (js_sys::Date::now() - self.started_ms).max(0.0) as u64
+        }
+    }
+}

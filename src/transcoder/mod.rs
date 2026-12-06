@@ -228,6 +228,17 @@ impl Transcoder {
         self.media_file.output()
     }
 
+    /// 清理半成品或已失效输出（桌面删文件 + 清路径/大小/内存字节）。
+    pub fn discard_output(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(out) = self.get_output() {
+            let _ = std::fs::remove_file(out);
+        }
+        self.media_file.clear_output();
+        self.output_size = None;
+        self.output_bytes = None;
+    }
+
     /// 为任务分配输出文件（视频 .webm / 图片 .png）。
     /// `keep_input_name` 为真时前缀输入文件名主干：`输入名-时间戳.webm`（默认
     /// 只有时间戳，与历史行为一致）。
