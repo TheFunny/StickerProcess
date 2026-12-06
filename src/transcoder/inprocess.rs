@@ -876,19 +876,16 @@ mod tests {
 
     #[test]
     fn zero_frame_video_is_rejected() {
-        let input = std::env::temp_dir().join(format!("stp_empty_{}.mp4", std::process::id()));
-        let output =
-            std::env::temp_dir().join(format!("stp_empty_out_{}.webm", std::process::id()));
-        let _ = std::fs::remove_file(&input);
-        let _ = std::fs::remove_file(&output);
+        let input = crate::test_support::TempPath::file("empty", "mp4");
+        let output = crate::test_support::TempPath::file("empty_out", "webm");
         // Y4M keeps width/height/pixel format in its header, so the MP4-named
         // fixture still has a valid video stream while exposing zero packets.
         std::fs::write(&input, b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420\n").unwrap();
 
-        let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
+        let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.set_duration(1.0);
         t.media_file.probe().unwrap();
-        t.set_output(&output);
+        t.set_output(output.path());
         let err = t.run_inprocess(|_| {}).unwrap_err();
         assert!(
             matches!(&err, TranscodeError::Decoder(message) if message == "no frame decoded"),
@@ -899,17 +896,12 @@ mod tests {
                 .map(|meta| meta.len() == 0)
                 .unwrap_or(true)
         );
-        let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
     }
 
     #[test]
     fn inprocess_video_synthetic_roundtrip() {
-        let input =
-            std::env::temp_dir().join(format!("stp_synth_in_{}.mp4", std::process::id()));
-        let output =
-            std::env::temp_dir().join(format!("stp_synth_out_{}.webm", std::process::id()));
-        let _ = std::fs::remove_file(&input);
-        let _ = std::fs::remove_file(&output);
+        let input = crate::test_support::TempPath::file("synth_in", "mp4");
+        let output = crate::test_support::TempPath::file("synth_out", "webm");
 
         // 10 frames of 32x32 4:2:0 YUV at 25fps (32*32*3/2 = 1536 bytes per frame)
         let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\n".to_vec();
@@ -920,27 +912,22 @@ mod tests {
         }
         std::fs::write(&input, &y4m).unwrap();
 
-        let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
+        let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.set_duration(0.4);
         t.media_file.probe().unwrap();
-        t.set_output(&output);
+        t.set_output(output.path());
         t.run_inprocess(|_| {}).unwrap();
 
         let size = std::fs::metadata(&output).unwrap().len();
         assert!(size > 0, "encoded webm must be non-empty");
-        let ictx = ffmpeg::format::input(&output).unwrap();
+        let ictx = ffmpeg::format::input(output.path()).unwrap();
         assert!(ictx.streams().best(ffmpeg::media::Type::Video).is_some());
-
-        let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
     }
 
     #[test]
     fn inprocess_force_fps_preserves_duration() {
-        let input = std::env::temp_dir().join(format!("stp_fps_in_{}.mp4", std::process::id()));
-        let output =
-            std::env::temp_dir().join(format!("stp_fps_out_{}.webm", std::process::id()));
-        let _ = std::fs::remove_file(&input);
-        let _ = std::fs::remove_file(&output);
+        let input = crate::test_support::TempPath::file("fps_in", "mp4");
+        let output = crate::test_support::TempPath::file("fps_out", "webm");
 
         // 50 frames at 25fps = 2.0s
         let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\n".to_vec();
@@ -951,15 +938,15 @@ mod tests {
         }
         std::fs::write(&input, &y4m).unwrap();
 
-        let mut t = Transcoder::new(crate::media::MediaFile::new(&input));
+        let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.set_duration(2.0);
         t.media_file.probe().unwrap();
         t.target_fps = 10.0;
         t.duration_patch = false;
-        t.set_output(&output);
+        t.set_output(output.path());
         t.run_inprocess(|_| {}).unwrap();
 
-        let mut ictx = ffmpeg::format::input(&output).unwrap();
+        let mut ictx = ffmpeg::format::input(output.path()).unwrap();
         let stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
         let stream_index = stream.index();
         let tb = f64::from(stream.time_base());
@@ -981,8 +968,6 @@ mod tests {
             (1.5..=2.5).contains(&max_pts_sec),
             "expected max packet pts ~1.9s, got {max_pts_sec}s"
         );
-
-        let _ = (std::fs::remove_file(input), std::fs::remove_file(output));
     }
 
     /// Force FPS 双引擎帧数对齐：sidecar `-r` 与 inprocess `fps` 滤镜应产出

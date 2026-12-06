@@ -336,43 +336,43 @@ mod tests {
     #[test]
     fn handle_bounds_full_and_range_responses() {
         // Range 分段只对视频生效（图片整文件，见 image_ignores_range_and_serves_full_file）
-        let path = std::env::temp_dir().join(format!("sp_preview_{}.webm", std::process::id()));
-        std::fs::write(&path, b"0123456789").unwrap();
+        let file = crate::test_support::TempPath::file("preview", "webm");
+        let path = file.path();
+        std::fs::write(path, b"0123456789").unwrap();
         let allow = AllowList::new();
-        allow.insert(&path);
+        allow.insert(path);
 
-        let full = handle_with(request(&path, None), &allow);
+        let full = handle_with(request(path, None), &allow);
         assert_eq!(full.status(), StatusCode::OK);
         assert_eq!(full.body().as_ref(), b"0123456789");
 
         let url_ver = HttpRequest::builder()
-            .uri(format!("{}&v=12345", media_url(&path)))
+            .uri(format!("{}&v=12345", media_url(path)))
             .body(Vec::new())
             .unwrap();
         let full_ver = handle_with(url_ver, &allow);
         assert_eq!(full_ver.status(), StatusCode::OK);
         assert_eq!(full_ver.body().as_ref(), b"0123456789");
 
-        let partial = handle_with(request(&path, Some("bytes=2-5")), &allow);
+        let partial = handle_with(request(path, Some("bytes=2-5")), &allow);
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(partial.body().as_ref(), b"2345");
         assert_eq!(partial.headers()[CONTENT_RANGE], "bytes 2-5/10");
 
-        let invalid = handle_with(request(&path, Some("bytes=-5")), &allow);
+        let invalid = handle_with(request(path, Some("bytes=-5")), &allow);
 
-        let malformed = handle_with(request(&path, Some("bytes=0-abc")), &allow);
+        let malformed = handle_with(request(path, Some("bytes=0-abc")), &allow);
         assert_eq!(malformed.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        std::fs::File::create(&path)
+        std::fs::File::create(path)
             .unwrap()
             .set_len(MAX_FULL + 1)
             .unwrap();
         assert_eq!(
-            handle_with(request(&path, None), &allow).status(),
+            handle_with(request(path, None), &allow).status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
-        let _ = std::fs::remove_file(path);
     }
 
     /// 回归：单次响应封顶在 MAX_WINDOW——开区间与显式大 end 都不得展开成
@@ -402,15 +402,13 @@ mod tests {
     #[test]
     fn full_response_serves_image_over_window() {
         // 回归：>8 MiB 的 apng 无 Range 时 413，WebView 输入预览显示破图
-        let dir = std::env::temp_dir().join(format!("stp_preview_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("big.apng");
+        let dir = crate::test_support::TempPath::dir("preview_over");
+        let path = dir.path().join("big.apng");
         std::fs::write(&path, vec![0u8; (MAX_WINDOW + 1) as usize]).unwrap();
         let allow = AllowList::new();
         allow.insert(&path);
         let req = HttpRequest::builder().uri(media_url(&path)).body(Vec::new()).unwrap();
         let resp = handle_with(req, &allow);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().len(), (MAX_WINDOW + 1) as usize);
     }
@@ -418,9 +416,8 @@ mod tests {
     #[test]
     fn image_ignores_range_and_serves_full_file() {
         // 回归：<img> 若带 bytes=0- 会被截到 8 MiB 窗口 → 残缺图片
-        let dir = std::env::temp_dir().join(format!("stp_img_range_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("big.png");
+        let dir = crate::test_support::TempPath::dir("img_range");
+        let path = dir.path().join("big.png");
         std::fs::write(&path, vec![7u8; (MAX_WINDOW + 1) as usize]).unwrap();
         let allow = AllowList::new();
         allow.insert(&path);
@@ -430,15 +427,14 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         let resp = handle_with(req, &allow);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().len(), (MAX_WINDOW + 1) as usize);
     }
 
     #[test]
     fn handle_rejects_unallowed_path_with_403() {
-        let dir = std::env::temp_dir().join(format!("stp_allow_403_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TempPath::dir("allow_403");
+        let dir = dir.path();
         let allowed = dir.join("allowed.png");
         let secret = dir.join("secret.png");
         std::fs::write(&allowed, b"ok").unwrap();
@@ -459,13 +455,12 @@ mod tests {
             handle_with(request(&dir.join("../secret.png"), None), &allow).status(),
             StatusCode::FORBIDDEN
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn allowlist_sync_evicts_removed_paths() {
-        let dir = std::env::temp_dir().join(format!("stp_allow_sync_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::TempPath::dir("allow_sync");
+        let dir = dir.path();
         let a = dir.join("a.png");
         let b = dir.join("b.png");
         std::fs::write(&a, b"a").unwrap();
@@ -482,20 +477,17 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(handle_with(request(&b, None), &allow).status(), StatusCode::OK);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn allowlist_matches_pending_output_path_once_created() {
-        let dir = std::env::temp_dir().join(format!("stp_allow_pending_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = dir.join("out.webm");
+        let dir = crate::test_support::TempPath::dir("allow_pending");
+        let out = dir.path().join("out.webm");
 
         let allow = AllowList::new();
         allow.sync([&out]);
         std::fs::write(&out, b"webmdata").unwrap();
         let resp = handle_with(request(&out, None), &allow);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().as_ref(), b"webmdata");
     }

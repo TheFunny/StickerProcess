@@ -269,48 +269,45 @@ mod tests {
 
     #[test]
     fn skips_candidate_without_vp9() {
-        let first = std::env::temp_dir().join(format!("stp_no_vp9_{}.cmd", std::process::id()));
-        let second = std::env::temp_dir().join(format!("stp_with_vp9_{}.cmd", std::process::id()));
+        let first = crate::test_support::TempPath::file("no_vp9", "cmd");
+        let second = crate::test_support::TempPath::file("with_vp9", "cmd");
         std::fs::write(&first, "@exit /b 0\r\n").unwrap();
         std::fs::write(&second, "@echo libvpx-vp9\r\n@exit /b 0\r\n").unwrap();
-        make_exec(&first);
-        make_exec(&second);
-        let selected =
-            SidecarProbe::select_candidate(vec![first.clone(), second.clone()], |path| {
-                std::fs::read_to_string(path).is_ok_and(|text| text.contains("libvpx-vp9"))
-            });
-        assert_eq!(selected.exe, second);
+        make_exec(first.path());
+        make_exec(second.path());
+        let selected = SidecarProbe::select_candidate(
+            vec![first.path().to_path_buf(), second.path().to_path_buf()],
+            |path| std::fs::read_to_string(path).is_ok_and(|text| text.contains("libvpx-vp9")),
+        );
+        assert_eq!(selected.exe, second.path());
         assert!(selected.has_vp9);
-        let _ = std::fs::remove_file(first);
-        let _ = std::fs::remove_file(second);
     }
 
     #[test]
     fn keeps_first_existing_candidate_without_vp9() {
-        let first = std::env::temp_dir().join(format!("stp_fallback_{}.cmd", std::process::id()));
-        let second = std::env::temp_dir().join(format!("stp_fallback2_{}.cmd", std::process::id()));
+        let first = crate::test_support::TempPath::file("fallback", "cmd");
+        let second = crate::test_support::TempPath::file("fallback2", "cmd");
         std::fs::write(&first, "@exit /b 0\r\n").unwrap();
         std::fs::write(&second, "@echo no encoder\r\n").unwrap();
-        make_exec(&first);
-        make_exec(&second);
-        let selected =
-            SidecarProbe::select_candidate(vec![first.clone(), second.clone()], |_| false);
-        assert_eq!(selected.exe, first);
+        make_exec(first.path());
+        make_exec(second.path());
+        let selected = SidecarProbe::select_candidate(
+            vec![first.path().to_path_buf(), second.path().to_path_buf()],
+            |_| false,
+        );
+        assert_eq!(selected.exe, first.path());
         assert!(!selected.has_vp9);
-        let _ = std::fs::remove_file(first);
-        let _ = std::fs::remove_file(second);
     }
 
     #[test]
     #[cfg(unix)]
     fn ignores_non_executable_candidate() {
-        let non_exec =
-            std::env::temp_dir().join(format!("stp_nonexec_{}.sh", std::process::id()));
+        let non_exec = crate::test_support::TempPath::file("nonexec", "sh");
         std::fs::write(&non_exec, "#!/bin/sh\necho libvpx-vp9\n").unwrap();
-        let selected = SidecarProbe::select_candidate(vec![non_exec.clone()], |_| true);
+        let selected =
+            SidecarProbe::select_candidate(vec![non_exec.path().to_path_buf()], |_| true);
         assert!(selected.exe.as_os_str().is_empty());
         assert!(!selected.has_vp9);
-        let _ = std::fs::remove_file(non_exec);
     }
 
     #[test]

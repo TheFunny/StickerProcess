@@ -418,10 +418,10 @@ mod tests {
             let field = find_duration_payload(&data).unwrap();
             assert_eq!(field.len, len);
 
-            let path = std::env::temp_dir().join(format!("sp_patch_{}_{len}.webm", std::process::id()));
-            std::fs::write(&path, &data).unwrap();
-            patch_webm_file(&path).unwrap();
-            let got = std::fs::read(&path).unwrap();
+            let file = crate::test_support::TempPath::file(&format!("patch_{len}"), "webm");
+            std::fs::write(&file, &data).unwrap();
+            patch_webm_file(file.path()).unwrap();
+            let got = std::fs::read(&file).unwrap();
             assert_eq!(got.len(), data.len());
             if len == 8 {
                 assert_eq!(&got[field.offset..field.offset + 8], &100f64.to_be_bytes());
@@ -430,7 +430,6 @@ mod tests {
             }
             assert_eq!(&got[..field.offset], &data[..field.offset]);
             assert_eq!(&got[field.offset + len..], &data[field.offset + len..]);
-            let _ = std::fs::remove_file(&path);
         }
     }
 
@@ -440,15 +439,14 @@ mod tests {
     fn duration_patch_disabled_leaves_file_untouched() {
         // 刻意不含标记字节：补丁若仍执行会返回 "not found" 错误
         let data = vec![7u8; 300];
-        let path = std::env::temp_dir().join(format!("sp_nopatch_{}.webm", std::process::id()));
-        std::fs::write(&path, &data).unwrap();
+        let file = crate::test_support::TempPath::file("nopatch", "webm");
+        std::fs::write(&file, &data).unwrap();
         let mut t = super::super::Transcoder::new(crate::media::MediaFile::new(
             std::path::Path::new("input/clip.mp4"),
         ));
-        t.set_output(&path);
+        t.set_output(file.path());
         t.duration_patch = false;
         t.run_video().unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), data);
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(std::fs::read(&file).unwrap(), data);
     }
 }

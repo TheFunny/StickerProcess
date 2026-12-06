@@ -565,8 +565,8 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn output_dir_state_covers_the_four_cases() {
-        let base = std::env::temp_dir().join(format!("sp_cfg_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&base);
+        let base = crate::test_support::TempPath::dir("cfg");
+        let base = base.path();
         let mut s = Settings {
             output_dir: base.to_string_lossy().into_owned(),
             ..Settings::default()
@@ -613,8 +613,6 @@ mod tests {
             s.output_dir = rel;
             assert_eq!(s.output_dir_state(), OutputDirState::WillCreate);
         }
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
