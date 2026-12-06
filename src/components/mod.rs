@@ -3,7 +3,10 @@
 pub mod compat;
 pub mod drop_zone;
 pub mod icon;
+pub mod modal;
 pub mod number_field;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod output_dir_field;
 pub mod preview;
 pub mod progress_bar;
 pub mod settings_panel;

@@ -10,6 +10,8 @@
 
 use crate::app::UiState;
 #[cfg(not(target_arch = "wasm32"))]
+use crate::components::output_dir_field::{OutputDirField, output_dir_view};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::config::OutputDirState;
 use crate::config::Theme;
 use crate::transcoder::Status;
@@ -91,90 +93,41 @@ pub fn Toolbar() -> Element {
     // 正在编辑路径时不弹说明行——逐键变化会让提示反复出现/消失，把下面的
     // 任务列表顶来顶去（红框不引起重排，编辑期间保留）。
     #[cfg(not(target_arch = "wasm32"))]
-    let mut dir_editing = use_signal(|| false);
+    let dir_editing = use_signal(|| false);
     #[cfg(not(target_arch = "wasm32"))]
-    let (current_dir, dir_state) = {
-        let s = ctx.settings.read();
-        (s.output_dir.clone(), s.output_dir_state())
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let write_failed = (ctx.dir_write_ok)().is_some_and(|(p, ok)| p == current_dir && !ok);
-    #[cfg(not(target_arch = "wasm32"))]
-    let (dir_bad, dir_hint) = match dir_state {
-        OutputDirState::Missing => (true, Some(("Folder not found", " danger"))),
-        // 存在但是写不进去（只读/ACL）：以前会一路通过校验、跑到写盘才炸
-        OutputDirState::Ok if write_failed => {
-            (true, Some(("Folder is not writable", " danger")))
-        }
-        OutputDirState::WillCreate => (false, Some(("Will be created when you run", ""))),
-        OutputDirState::Ok => (false, None),
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let dir_hint = match dir_editing() {
-        true => None,
-        false => dir_hint,
-    };
+    let dir_view = output_dir_view(&ctx, dir_editing());
 
     // 输出目录仅桌面有意义（web 无文件系统），整行 let 双分支。
     #[cfg(not(target_arch = "wasm32"))]
-    let output_row = rsx! {
-        div { class: "row",
-            span { class: "label", "Save to" }
-            // 选择按钮做成输入框内的后缀图标；"打开目录"放在本行最右
-            div { class: "dir-field",
-                input {
-                    class: if dir_bad {
-                        "input grow invalid-dir"
-                    } else {
-                        "input grow"
-                    },
-                    r#type: "text",
-                    "aria-label": "Output folder",
-                    placeholder: "Type output directory here",
-                    value: "{ctx.settings.read().output_dir}",
+    let output_row = {
+        let open_dir_title = format!("Open output folder in {}", crate::app::file_manager_name());
+        rsx! {
+            div { class: "row",
+                span { class: "label", "Save to" }
+                // 选择按钮做成输入框内的后缀图标；"打开目录"放在本行最右
+                OutputDirField {
                     disabled: running,
-                    oninput: move |evt: Event<FormData>| {
-                        let value = evt.data.value();
-                        ctx.update_settings(move |s| s.output_dir = value);
-                    },
-                    onfocus: move |_| dir_editing.set(true),
-                    onblur: move |_| {
-                        dir_editing.set(false);
-                        // 真写一个临时文件才算数；有副作用，故只挂失焦而不是每键
-                        ctx.check_output_dir_writable();
-                    },
+                    dir_bad: dir_view.bad,
+                    editing: dir_editing,
+                    placeholder: Some("Type output directory here"),
                 }
                 button {
-                    class: "btn icon dir-pick",
-                    title: "Choose output folder",
-                    "aria-label": "Choose output folder",
-                    disabled: running,
-                    onclick: move |_| ctx.pick_output_dir(),
-                    crate::components::icon::IconFolder {}
+                    class: "btn icon",
+                    title: "{open_dir_title}",
+                    "aria-label": "Open output folder",
+                    // 目录还不存在时不可点（Explorer 会报错），与"将自动创建"区分开
+                    disabled: dir_view.state != OutputDirState::Ok,
+                    onclick: move |_| {
+                        // UiState 是 Copy：拿一份局部可变绑定去调 &mut 方法
+                        let mut ctx = ctx;
+                        ctx.open_output_dir();
+                    },
+                    crate::components::icon::IconOpenExternal {}
                 }
             }
-            button {
-                class: "btn icon",
-                title: if cfg!(target_os = "macos") {
-                    "Open output folder in Finder"
-                } else if cfg!(target_os = "windows") {
-                    "Open output folder in Explorer"
-                } else {
-                    "Open output folder in File Manager"
-                },
-                "aria-label": "Open output folder",
-                // 目录还不存在时不可点（Explorer 会报错），与"将自动创建"区分开
-                disabled: dir_state != OutputDirState::Ok,
-                onclick: move |_| {
-                    // UiState 是 Copy：拿一份局部可变绑定去调 &mut 方法
-                    let mut ctx = ctx;
-                    ctx.open_output_dir();
-                },
-                crate::components::icon::IconOpenExternal {}
+            if let Some((text, cls)) = dir_view.hint {
+                div { class: "hint{cls}", "{text}" }
             }
-        }
-        if let Some((text, cls)) = dir_hint {
-            div { class: "hint{cls}", "{text}" }
         }
     };
     #[cfg(target_arch = "wasm32")]

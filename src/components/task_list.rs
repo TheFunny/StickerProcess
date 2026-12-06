@@ -5,8 +5,6 @@
 
 use crate::app::{TaskEntry, UiState};
 use crate::components::number_field::NumberInput;
-#[cfg(target_arch = "wasm32")]
-use crate::components::toast::ToastKind;
 use crate::transcoder::Status;
 use dioxus::prelude::*;
 
@@ -128,22 +126,8 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
     // 与 iced 一致：系数仅在首次转码（自动初始化）后出现
     let factor_value = entry.mirror.factor;
     // 产物动作落在**文件名**上（size 只读）：桌面在资源管理器/Finder 定位，web 触发下载
-    let out_action = if cfg!(target_arch = "wasm32") {
-        "Download output"
-    } else if cfg!(target_os = "macos") {
-        "Reveal in Finder"
-    } else if cfg!(target_os = "windows") {
-        "Reveal in Explorer"
-    } else {
-        "Reveal in File Manager"
-    };
-    // wasm 下载：渲染期只持 Arc（O(1)），点击时才锁内克隆字节——原先是每次
-    // 渲染都锁 Transcoder + 克隆 ≤512KB，设置面板每敲一个键全部 Done 行重拷
-    #[cfg(target_arch = "wasm32")]
-    let transcoder = entry.transcoder.clone();
-    // 选中输出文件用（onclick 闭包捕获，桌面专属）
-    #[cfg(not(target_arch = "wasm32"))]
-    let select_path = entry.mirror.output_path.clone();
+    let out_action = crate::app::output_action_label("Download output");
+    let out_entry = entry.clone();
     // 重试/重跑：同一动作的两种语义（失败后重来 / 已完成后重做），按钮只有图标
     let retry_label = if entry.mirror.status == Status::Done {
         "Re-run"
@@ -230,36 +214,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                         onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                         onclick: move |evt: Event<MouseData>| {
                             evt.stop_propagation();
-                            // 在文件管理器中定位并选中输出文件
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(path) = select_path.as_ref() {
-                                ctx.reveal_output_file(path);
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                // web：从内存 output_bytes 触发浏览器下载
-                                // （已用 CDP 下载目录做过落盘验证）
-                                let name = entry
-                                    .mirror
-                                    .output_file_name
-                                    .clone()
-                                    .unwrap_or_else(|| "sticker.webm".into());
-                                let bytes = transcoder
-                                    .lock()
-                                    .ok()
-                                    .and_then(|t| t.output_bytes.clone());
-                                match bytes {
-                                    Some(bytes)
-                                        if crate::transcoder::web::sticker_download(
-                                            &bytes, &name,
-                                        )
-                                        .is_ok() => {}
-                                    // 失败原先只写 log（wasm 无日志后端 = 静默），给用户看得见的反馈
-                                    _ => {
-                                        ctx.push_toast(ToastKind::Error, "Download failed");
-                                    }
-                                }
-                            }
+                            ctx.open_or_download_output(&out_entry);
                         },
                         {out_icon}
                     }

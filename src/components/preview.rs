@@ -11,6 +11,7 @@
 //! (输出路径, 大小) 为键去重，避免转码期间进度高频更新导致重复编码。
 
 use crate::app::{TaskEntry, UiState};
+use crate::components::modal::Modal;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::preview;
 use dioxus::prelude::*;
@@ -161,15 +162,7 @@ pub fn PreviewModal() -> Element {
         .unwrap_or_else(|| "Output".into());
     let compare = compare_text(&entry, ratio);
     // 产物动作的平台差异（桌面定位 / web 下载）
-    let output_action = if cfg!(target_arch = "wasm32") {
-        "Download"
-    } else if cfg!(target_os = "macos") {
-        "Reveal in Finder"
-    } else if cfg!(target_os = "windows") {
-        "Reveal in Explorer"
-    } else {
-        "Reveal in File Manager"
-    };
+    let output_action = crate::app::output_action_label("Download");
     // data URL 已同步生成：Done/SizeExcess 时必有值；仅剩极端竞态兜底
     let show_loading = matches!(
         entry.mirror.status,
@@ -180,21 +173,14 @@ pub fn PreviewModal() -> Element {
         None => entry.mirror.input_path.clone(),
     };
     let bg_cls = bg_mode();
+    let out_entry = entry.clone();
     rsx! {
-        div {
-            class: "modal-backdrop",
-            tabindex: 0,
-            role: "dialog",
-            "aria-modal": "true",
-            "aria-label": "Preview",
-            onmounted: move |evt: Event<MountedData>| {
-                spawn(async move {
-                    let _ = evt.data.set_focus(true).await;
-                });
-            },
-            onkeydown: move |evt: Event<KeyboardData>| {
+        Modal {
+            aria_label: "Preview",
+            modal_class: "modal preview-modal",
+            on_close: move |_| ctx.close_preview(),
+            on_keydown: move |evt: Event<KeyboardData>| {
                 match evt.data.key() {
-                    dioxus::html::Key::Escape => ctx.close_preview(),
                     dioxus::html::Key::ArrowLeft if index > 0 => {
                         evt.prevent_default();
                         ctx.show_preview.set(Some(index - 1));
@@ -206,11 +192,7 @@ pub fn PreviewModal() -> Element {
                     _ => {}
                 }
             },
-            onclick: move |_| ctx.close_preview(),
-            div {
-                class: "modal preview-modal",
-                onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
-                div { class: "modal-head",
+            div { class: "modal-head",
                     div { class: "preview-head-left",
                         h2 { class: "modal-title", "Preview" }
                         span { class: "preview-count", "{index + 1} / {total}" }
@@ -304,47 +286,11 @@ pub fn PreviewModal() -> Element {
                         button {
                             class: "btn btn-primary",
                             title: "{output_action}",
-                            onclick: move |_| {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                if let Some(path) = entry.mirror.output_path.as_ref() {
-                                    // 在文件管理器中定位并选中输出文件
-                                    ctx.reveal_output_file(path);
-                                }
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    // web：从内存 output_bytes 触发浏览器下载
-                                    let name = entry
-                                        .mirror
-                                        .output_file_name
-                                        .clone()
-                                        .unwrap_or_else(|| "sticker.webm".into());
-                                    let bytes = entry
-                                        .transcoder
-                                        .lock()
-                                        .ok()
-                                        .and_then(|t| t.output_bytes.clone());
-                                    if let Some(bytes) = bytes {
-                                        spawn(async move {
-                                            if crate::transcoder::web::sticker_download(
-                                                &bytes, &name,
-                                            )
-                                            .is_err()
-                                            {
-                                                // wasm 无日志后端：失败必须给用户看得见的反馈
-                                                ctx.push_toast(
-                                                    crate::components::toast::ToastKind::Error,
-                                                    "Download failed",
-                                                );
-                                            }
-                                        });
-                                    }
-                                }
-                            },
+                            onclick: move |_| ctx.open_or_download_output(&out_entry),
                             "{output_action}"
                         }
                     }
                 }
-            }
         }
     }
 }

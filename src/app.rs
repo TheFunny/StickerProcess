@@ -222,6 +222,35 @@ pub struct ActiveTask {
     pub max_retry: u8,
 }
 
+/// 系统文件管理器展示名（工具栏打开目录提示用）。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_manager_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Finder"
+    } else if cfg!(target_os = "windows") {
+        "Explorer"
+    } else {
+        "File Manager"
+    }
+}
+
+/// 产物操作按钮文案：桌面按系统显示 "Reveal in …"，Web 显示下载文案。
+pub fn output_action_label(web_label: &'static str) -> &'static str {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_label
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = web_label;
+        match file_manager_name() {
+            "Finder" => "Reveal in Finder",
+            "Explorer" => "Reveal in Explorer",
+            _ => "Reveal in File Manager",
+        }
+    }
+}
+
 /// 人类可读的字节大小（≥1 MiB 进位到 MB，统一两位小数）。
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
@@ -1143,6 +1172,35 @@ impl UiState {
                 ToastKind::Error,
                 format!("Failed to reveal output file: {e}"),
             );
+        }
+    }
+
+    /// 统一的产物动作入口：桌面定位文件，Web 零拷贝触发浏览器下载。
+    pub fn open_or_download_output(&mut self, entry: &TaskEntry) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = entry.mirror.output_path.as_deref() {
+            self.reveal_output_file(path);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let name = entry
+                .mirror
+                .output_file_name
+                .as_deref()
+                .unwrap_or("sticker.webm");
+            let downloaded = entry
+                .transcoder
+                .lock()
+                .ok()
+                .and_then(|t| {
+                    t.output_bytes
+                        .as_deref()
+                        .map(|bytes| crate::transcoder::web::sticker_download(bytes, name).is_ok())
+                })
+                .unwrap_or(false);
+            if !downloaded {
+                self.push_toast(ToastKind::Error, "Download failed");
+            }
         }
     }
 

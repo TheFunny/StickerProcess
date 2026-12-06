@@ -6,9 +6,10 @@
 //! 码率基准 / ffmpeg 路径 / 语言 / 并行数为规划中的可选项，暂不开放。
 
 use crate::app::UiState;
+use crate::components::modal::Modal;
 use crate::components::number_field::NumberInput;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::config::OutputDirState;
+use crate::components::output_dir_field::{OutputDirField, output_dir_view};
 use crate::config::{
     MAX_MAX_SIZE_KB, MAX_RESOLUTION, MAX_RETRY_LIMIT, MAX_SHRINK_FACTOR, MAX_SIZE_FACTOR,
     MAX_TARGET_FPS, MIN_MAX_SIZE_KB, MIN_SHRINK_FACTOR, MIN_SIZE_FACTOR, Settings,
@@ -31,7 +32,7 @@ pub fn SettingsPanel() -> Element {
         }
     });
     #[cfg(not(target_arch = "wasm32"))]
-    let mut dir_editing = use_signal(|| false);
+    let dir_editing = use_signal(|| false);
     if !ctx.show_settings.cloned() {
         return rsx! {};
     }
@@ -95,57 +96,18 @@ pub fn SettingsPanel() -> Element {
     // 解析，按 engine_select 的 let 双分支先例处理。
     #[cfg(not(target_arch = "wasm32"))]
     let output_dir_row = {
-        let (current_dir, dir_state) = {
-            let s = ctx.settings.read();
-            (s.output_dir.clone(), s.output_dir_state())
-        };
-        let write_failed = (ctx.dir_write_ok)().is_some_and(|(p, ok)| p == current_dir && !ok);
-        let (dir_bad, dir_hint) = match dir_state {
-            OutputDirState::Missing => (true, Some(("Folder not found", " danger"))),
-            OutputDirState::Ok if write_failed => {
-                (true, Some(("Folder is not writable", " danger")))
-            }
-            OutputDirState::WillCreate => (false, Some(("Will be created when you run", ""))),
-            OutputDirState::Ok => (false, None),
-        };
-        let dir_hint = if dir_editing() { None } else { dir_hint };
+        let dir_view = output_dir_view(&ctx, dir_editing());
         rsx! {
             div { class: "settings-group",
                 div { class: "settings-row",
                     span { class: "label", "Save to" }
-                    // 与工具栏同一套：选择按钮做进输入框内，面板里也保持一致
-                    div { class: "dir-field",
-                        input {
-                            class: if dir_bad {
-                                "input grow invalid-dir"
-                            } else {
-                                "input grow"
-                            },
-                            r#type: "text",
-                            disabled: locked,
-                            "aria-label": "Output folder",
-                            value: "{current_dir}",
-                            oninput: move |evt: Event<FormData>| {
-                                let value = evt.data.value();
-                                ctx.update_settings(move |s| s.output_dir = value);
-                            },
-                            onfocus: move |_| dir_editing.set(true),
-                            onblur: move |_| {
-                                dir_editing.set(false);
-                                ctx.check_output_dir_writable();
-                            },
-                        }
-                        button {
-                            class: "btn icon dir-pick",
-                            disabled: locked,
-                            title: "Choose output folder",
-                            "aria-label": "Choose output folder",
-                            onclick: move |_| ctx.pick_output_dir(),
-                            crate::components::icon::IconFolder {}
-                        }
+                    OutputDirField {
+                        disabled: locked,
+                        dir_bad: dir_view.bad,
+                        editing: dir_editing,
                     }
                 }
-                if let Some((text, cls)) = dir_hint {
+                if let Some((text, cls)) = dir_view.hint {
                     div { class: "hint settings-row-hint{cls}", "{text}" }
                 }
             }
@@ -155,38 +117,22 @@ pub fn SettingsPanel() -> Element {
     let output_dir_row = rsx! {};
 
     rsx! {
-        div {
-            class: "modal-backdrop",
-            tabindex: 0,
-            role: "dialog",
-            "aria-modal": "true",
-            "aria-label": "Settings",
-            onmounted: move |evt: Event<MountedData>| {
-                spawn(async move {
-                    let _ = evt.data.set_focus(true).await;
-                });
-            },
-            onkeydown: move |evt: Event<KeyboardData>| {
-                if evt.data.key() == dioxus::html::Key::Escape {
-                    ctx.close_settings();
+        Modal {
+            aria_label: "Settings",
+            modal_class: "modal modal-settings",
+            on_close: move |_| ctx.close_settings(),
+            // 标题固定在顶、只有正文滚动；关闭收进右上角的 X（原底部 Close 按钮）
+            div { class: "modal-head",
+                h2 { class: "modal-title", "Settings" }
+                button {
+                    class: "btn icon",
+                    title: "Close",
+                    "aria-label": "Close settings",
+                    onclick: move |_| ctx.close_settings(),
+                    crate::components::icon::IconClose {}
                 }
-            },
-            onclick: move |_| ctx.close_settings(),
-            div {
-                class: "modal modal-settings",
-                onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
-                // 标题固定在顶、只有正文滚动；关闭收进右上角的 X（原底部 Close 按钮）
-                div { class: "modal-head",
-                    h2 { class: "modal-title", "Settings" }
-                    button {
-                        class: "btn icon",
-                        title: "Close",
-                        "aria-label": "Close settings",
-                        onclick: move |_| ctx.close_settings(),
-                        crate::components::icon::IconClose {}
-                    }
-                }
-                div { class: "modal-body",
+            }
+            div { class: "modal-body",
                     if locked {
                         span { class: "hint", "Read-only while transcoding" }
                     }
@@ -412,8 +358,7 @@ pub fn SettingsPanel() -> Element {
                                 s.theme = theme;
                             });
                         },
-                        if reset_armed() { "Confirm reset?" } else { "Reset Defaults" }
-                    }
+                    if reset_armed() { "Confirm reset?" } else { "Reset Defaults" }
                 }
             }
         }

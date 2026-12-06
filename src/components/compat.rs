@@ -7,6 +7,7 @@
 
 use crate::app::UiState;
 use crate::compat::CompatReport;
+use crate::components::modal::Modal;
 use dioxus::prelude::*;
 
 #[component]
@@ -42,68 +43,51 @@ pub fn CompatModal() -> Element {
     let collected = report.read().clone();
 
     rsx! {
-        div {
-            class: "modal-backdrop",
-            tabindex: 0,
-            role: "dialog",
-            "aria-modal": "true",
-            "aria-label": "Compatibility report",
-            onmounted: move |evt: Event<MountedData>| {
-                spawn(async move {
-                    let _ = evt.data.set_focus(true).await;
-                });
-            },
-            onkeydown: move |evt: Event<KeyboardData>| {
-                if evt.data.key() == dioxus::html::Key::Escape {
-                    ctx.close_compat();
+        Modal {
+            aria_label: "Compatibility report",
+            modal_class: "modal modal-settings",
+            on_close: move |_| ctx.close_compat(),
+            div { class: "modal-head",
+                h2 { class: "modal-title", "Compatibility Report" }
+                button {
+                    class: "btn icon",
+                    title: "Close",
+                    "aria-label": "Close compatibility report",
+                    onclick: move |_| ctx.close_compat(),
+                    crate::components::icon::IconClose {}
                 }
-            },
-            onclick: move |_| ctx.close_compat(),
-            div {
-                class: "modal modal-settings",
-                onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
-                div { class: "modal-head",
-                    h2 { class: "modal-title", "Compatibility Report" }
-                    button {
-                        class: "btn icon",
-                        title: "Close",
-                        "aria-label": "Close compatibility report",
-                        onclick: move |_| ctx.close_compat(),
-                        crate::components::icon::IconClose {}
-                    }
-                }
-                div { class: "modal-body",
-                    match collected {
-                        None => rsx! {
-                            span { class: "hint", "Detecting…" }
-                        },
-                        Some(report) => rsx! {
-                            for section in report.sections.iter() {
-                                div { class: "settings-section", "{section.title}" }
-                                for row in section.rows.iter() {
-                                    div { class: "compat-row",
-                                        span { class: "label", "{row.label}" }
-                                        span { class: "compat-state {row.state.css()}", "{row.state.label()}" }
-                                        span { class: "compat-detail", "{row.detail}" }
-                                    }
+            }
+            div { class: "modal-body",
+                match collected {
+                    None => rsx! {
+                        span { class: "hint", "Detecting…" }
+                    },
+                    Some(report) => rsx! {
+                        for section in report.sections.iter() {
+                            div { class: "settings-section", "{section.title}" }
+                            for row in section.rows.iter() {
+                                div { class: "compat-row",
+                                    span { class: "label", "{row.label}" }
+                                    span { class: "compat-state {row.state.css()}", "{row.state.label()}" }
+                                    span { class: "compat-detail", "{row.detail}" }
                                 }
                             }
-                        },
-                    }
+                        }
+                    },
                 }
-                div { class: "row modal-actions",
-                    span { class: "hint", "Read-only probe — nothing is transcoded or uploaded" }
-                    button {
-                        class: "btn",
-                        // 探测期间禁用：连点会让两批探测并发（结果顺序不定）
-                        disabled: probing(),
-                        onclick: move |_| {
-                            if !probing() {
-                                nonce += 1;
-                            }
-                        },
-                        if probing() { "Re-checking…" } else { "Re-check" }
-                    }
+            }
+            div { class: "row modal-actions",
+                span { class: "hint", "Read-only probe — nothing is transcoded or uploaded" }
+                button {
+                    class: "btn",
+                    // 探测期间禁用：连点会让两批探测并发（结果顺序不定）
+                    disabled: probing(),
+                    onclick: move |_| {
+                        if !probing() {
+                            nonce += 1;
+                        }
+                    },
+                    if probing() { "Re-checking…" } else { "Re-check" }
                 }
             }
         }
