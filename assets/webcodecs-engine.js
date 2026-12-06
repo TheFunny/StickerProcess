@@ -224,6 +224,114 @@
     }
   }
 
+  // ---- rVFC 播放抓帧循环：唯一媒体时间采样 + 帧率节流 + 编码队列背压 ----
+  async function pumpVideoFrames({
+    v,
+    encoder,
+    getEncodeError,
+    canvas,
+    ctx,
+    dims,
+    fps,
+    frameRate,
+    onProgress,
+  }) {
+    let frameNo = 0;
+    let lastUs = -1;
+    let nextDueUs = 0;
+    const stepUs = fps > 0 ? 1e6 / fps : 0;
+    const durUs = Math.round((v.duration || 0) * 1e6);
+    const gop = Math.max(1, Math.round(frameRate * 2));
+    // 整体超时（≥10× 实时）：中途解码 stall 不让任务永远卡 Processing。
+    const playMs = 30000 + Math.ceil(v.duration || 10) * 20000;
+
+    await withTimeout(
+      new Promise((res, rej) => {
+        let settled = false;
+        let ended = false;
+        let inFlight = null;
+        const fail = (e) => { if (!settled) { settled = true; rej(e); } };
+        const maybeResolve = () => {
+          if (!settled && ended && !inFlight) {
+            settled = true;
+            res();
+          }
+        };
+        abortPlayback = fail;
+
+        const waitForEncoderQueue = async () => {
+          if ((encoder.encodeQueueSize ?? 0) <= 8) return;
+          v.pause?.();
+          while (
+            !settled &&
+            !cancelRequested &&
+            !getEncodeError() &&
+            (encoder.encodeQueueSize ?? 0) > 4
+          ) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          if (!settled && !cancelRequested && !getEncodeError() && !ended) {
+            await v.play?.().catch(() => {});
+          }
+        };
+
+        const grab = (_now, meta) => {
+          if (settled || ended) return;
+          inFlight = (async () => {
+            if (cancelRequested) return fail(new Error("cancelled"));
+            const err = getEncodeError();
+            if (err) return fail(err);
+            const tsUs = Math.round(meta.mediaTime * 1e6);
+            if (tsUs > lastUs && (fps <= 0 || tsUs >= nextDueUs)) {
+              lastUs = tsUs;
+              if (fps > 0) {
+                nextDueUs = Math.max(nextDueUs + stepUs, tsUs + 1);
+              }
+              await waitForEncoderQueue();
+              if (settled || cancelRequested || getEncodeError()) return;
+              const bmp = await createImageBitmap(v);
+              try {
+                ctx.clearRect(0, 0, dims.width, dims.height);
+                ctx.drawImage(bmp, 0, 0, dims.width, dims.height);
+              } finally {
+                bmp.close();
+              }
+              const vf = new VideoFrame(canvas, {
+                timestamp: tsUs,
+                duration: Math.round(1e6 / frameRate),
+              });
+              encoder.encode(vf, { keyFrame: frameNo % gop === 0 });
+              vf.close();
+              frameNo++;
+              if (durUs > 0) onProgress(Math.min(tsUs / durUs, 0.99));
+            } else if (tsUs > lastUs) {
+              lastUs = tsUs;
+            }
+          })()
+            .catch(fail)
+            .finally(() => {
+              inFlight = null;
+              if (ended) {
+                maybeResolve();
+              } else if (!settled) {
+                v.requestVideoFrameCallback(grab);
+              }
+            });
+        };
+
+        v.onended = () => {
+          ended = true;
+          maybeResolve();
+        };
+        v.onerror = () => fail(new Error("video playback failed"));
+        v.requestVideoFrameCallback(grab);
+        v.play().catch(fail);
+      }),
+      playMs,
+      "mp4 playback stalled (watchdog)"
+    );
+  }
+
   // ---- 视频（仅 MP4）→ VP9 webm（无 alpha；GIF/APNG 归 A 引擎）----
   async function transcodeVideo(data, name, bitrate, fps, maxW, maxH, onProgress) {
     if (typeof WebMMuxer === "undefined") throw new Error("webm-muxer.js not loaded");
@@ -274,100 +382,22 @@
       });
       encoder.configure(encConfig);
 
-      const c = new OffscreenCanvas(dims.width, dims.height);
-      const ctx = c.getContext("2d");
+      const canvas = new OffscreenCanvas(dims.width, dims.height);
+      const ctx = canvas.getContext("2d");
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
 
-      let frameNo = 0;
-      let lastUs = -1;
-      let nextDueUs = 0;
-      const stepUs = fps > 0 ? 1e6 / fps : 0;
-      const durUs = Math.round((v.duration || 0) * 1e6);
-      const gop = Math.max(1, Math.round(frameRate * 2));
-
-      // rVFC 播放抓帧（demo 实测可靠）：每个唯一媒体时间取一帧 → 缩放 → 编码。
-      // 整体超时（≥10× 实时）：中途解码 stall 不让任务永远卡 Processing。
-      const playMs = 30000 + Math.ceil(v.duration || 10) * 20000;
-      await withTimeout(
-        new Promise((res, rej) => {
-          let settled = false;
-          let ended = false;
-          let inFlight = null;
-          const fail = (e) => { if (!settled) { settled = true; rej(e); } };
-          const maybeResolve = () => {
-            if (!settled && ended && !inFlight) {
-              settled = true;
-              res();
-            }
-          };
-          abortPlayback = fail;
-          const grab = (_now, meta) => {
-            if (settled || ended) return;
-            inFlight = (async () => {
-              if (cancelRequested) return fail(new Error("cancelled"));
-              if (encodeError) return fail(encodeError);
-              const tsUs = Math.round(meta.mediaTime * 1e6);
-              if (tsUs > lastUs && (fps <= 0 || tsUs >= nextDueUs)) {
-                lastUs = tsUs;
-                if (fps > 0) {
-                  nextDueUs = Math.max(nextDueUs + stepUs, tsUs + 1);
-                }
-                if ((encoder.encodeQueueSize ?? 0) > 8) {
-                  v.pause?.();
-                  while (
-                    !settled &&
-                    !cancelRequested &&
-                    !encodeError &&
-                    (encoder.encodeQueueSize ?? 0) > 4
-                  ) {
-                    await new Promise((r) => setTimeout(r, 10));
-                  }
-                  if (!settled && !cancelRequested && !encodeError && !ended) {
-                    await v.play?.().catch(() => {});
-                  }
-                }
-                if (settled || cancelRequested || encodeError) return;
-                const bmp = await createImageBitmap(v);
-                try {
-                  ctx.clearRect(0, 0, dims.width, dims.height);
-                  ctx.drawImage(bmp, 0, 0, dims.width, dims.height);
-                } finally {
-                  bmp.close();
-                }
-                const vf = new VideoFrame(c, {
-                  timestamp: tsUs,
-                  duration: Math.round(1e6 / frameRate),
-                });
-                encoder.encode(vf, { keyFrame: frameNo % gop === 0 });
-                vf.close();
-                frameNo++;
-                if (durUs > 0) onProgress(Math.min(tsUs / durUs, 0.99));
-              } else if (tsUs > lastUs) {
-                lastUs = tsUs;
-              }
-            })()
-              .catch(fail)
-              .finally(() => {
-                inFlight = null;
-                if (ended) {
-                  maybeResolve();
-                } else if (!settled) {
-                  v.requestVideoFrameCallback(grab);
-                }
-              });
-          };
-          v.onended = () => {
-            ended = true;
-            maybeResolve();
-          };
-          v.onerror = () => fail(new Error("video playback failed"));
-          v.requestVideoFrameCallback(grab);
-          v.play().catch(fail);
-        }),
-        playMs,
-        "mp4 playback stalled (watchdog)"
-      );
+      await pumpVideoFrames({
+        v,
+        encoder,
+        getEncodeError: () => encodeError,
+        canvas,
+        ctx,
+        dims,
+        fps,
+        frameRate,
+        onProgress,
+      });
 
       await encoder.flush();
       if (encodeError) throw encodeError;

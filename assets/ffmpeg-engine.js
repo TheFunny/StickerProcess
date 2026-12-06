@@ -26,6 +26,9 @@
   let loadGen = 0;
   // ponytail: 整段下载 300s 总时长上限，不做停滞检测；慢网误杀时再加大或改 reader 停滞计时。
   const CORE_TIMEOUT_MS = 300000;
+  // 与 src/transcoder/command.rs 里的 VP9_CRF / BUFSIZE_RATIO 保持同步。
+  const VP9_CRF = 26;
+  const BUFSIZE_RATIO = 1.5;
 
   function assertFetchOk(res, url) {
     if (!res.ok) {
@@ -160,9 +163,9 @@
       "-deadline", "realtime",
       "-cpu-used", "4",
       "-pix_fmt", pixFmt,
-      "-crf", "26",
+      "-crf", String(VP9_CRF),
       "-b:v", String(bitrate),
-      "-bufsize", String(Math.floor(bitrate * 1.5)),
+      "-bufsize", String(Math.floor(bitrate * BUFSIZE_RATIO)),
       "-f", "webm", "out.webm",
     );
     let out;
