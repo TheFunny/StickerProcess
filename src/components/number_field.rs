@@ -1,11 +1,8 @@
 //! 数值输入组件（泛型统一 u8 / u32 / f64）。
 //!
-//! 即时提交语义：每次有效键入立即解析并回调 on_change（factor 只在
-//! gen_command 时被读取，中间值无害）；聚焦时显示本地草稿避免光标跳动，
-//! 失焦/重渲染后非编辑态直接镜像外部值——重试自动缩放等外部变化立即可见。
-//!
-//! 键入期间的中间值提交只影响 Transcoder，不影响显示（显示走草稿），
-//! 因此不存在"提交后跳回旧值"的窗口。
+//! 失焦/回车提交语义：聚焦期间仅更新本地草稿，避免键入中间态引起光标跳动或
+//! 频繁触发保存；在 `onblur` 或按 `Enter` 时解析、钳制并回调 `on_change`；
+//! 按 `Escape` 放弃草稿并失焦，非编辑态直接镜像外部值（重试自动缩放立即可见）。
 
 use dioxus::prelude::*;
 
@@ -74,6 +71,16 @@ pub fn NumberInput<T: NumEdit + 'static>(
 ) -> Element {
     let mut draft = use_signal(String::new);
     let mut editing = use_signal(|| false);
+    let mut commit = move || {
+        if editing() {
+            editing.set(false);
+            if let Some(v) = commit_draft(&draft.peek(), min, max)
+                && v != value
+            {
+                on_change.call(v);
+            }
+        }
+    };
 
     rsx! {
         input {
@@ -86,16 +93,7 @@ pub fn NumberInput<T: NumEdit + 'static>(
                 editing.set(true);
                 draft.set(value.pretty());
             },
-            onblur: move |_| {
-                if editing() {
-                    editing.set(false);
-                    if let Some(v) = commit_draft(&draft.peek(), min, max)
-                        && v != value
-                    {
-                        on_change.call(v);
-                    }
-                }
-            },
+            onblur: move |_| commit(),
             oninput: move |evt: Event<FormData>| {
                 draft.set(evt.data.value());
             },
@@ -103,14 +101,7 @@ pub fn NumberInput<T: NumEdit + 'static>(
                 match evt.data.key() {
                     dioxus::html::Key::Enter => {
                         evt.prevent_default();
-                        if editing() {
-                            editing.set(false);
-                            if let Some(v) = commit_draft(&draft.peek(), min, max)
-                                && v != value
-                            {
-                                on_change.call(v);
-                            }
-                        }
+                        commit();
                         let _ = document::eval("document.activeElement?.blur()");
                     }
                     dioxus::html::Key::Escape => {

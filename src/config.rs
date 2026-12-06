@@ -1,8 +1,8 @@
 //! 设置持久化（Phase B）。
 //!
-//! `Settings` 是全部可配置项的唯一事实源，序列化为
-//! `%APPDATA%/StickerProcess/settings.toml`。
-//! 读取失败/文件缺失一律回退默认值并记录日志；保存由 UI 层同步触发。
+//! `Settings` 是全部可配置项的唯一事实源：桌面序列化为平台配置目录下的 `settings.toml`
+//! （经 300ms 去抖 + 关窗兜底落盘），wasm 序列化为 JSON 即时写入 `localStorage`。
+//! 读取失败/文件缺失一律回退默认值并记录日志。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
