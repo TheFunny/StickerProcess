@@ -32,12 +32,15 @@ impl Transcoder {
 #[cfg(feature = "desktop")]
 const MAX_HEADER_SCAN: usize = 8 * 1024 * 1024;
 
-/// 磁盘补丁：只读最多 8 MiB 定位头部，再原地 seek 写 Duration 载荷（4/8 字节）。
+/// 磁盘补丁：单次读写句柄只读最多 8 MiB 定位头部，再原地 seek 写 Duration 载荷（4/8 字节）。
 /// 不能用 `fs::write`：它先截断再写，中途失败会毁掉已编码完成的好文件。
 #[cfg(feature = "desktop")]
 fn patch_webm_file(path: &std::path::Path) -> Result<(), TranscodeError> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    let mut file = std::fs::File::open(path)
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
         .map_err(|_| TranscodeError::DurationPatch("failed to open output file"))?;
     let total = file
         .metadata()
@@ -57,10 +60,6 @@ fn patch_webm_file(path: &std::path::Path) -> Result<(), TranscodeError> {
         bytes_8 = 100f64.to_be_bytes();
         &bytes_8
     };
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|_| TranscodeError::DurationPatch("failed to open output file"))?;
     file.seek(SeekFrom::Start(field.offset as u64))
         .and_then(|_| file.write_all(payload))
         .map_err(|_| TranscodeError::DurationPatch("error writing file"))
@@ -117,6 +116,60 @@ fn read_ebml_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
     Some((size, pos + width))
 }
 
+struct EbmlElement {
+    id: u32,
+    payload: usize,
+    size: Option<u64>,
+    end: usize,
+}
+
+struct EbmlIter<'a> {
+    data: &'a [u8],
+    pos: usize,
+    limit: usize,
+}
+
+impl<'a> EbmlIter<'a> {
+    fn new(data: &'a [u8], start: usize, limit: usize) -> Self {
+        Self {
+            data,
+            pos: start,
+            limit: limit.min(data.len()),
+        }
+    }
+}
+
+impl Iterator for EbmlIter<'_> {
+    type Item = EbmlElement;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.limit {
+            return None;
+        }
+        let slice = &self.data[..self.limit];
+        let (id, after_id) = read_ebml_id(slice, self.pos)?;
+        let (size, payload) = read_ebml_size(slice, after_id)?;
+        let end = match size {
+            Some(n) => payload
+                .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+                .min(self.limit),
+            None => self.limit,
+        };
+        let prev = self.pos;
+        self.pos = if size.is_none() || end <= prev {
+            self.limit
+        } else {
+            end
+        };
+        Some(EbmlElement {
+            id,
+            payload,
+            size,
+            end,
+        })
+    }
+}
+
 /// 按 EBML 结构遍历 `Segment` → `Info` → `Duration`（支持 4/8 字节浮点）。
 ///
 /// 相比裸字节滑窗扫描：
@@ -124,89 +177,43 @@ fn read_ebml_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
 ///   结构化跳过 SeekHead 不会提前截断扫描；
 /// - 非 `Info` 元素（`SeekHead`/`Void`/`Cluster`）里的伪造 `44 89 88` 不会被误改。
 fn find_duration_payload(data: &[u8]) -> Result<DurationField, TranscodeError> {
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some((id, after_id)) = read_ebml_id(data, pos) else {
+    let Some(segment) = EbmlIter::new(data, 0, data.len()).find(|el| el.id == EBML_SEGMENT_ID)
+    else {
+        return Err(TranscodeError::DurationPatch("duration element not found"));
+    };
+
+    for child in EbmlIter::new(data, segment.payload, segment.end) {
+        if child.id == EBML_CLUSTER_ID || child.size.is_none() {
             break;
-        };
-        let Some((size, payload)) = read_ebml_size(data, after_id) else {
-            break;
-        };
-        let end = match size {
-            Some(n) => payload.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)),
-            None => data.len(),
-        };
-        if id == EBML_SEGMENT_ID {
-            let seg_end = end.min(data.len());
-            let mut spos = payload;
-            while spos < seg_end {
-                let Some((sid, s_after_id)) = read_ebml_id(data, spos) else {
-                    break;
-                };
-                let Some((ssize, s_payload)) = read_ebml_size(data, s_after_id) else {
-                    break;
-                };
-                if sid == EBML_CLUSTER_ID {
-                    break;
-                }
-                let Some(s_len) = ssize else {
-                    break;
-                };
-                let s_end = s_payload
-                    .saturating_add(usize::try_from(s_len).unwrap_or(usize::MAX))
-                    .min(seg_end);
-                if sid == EBML_INFO_ID {
-                    let mut ipos = s_payload;
-                    while ipos < s_end {
-                        let Some((iid, i_after_id)) = read_ebml_id(data, ipos) else {
-                            break;
-                        };
-                        let Some((isize, i_payload)) = read_ebml_size(data, i_after_id) else {
-                            break;
-                        };
-                        let Some(i_len) = isize else {
-                            break;
-                        };
-                        if iid == EBML_DURATION_ID {
-                            if i_len != 4 && i_len != 8 {
-                                return Err(TranscodeError::DurationPatch(
-                                    "unsupported duration element size",
-                                ));
-                            }
-                            let len = i_len as usize;
-                            let field_end = i_payload.checked_add(len);
-                            if field_end.is_some_and(|e| e <= s_end) {
-                                return Ok(DurationField {
-                                    offset: i_payload,
-                                    len,
-                                });
-                            }
-                            return Err(TranscodeError::DurationPatch(
-                                "duration payload truncated",
-                            ));
-                        }
-                        let next = i_payload
-                            .saturating_add(usize::try_from(i_len).unwrap_or(usize::MAX));
-                        if next <= ipos {
-                            break;
-                        }
-                        ipos = next;
-                    }
-                }
-                if s_end <= spos {
-                    break;
-                }
-                spos = s_end;
+        }
+        if child.id != EBML_INFO_ID {
+            continue;
+        }
+        for info_el in EbmlIter::new(data, child.payload, child.end) {
+            let Some(i_len) = info_el.size else {
+                break;
+            };
+            if info_el.id != EBML_DURATION_ID {
+                continue;
             }
-            break;
+            if i_len != 4 && i_len != 8 {
+                return Err(TranscodeError::DurationPatch(
+                    "unsupported duration element size",
+                ));
+            }
+            let len = i_len as usize;
+            if info_el
+                .payload
+                .checked_add(len)
+                .is_some_and(|e| e <= child.end)
+            {
+                return Ok(DurationField {
+                    offset: info_el.payload,
+                    len,
+                });
+            }
+            return Err(TranscodeError::DurationPatch("duration payload truncated"));
         }
-        let Some(_) = size else {
-            break;
-        };
-        if end <= pos {
-            break;
-        }
-        pos = end;
     }
     Err(TranscodeError::DurationPatch("duration element not found"))
 }
