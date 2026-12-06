@@ -206,11 +206,7 @@ pub(crate) async fn exec_webcodecs(
     cancel_flag: Arc<AtomicBool>,
     mut on_progress: impl FnMut(f32) + 'static,
 ) -> Result<Vec<u8>, TranscodeError> {
-    inject_scripts(
-        &["webm-muxer.js", "webcodecs-engine.js"],
-        "stickerNativeProbe",
-    )
-    .await?;
+    ensure_webcodecs_glue().await?;
 
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(TranscodeError::Cancelled);
@@ -269,59 +265,29 @@ impl ProbeDetails {
 
 /// 注入 glue 并取能力明细（不加载 ffmpeg core）。注入失败/异常 → None。
 pub(crate) async fn probe_details() -> Option<ProbeDetails> {
-    if inject_scripts(
-        &["webm-muxer.js", "webcodecs-engine.js"],
-        "stickerNativeProbe",
-    )
-    .await
-    .is_err()
-    {
-        return None;
-    }
+    ensure_webcodecs_glue().await.ok()?;
     let v = sticker_webcodecs_probe_support().ok()?.await.ok()?;
     if !v.is_object() {
         return None;
     }
-    let flag = |key: &str| {
-        js_sys::Reflect::get(&v, &JsValue::from_str(key))
-            .ok()
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false)
-    };
     Some(ProbeDetails {
-        video_encoder: flag("videoEncoder"),
-        muxer: flag("muxer"),
-        rvfc: flag("rvfc"),
-        image_decoder: flag("imageDecoder"),
-        offscreen_canvas: flag("offscreenCanvas"),
-        vp9_8bit: flag("vp9_8bit"),
+        video_encoder: js_bool(&v, "videoEncoder"),
+        muxer: js_bool(&v, "muxer"),
+        rvfc: js_bool(&v, "rvfc"),
+        image_decoder: js_bool(&v, "imageDecoder"),
+        offscreen_canvas: js_bool(&v, "offscreenCanvas"),
+        vp9_8bit: js_bool(&v, "vp9_8bit"),
     })
 }
 
 /// 引擎资产缺失清单（glue 的 `stickerCompatAssets`）。注入失败/异常 → None。
 pub(crate) async fn compat_assets() -> Option<(Vec<String>, Vec<String>)> {
-    if inject_scripts(
-        &["webm-muxer.js", "webcodecs-engine.js"],
-        "stickerNativeProbe",
-    )
-    .await
-    .is_err()
-    {
-        return None;
-    }
+    ensure_webcodecs_glue().await.ok()?;
     let v = sticker_compat_assets().ok()?.await.ok()?;
-    let list = |key: &str| {
-        js_sys::Reflect::get(&v, &JsValue::from_str(key))
-            .ok()
-            .and_then(|a| a.dyn_into::<js_sys::Array>().ok())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_string())
-                    .collect::<Vec<String>>()
-            })
-            .unwrap_or_default()
-    };
-    Some((list("webcodecsMissing"), list("ffmpegMissing")))
+    Some((
+        js_string_array(&v, "webcodecsMissing"),
+        js_string_array(&v, "ffmpegMissing"),
+    ))
 }
 
 /// WebCodecs VP9 编码能力（注入 B glue 后查 caps；不加载 ffmpeg core）。
@@ -342,13 +308,7 @@ pub(crate) async fn native_probe(name: &str, data: &[u8]) -> NativeProbe {
         duration: 0.0,
         apng: false,
     };
-    if inject_scripts(
-        &["webm-muxer.js", "webcodecs-engine.js"],
-        "stickerNativeProbe",
-    )
-    .await
-    .is_err()
-    {
+    if ensure_webcodecs_glue().await.is_err() {
         return unknown();
     }
     let Ok(promise) = sticker_native_probe(name, data) else {
@@ -358,15 +318,35 @@ pub(crate) async fn native_probe(name: &str, data: &[u8]) -> NativeProbe {
         return unknown();
     };
     NativeProbe {
-        duration: js_sys::Reflect::get(&v, &JsValue::from_str("duration"))
-            .ok()
-            .and_then(|d| d.as_f64())
-            .unwrap_or(0.0),
-        apng: js_sys::Reflect::get(&v, &JsValue::from_str("apng"))
-            .ok()
-            .and_then(|a| a.as_bool())
-            .unwrap_or(false),
+        duration: js_prop(&v, "duration").and_then(|d| d.as_f64()).unwrap_or(0.0),
+        apng: js_bool(&v, "apng"),
     }
+}
+
+fn js_prop(target: &JsValue, key: &str) -> Option<JsValue> {
+    js_sys::Reflect::get(target, &JsValue::from_str(key)).ok()
+}
+
+fn js_bool(target: &JsValue, key: &str) -> bool {
+    js_prop(target, key)
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
+fn js_string_array(target: &JsValue, key: &str) -> Vec<String> {
+    js_prop(target, key)
+        .and_then(|a| a.dyn_into::<js_sys::Array>().ok())
+        .map(|a| a.iter().filter_map(|x| x.as_string()).collect())
+        .unwrap_or_default()
+}
+
+/// 幂等注入 WebCodecs 胶水链（兼顾原生探测、caps 检测、资产检查与转码）。
+async fn ensure_webcodecs_glue() -> Result<(), TranscodeError> {
+    inject_scripts(
+        &["webm-muxer.js", "webcodecs-engine.js"],
+        "stickerNativeProbe",
+    )
+    .await
 }
 
 fn js_error(e: JsValue, cancel_flag: &AtomicBool) -> TranscodeError {
