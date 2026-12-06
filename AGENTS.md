@@ -35,18 +35,19 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
 | Path | Purpose |
 |---|---|
 | `src/main.rs` | Binary entry: desktop-only logger init (`pretty_env_logger`; wasm has no log backend) + Dioxus launch with window config (Windows/Linux disables default menu; macOS keeps default menu for `Cmd+C/V/X/A/Q`) |
-|`src/app.rs`|Root component; `UiState` global signals (`settings` is the single source of truth for config); `TaskEntry { transcoder, mirror: TaskMirror }`|
-| `src/config.rs` | `Settings` model (serde+toml), persisted to `%APPDATA%/StickerProcess/settings.toml` (Windows), `~/Library/Application Support/StickerProcess/settings.toml` (macOS), or `$XDG_CONFIG_HOME/StickerProcess/settings.toml` (Linux); macOS default output dir = `~/Downloads/StickerProcess`; `load`/`save`（原子写）+ `sanitize` 数值钳制 + roundtrip tests |
-| `src/runner.rs` | Async transcode loop: `run_tasks` (`RunScope::All` skips `Done` tasks; `RunScope::Single(index)` runs one task immediately for Retry/Re-run) → `run_single_task` (size-based retry, per-task cancel watcher, `TranscodeError` handling, retry/factor logging), progress channel, `BatchSummary` toast |
-| `src/components/` | UI widgets: `toolbar`, `task_list`, `number_field`, `drop_zone`, `progress_bar`, `toast`, `settings_panel`, `preview` |
-| `src/app.css` | Stylesheet embedded via `include_str!`; theme variables (`[data-theme="dark"]`), row/modal/toast polish |
+| `src/app/` | Modular app root: `mod.rs` (`App` component + `native_bridge_js` key/focus bridge), `state.rs` (`UiState` global signals, `TaskEntry { transcoder, mirror: TaskMirror }`, settings debounce/flush), `queue.rs` (enqueue/dedup, async probing, undo, run launch), `toast.rs` (toast stack & fade scheduler), `platform.rs` (file manager, native dialogs, `preview://` allowlist sync, `open_or_download_output`, web ZIP `download_all`) |
+| `src/config.rs` | `Settings` model (serde+toml on desktop, serde_json in wasm `localStorage`), typed `Theme` enum (`System`/`Light`/`Dark`, unknown values fall back to `System`), shared numeric bound constants (`MIN_MAX_SIZE_KB`, `MIN_SIZE_FACTOR`, `MAX_RETRY_LIMIT`, etc.), `load`/`save`（原子写）+ `sanitize` 数值钳制 + roundtrip tests |
+| `src/runner.rs` | Async transcode loop: `run_tasks` + `BatchRun` (`RunScope::All` skips `Done` tasks; `RunScope::Single(index)` runs one task immediately for Retry/Re-run) → `run_single_task` / `exec_attempt` (size-based retry, RAII `TaskCancelGuard` watcher, `TranscodeError` handling, retry/factor logging), `spawn_progress_pump` (~10Hz progress receiver), `BatchSummary` toast |
+| `src/components/` | UI widgets: `toolbar`, `task_list`, `number_field`, `drop_zone`, `progress_bar`, `summary`, `toast`, `settings_panel`, `preview`, `compat`, `icon`, plus shared `modal` (backdrop/ARIA/focus/Esc wrapper) and desktop-only `output_dir_field` |
+| `src/app.css` | Stylesheet embedded via `include_str!("../app.css")`; theme variables (`[data-theme="dark"]`), row/modal/toast polish |
 | `src/media.rs` | `MediaFile` model: type detection by the single `SUPPORTED` `(ext, MediaType)` table (drives入队过滤/`type_of_ext`/`dotted_exts`/空态文案) + `mime_for_ext`（预览三处共用）, `probe()` (ffmpeg codec/duration check incl. animated-webp → `Video(AnimatedWebP)` correction + packet-summed duration), duration, output path; enums; unit tests |
-| `src/transcoder/` | Framework-agnostic core split into `mod.rs` (types + orchestration + engine dispatch + sidecar stderr event pump), `command.rs` (ffmpeg command gen + `scale_filter` / `DEFAULT_RESOLUTION` / `DEFAULT_DURATION_FACTORS` + bitrate pure fns + shared `video_bitrate`/`effective_duration`/`resolve_factor`), `inprocess.rs` (libav pipe: decode→filter→encode→mux), `steps.rs` (webm duration patch — desktop `patch_webm_file`、web `patch_webm_bytes`，共享 `find_duration_payload`；sidecar image stdout reader), `web.rs` (wasm32-only: dual-engine bridge — ffmpeg.wasm + WebCodecs, two-phase `prepare_web_job`/`finish_web_job`, `native_probe`, script injection), `error.rs` (`TranscodeError`) |
+| `src/transcoder/` | Framework-agnostic core split into `mod.rs` (types + orchestration + engine dispatch + `discard_output` + sidecar stderr event pump), `command.rs` (ffmpeg command gen + `scale_filter` / `DEFAULT_RESOLUTION` / `DEFAULT_DURATION_FACTORS` + bitrate pure fns + shared `video_bitrate`/`effective_duration`/`resolve_factor`), `inprocess.rs` (libav pipe: shared `open_video_input` / `build_filter_for_frame`, `VideoPipeline` + `Vp9EncoderState` state machine), `orientation.rs` (DisplayMatrix parsing + pure-Rust pixel rotation/flip), `steps.rs` (webm duration patch — desktop single-handle in-place `patch_webm_file`、web `patch_webm_bytes`，共享结构化 `EbmlIter` / `find_duration_payload`；sidecar image stdout reader), `web.rs` (wasm32-only: dual-engine bridge — ffmpeg.wasm + WebCodecs, two-phase `prepare_web_job`/`finish_web_job`, `native_probe`, script injection), `error.rs` (`TranscodeError`, incl. `InvalidInputPath`) |
+| `src/test_support.rs` | Desktop test-only RAII `TempPath` guard (PID + monotonic sequence, auto-removes temp files/dirs on drop) |
 | `build.rs` | Platform-branched ffmpeg link glue (`CARGO_CFG_TARGET_OS`): Windows static link (`FFMPEG_DIR`/`VCPKG_ROOT`, vpx + system libs, synthesizes `avicap32.lib` from `build/avicap32.def`); macOS dynamic link via `pkg-config`/`FFMPEG_DIR` by default, or static link (`FFMPEG_STATIC=1`) with vpx + Apple frameworks |
 | `build/avicap32.def` | 2-symbol module definition used by `build.rs` to synthesize the `avicap32` import lib the Windows SDK doesn't ship |
 | `build/nsis-hooks.nsh` | NSIS 安装前钩子（`[bundle.windows.nsis] installer_hooks`）：`.onInit` 里结束正在运行的实例 + 拒绝静默降级覆盖。**不 fork dx 的 NSIS 模板**；文件不经 handlebars 渲染（读安装器自身 VERSIONINFO 取新版本号）。见 `docs/RELEASE.md` §升级防护 |
 | `src/preview.rs` | `preview://` custom protocol for the preview modal (`http://preview.` on Windows, `preview://` on macOS/Linux): URL builders, MIME via `media::mime_for_ext`, HTTP Range/206 + `Accept-Ranges: bytes`（仅视频分段：Range 单次窗口封顶 8 MiB，防 GB 级 `bytes=0-` 一次分配；图片（`image/*`）忽略 Range 整文件返回，超过 64 MiB 才 413——原先与 8 MiB 共用，致大 APNG 输入预览破图）, percent encode/decode（`percent-encoding` crate，桌面 target 专属依赖）; unit tests |
-| `src/timers.rs` | `sleep()` 双实现：桌面 = tokio；wasm32 = `setTimeout` Promise（`std::time`/`tokio::time` 在 wasm panic）|
+| `src/timers.rs` | 跨平台时间工具：`sleep()`（桌面 = tokio；wasm32 = `setTimeout` Promise）与 `Stopwatch`（桌面 = `Instant`；wasm32 = `js_sys::Date::now()`；`std::time`/`tokio::time` 在 wasm panic） |
 |`scripts/fetch-ffmpeg-core.sh`|从 `TheFunny/ffmpeg-core-st` 的 Release 取回自建 ffmpeg.wasm core（`assets/ffmpeg-core-st.{js,wasm}`）：core 版本与 sha256 的唯一出处，CI 与本地开发共用 |
 |`scripts/fetch-ffmpeg-static.sh`|从 `TheFunny/ffmpeg-static-win` 的 Release 取回静态 ffmpeg（解包到 `ffmpeg-dist/` 当 `FFMPEG_DIR`）：tag 与 sha256 的唯一出处，`release-desktop.yml` / `ci.yml` 与本地开发共用 |
 |`scripts/fetch-ffmpeg-static-mac.sh`|从 `TheFunny/ffmpeg-static-mac` 的 Release 取回 macOS arm64 静态 ffmpeg（解包到 `ffmpeg-dist/` 当 `FFMPEG_DIR`，配合 `FFMPEG_STATIC=1`）：tag 与 sha256 的唯一出处，`release-desktop.yml` / `ci.yml` 与本地开发共用 |
@@ -62,7 +63,7 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
 | `docs/WEB_PLAN.md` | Web dual-engine roadmap (W1–W5): ffmpeg.wasm for GIF/APNG alpha, WebCodecs for MP4, engine matrix, and deployment |
 | `.github/workflows/deploy-web.yml` | CI：push master → **先 windows 跑 `cargo test --locked`（质量门，lint 仍不挡部署但正确性挡）** → dx release build（`--base-path /StickerProcess/`；dx 下载带 sha256 校验，`cargo fetch --locked` 验锁）→ 跑 `scripts/fetch-ffmpeg-core.sh` 从 ffmpeg-core-st Release 取 29.5MB core（sha256 校验） → 组装产物（cp assets 八件套+core，index→404）→ python 注入静态 OG/description 到 head（dx 无自定义模板、爬虫不执行 JS）→ 官方三件套 configure/upload/deploy-pages 发布（Pages 源=Actions）|
 | `.github/workflows/release-desktop.yml` | CI：push tag `v*`（或手动 dispatch）→ `build`（windows-latest：取静态库当 `FFMPEG_DIR` → cargo test + `dx bundle --release --nsis` **两次** 产 `-setup-webview.exe`/`-setup-no-webview.exe` + `cargo build --release` 产 `-portable.exe`）与 `build-macos`（macos-latest：跑 `scripts/fetch-ffmpeg-static-mac.sh` + `FFMPEG_STATIC=1` → cargo test + `dx bundle --platform macos --package-types macos --package-types dmg --release`，设 `DYLD_FALLBACK_LIBRARY_PATH` 解决 `rust-objcopy` 找 `libLLVM.dylib`，并用 `otool -L` 门禁检查无非系统 dylib）→ softprops/action-gh-release 发布。首次正式包 = v0.1.0 |
-| `.github/workflows/ci.yml` | CI 门禁：push master / PR 跑 clippy 三个 target（`--tests -D warnings`：wasm32、windows、macos）+ `cargo test --locked`（windows 与 macos）+ wasm 测试编译检查（`--no-run`，cfg(wasm32) 测试防烂）。web job 只需 wasm32 target（`build.rs` 在非 desktop 特性下直接返回，不碰 ffmpeg）；windows job 用 `scripts/fetch-ffmpeg-static.sh`；macos job 用 `scripts/fetch-ffmpeg-static-mac.sh` + `FFMPEG_STATIC=1`。registry 缓存键跨 workflow 共享（`cargo-{os}-`），target 各 job 专属。刻意独立于 deploy-web.yml：一处 lint 不该挡住线上部署 |
+| `.github/workflows/ci.yml` | CI 门禁：push master / PR 跑 clippy 三个 target（`--bins` 与 `--tests` 均 `-D warnings`：wasm32、windows、macos）+ `cargo test --locked`（windows 与 macos）+ wasm 测试编译检查（`--no-run`，cfg(wasm32) 测试防烂）+ `node --test assets/*.test.js`。web job 只需 wasm32 target（`build.rs` 在非 desktop 特性下直接返回，不碰 ffmpeg）；windows job 用 `scripts/fetch-ffmpeg-static.sh`；macos job 用 `scripts/fetch-ffmpeg-static-mac.sh` + `FFMPEG_STATIC=1`。registry 缓存键跨 workflow 共享（`cargo-{os}-`），target 各 job 专属。刻意独立于 deploy-web.yml：一处 lint 不该挡住线上部署 |
 | `docs/WEB_DEMO_FINDINGS.md` | Route A spike record: ffmpeg.wasm assembly gotchas (UMD/classic-worker pairing, MP4 OOB in prebuilt cores) |
 | `src/sidecar_probe.rs` | Startup probe for sidecar ffmpeg: path resolution (`ffmpeg.exe` on Windows / `ffmpeg` on Unix; app dir → PATH → `/opt/homebrew/bin/ffmpeg` & `/usr/local/bin/ffmpeg` on macOS), libvpx-vp9 encoder check, process-wide cache |
 |`Cargo.toml`|Dependencies + release profile (size-optimized, `lto = "fat"`, `panic = "abort"`, `strip = "symbols"`)；另加 `[profile.wasm-release]`（`inherits = "release"`，`strip = "debuginfo"`）——dx 的 web release profile 名，见 Gotchas（**别删**）|
@@ -91,17 +92,20 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   由 App 的 wry `CloseRequested` 兜底；wasm 同步写 localStorage（~1KB，无窗口
   钩子语义）。写失败弹去重 toast（无日志后端/无控制台的平台上 log 即静默）。
   Invalid or non-writable output dirs render the toolbar and settings inputs
-  with a red border and hint via `Settings::output_dir_state()` + shared
-  `UiState::dir_write_ok` / `check_output_dir_writable()` (checked on blur and
+  with a red border and hint via shared `components::output_dir_field`
+  (`OutputDirField` + `output_dir_view`), backed by `Settings::output_dir_state()`
+  and `UiState::dir_write_ok` / `check_output_dir_writable()` (checked on blur and
   `pick_output_dir`; in settings the hint stacks below `.settings-row` and hides
   while editing — desktop only, on web both rows are not rendered at all).
   `Reset Defaults` preserves both `output_dir` and `theme`.
   Missing/corrupt file falls back to defaults at load; `sanitize` also **clamps
-  the numeric fields** (size limits ≥16 KB, shrink factor / `duration_factors`
-  0.05..=10, fps ≤240, non-finite → default) because a hand-edited toml bypasses
-  every UI clamp — a 0 KB limit turns each result into "over limit" (burns all
-  retries) and non-finite floats make toml serialization fail permanently, which
-  silently kills every later save. `NumberInput` rejects non-finite input for the
+  the numeric fields** using the shared constants exported by `config.rs`
+  (`MIN_MAX_SIZE_KB..=MAX_MAX_SIZE_KB`, `MIN_SHRINK_FACTOR..=MAX_SHRINK_FACTOR`,
+  `MIN_SIZE_FACTOR..=MAX_SIZE_FACTOR`, `0..=MAX_RETRY_LIMIT`, `0..=MAX_TARGET_FPS`,
+  `MIN_RESOLUTION..=MAX_RESOLUTION`, non-finite → min) so UI `NumberInput` bounds
+  and deserialization clamps cannot drift apart. `Settings.theme` is a typed
+  `Theme` enum (`System`/`Light`/`Dark`; unknown strings deserialize to `System`).
+  `NumberInput` rejects non-finite input for the
   same reason, and desktop `save` writes a temp file then renames it (atomic
   replace) so an interrupted write can't leave a half-parsed toml. Size limits,
   the duration-factor table and the forced FPS are synced onto each `Transcoder`
@@ -152,14 +156,16 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   (`Sidecar` → ffmpeg CLI subprocess via `ffmpeg-sidecar`, progress parsed from
   a self-driven stderr event pump; `Inprocess` → `Transcoder::run_inprocess`,
   libav pipe, progress computed from frame pts / duration). Both send progress
-  over an mpsc channel (发送侧 50ms 节流——接收端 100ms 才 flush，逐帧 send 全是
-  无效唤醒); the ~10Hz receiver loop writes the dedicated `UiState::progress`
+  over an mpsc channel (发送侧 50ms 节流——接收端由 `runner::spawn_progress_pump` 按
+  100ms flush，逐帧 send 全是无效唤醒); the ~10Hz receiver loop writes the dedicated `UiState::progress`
   signal only while that index is still `Processing` — stale post-completion
   updates must not resurrect the progress bar on a Done row. Then `check_size()`. If over limit,
   shrink factor (`factor = factor / excess * retry_shrink_factor`) and retry up to
-  `max_retry`, else advance. On web, `elapsed_ms` is recorded via `js_sys::Date::now()`
-  and `exec_ffmpeg_wasm` reports `"Loading FFmpeg engine…"` via `active_stage`
-  while fetching/initializing the core.
+  `max_retry`, else advance. Elapsed duration is measured cross-platform via
+  `timers::Stopwatch`, and `exec_ffmpeg_wasm` reports `"Loading FFmpeg engine…"` via `active_stage`
+  while fetching/initializing the core. Failed or cancelled attempts clean up via
+  `Transcoder::discard_output`, and the per-task cancel watcher is owned by an RAII
+  `TaskCancelGuard`.
   Task errors set inline `.row-error` and mark `Alert`; `run_tasks` accumulates
   outcomes into `BatchSummary` and emits a single summary toast at run end (single
   failure includes filename + error) instead of per-task/per-retry toast storms.
@@ -192,10 +198,12 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   to its trigger (`#settings-btn` / `#more-btn` / `#task-row-{id}`), and Esc closes
   active modals/menu (`aria-modal="true"`).
 - **Row output link**: output size (`app::format_bytes`) is paired with a compact
-  icon button: desktop — opens the file manager via `app::reveal_file`
+  icon button routed through `UiState::open_or_download_output` (shared by task rows
+  and `PreviewModal`, with platform labels from `app::output_action_label` /
+  `app::file_manager_name`): desktop — opens the file manager via `reveal_file`
   (`explorer /select,<path>` on Windows, `open -R <path>` on macOS, `xdg-open` on
-  Linux) and `app::open_folder` opens the output dir. Web — the same click
-  triggers a browser download of `output_bytes` via `stickerDownload`; **Download All**
+  Linux) and `open_folder` opens the output dir. Web — the same click
+  triggers a zero-copy browser download of `output_bytes` via `stickerDownload`; **Download All**
   (`UiState::download_all`, bundled into a single `.zip` via `src/zip.rs`) is
   promoted in `SummaryBar` when `done > 0` as well as in the `⋯` menu, and the
   Output Dir row is not rendered at all on wasm
@@ -298,15 +306,13 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   1 ms), so the clip claims a **100 ms** duration — the point is to slip past
   Telegram's sticker length check (over-long clips get rejected), not to change
   the actual playback. Toggle: setting `webm_duration_patch` (default true).
-  The scan **stops at the first Cluster ID**
-  (`1F 43 B6 75`; Duration lives in Info, always before any Cluster) — an
-  unbounded search would hit a false `44 89 88` inside VP9 payload and silently
-  corrupt 8 bytes of video. Shared locator `find_duration_payload` backs both
-  paths: desktop `run_video` patches the file (`patch_webm_file`: read whole file
-  → patch → write back; the file is capped at the sticker size, so the old
-  "8 KB window + in-place seek + whole-file fallback" arrangement only bought
-  three write paths for 8 bytes), web `finish_web_job` uses `patch_webm_bytes`
-  on the in-memory bytes. Regression tests:
+  The scan traverses EBML elements structurally via `EbmlIter`
+  (`Segment` → `Info` → `Duration`, stopping at the first Cluster ID `1F 43 B6 75`
+  and skipping SeekHead/Void payloads) so a false `44 89 88` inside metadata or
+  VP9 payload cannot corrupt video data. Shared locator `find_duration_payload` backs both
+  paths: desktop `run_video` patches the file in place via a single read+write handle
+  (`patch_webm_file`, scanning up to 8 MiB header and seeking to overwrite the 4/8-byte
+  float), while web `finish_web_job` uses `patch_webm_bytes` on the in-memory bytes. Regression tests:
   `duration_patch_writes_at_marker_offset`, `duration_patch_rejects_marker_near_eof`,
   `duration_patch_refuses_marker_inside_cluster`,
   `duration_patch_in_place_preserves_rest`.
@@ -318,16 +324,17 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
 `Transcoder::new` both read it);
 the whole table is configurable in Settings (band edges stay fixed). GIF
 additionally × 0.75 — a hard-coded bitrate-calculation patch, NOT a setting. The
-factor is user-editable per task (0.1..=10.0) and only appears after the first
-run lazily initializes it.
+factor is user-editable per task (`config::MIN_SIZE_FACTOR..=MAX_SIZE_FACTOR`,
+i.e. `0.05..=10.0`) and only appears after the first run lazily initializes it.
 
 ## Build & Run
 
 ```bash
 cargo run            # debug
 cargo build --release
-cargo test           # 100 unit tests + 6 #[ignore] (5 libav smoke + 1 env probe)
+cargo test           # 101 unit tests + 6 #[ignore] (5 libav smoke + 1 env probe)
 cargo test -- --ignored   # needs ffmpeg static libs (see "ffmpeg environment")
+node --test assets/*.test.js  # 16 web-engine & service-worker tests
 
 # web (wasm32): engine matrix runs in browser; core assets in assets/ (29.5MB wasm gitignored)
 # chrono/pretty_env_logger 是桌面专属 target 依赖；wasm 无日志后端（log 宏直接短路）
@@ -335,8 +342,8 @@ cargo check --target wasm32-unknown-unknown --no-default-features --features web
 dx serve --platform web
 ```
 
-Test count: 100 unit tests across media/config/command/preview/app/steps/
-inprocess/runner/number_field/task_list/progress_bar/compat/zip/sidecar_probe,
+Test count: 101 unit tests across media/config/command/preview/app/steps/
+inprocess/orientation/runner/number_field/task_list/progress_bar/compat/zip/sidecar_probe,
 plus 6 ignored tests: 5 integration
 smoke tests (`inprocess_video_smoke`,
 `inprocess_gif_smoke`, `inprocess_image_smoke`,
@@ -422,7 +429,7 @@ offline from the registry cache while `Cargo.lock` stays untouched.
   `stickerFfmpegTranscode`.
 - Errors from the transcode core are `transcoder::TranscodeError` (thiserror);
   cancellation is matched via the enum, never by string comparison.
-  `MediaFile::probe` / `Transcoder::probe` return `Result<(), String>` on both
+  `MediaFile::probe` returns `Result<(), String>` on both
   platforms (the consumers only ever stringify the error).
 - Numeric inputs (`NumberInput`) hold a local draft while focused (so the cursor
   doesn't jump) and commit via `commit_draft` (parse → clamp → `on_change`) on
@@ -435,9 +442,12 @@ offline from the registry cache while `Cargo.lock` stays untouched.
   compares only that struct — a hand-written field list dropped a mirror field
   before and made dioxus memo silently skip re-renders (broke factor display,
   then status/error badges).
-- Lint state: run clippy for **both** targets **including tests** —
-  `cargo clippy --tests` and
-  `cargo clippy --tests --target wasm32-unknown-unknown --no-default-features --features web`.
+- Lint state: run clippy for **both** targets for **both** `--bins` and `--tests` —
+  `cargo clippy --bins -- -D warnings`, `cargo clippy --tests -- -D warnings`,
+  `cargo clippy --bins --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings`, and
+  `cargo clippy --tests --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings`.
+  Running `--bins` in addition to `--tests` ensures test-only helpers don't hide
+  dead code in production builds.
   Both are **warning-free**: platform-only API surface is either cfg-gated to the
   platform that uses it (`#[cfg(feature = "desktop")]` / `#[cfg(not(target_arch =
   "wasm32"))]`) or, where the other platform's unit tests need it (e.g.
@@ -475,14 +485,14 @@ offline from the registry cache while `Cargo.lock` stays untouched.
   组件的 `spawn` 不受影响，新增任务时按触发源会否卸载来判断。
 - **wasm 平台三坑**（W1 实测，全部静默崩上下文/死锁，报错无栈）：
   1. `tokio::time`、`std::time::Instant`、`chrono::Local` 在 wasm32 一律 panic
-     （"time not implemented"）——用 `timers::sleep`（cfg 双实现）与 `js_sys::Date`。
+     （"time not implemented"）——用 `timers::sleep` / `timers::Stopwatch`（cfg 双实现）与 `js_sys::Date`。
   2. dioxus 事件管线的 `prevent_default`/信号写入是异步的：拦不住浏览器同步默认动作
      （拖文件→导航打开），`dioxus::spawn` 在 wasm-bindgen Closure 里永不被轮询，
      `spawn_local` 上下文直接写 Signal 死锁。拖拽方案：原生 window 监听同步
      preventDefault（dragover+drop）+ thread_local 队列 + dioxus 排空任务。
   3. 经 wasm-bindgen 传出的 `&[u8]` 背靠 wasm 内存、**不可 detach**——ffmpeg.wasm
      `writeFile` 会 transfer 所有权，glue 必须先 `new Uint8Array(data).slice()`。
-- **全局快捷键 / 弹窗焦点陷阱走 window 级原生监听 + eval 通道**（`app.rs::native_bridge_js`
+- **全局快捷键 / 弹窗焦点陷阱走 window 级原生监听 + eval 通道**（`app/mod.rs::native_bridge_js`
   的 JS + `Eval::recv` 循环），别改回"根节点 tabindex + onkeydown"：点掉一个按钮或
   关掉弹窗后焦点落到 `body`，事件就不再经过 `.app`，快捷键会**静默失效**（实测：
   关掉设置面板后 Ctrl+Enter 彻底不响应）。同理，键盘默认动作只能靠原生监听里
@@ -552,8 +562,9 @@ offline from the registry cache while `Cargo.lock` stays untouched.
   `build.rs` resolves the lib dir from `FFMPEG_DIR` or `VCPKG_ROOT` and panics
   with setup instructions when neither resolves; it must point at the static
   install root, not the shared one, for the extra link libs to resolve.
-- The `run_video` duration patch assumes the marker bytes `44 89 88` exist; if the
-  encoded webm lacks them, the task errors (`Binary sequence not found`).
+- The `run_video` duration patch requires a valid EBML `Segment → Info → Duration`
+  element (4- or 8-byte float); if the encoded webm lacks it, the task errors
+  (`duration patch failed: duration element not found`).
 - Output overwrites are allowed (`.overwrite()` / ffmpeg `-y`); output files are
   timestamped to avoid collisions.
 - Dioxus event closures receive `Event<T>` wrappers — use `evt.data.value()` /
