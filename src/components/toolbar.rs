@@ -11,6 +11,7 @@
 use crate::app::UiState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::config::OutputDirState;
+use crate::config::Theme;
 use crate::transcoder::Status;
 use dioxus::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,19 +35,12 @@ fn is_macos_runtime() -> bool {
     }
 }
 
-/// 主题三档（溢出菜单里的单选项）。
-const THEMES: [(&str, &str); 3] = [
-    ("system", "System (follow OS)"),
-    ("light", "Light"),
-    ("dark", "Dark"),
-];
-
 #[component]
 pub fn Toolbar() -> Element {
     let mut ctx = use_context::<UiState>();
     let running = ctx.running.cloned();
     let cancelling = ctx.cancel.cloned();
-    let theme = ctx.settings.read().theme.clone();
+    let theme = ctx.settings.read().theme;
     // 不 clone 任务列表：只读一遍算标志（工具栏会随 tasks 信号重渲染）
     let (has_done, has_failed_or_over, runnable, empty) = {
         let list = ctx.tasks.read();
@@ -357,17 +351,17 @@ pub fn Toolbar() -> Element {
                         }
                         div { class: "menu-sep", role: "separator" }
                         // 主题：三选一（原先是一个看不出档位的循环按钮）
-                        for (value, label) in THEMES {
+                        for item in Theme::ALL {
                             button {
                                 class: "menu-item",
                                 role: "menuitemradio",
-                                "aria-checked": if theme == value { "true" } else { "false" },
+                                "aria-checked": if theme == item { "true" } else { "false" },
                                 onclick: move |_| {
                                     ctx.menu_open.set(false);
-                                    ctx.update_settings(move |s| s.theme = value.to_string());
+                                    ctx.update_settings(move |s| s.theme = item);
                                 },
-                                span { "{label}" }
-                                if theme == value {
+                                span { "{item.label()}" }
+                                if theme == item {
                                     span { class: "menu-check", crate::components::icon::IconCheck {} }
                                 }
                             }

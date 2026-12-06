@@ -23,6 +23,57 @@ pub enum OutputDirState {
     Missing,
 }
 
+/// 界面主题模式（序列化为 `"system"` / `"light"` / `"dark"`；未知值反序列化时回落 `System`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System (follow OS)",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "system" => Self::System,
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            other => {
+                log::warn!("unknown theme '{other}', reset to 'system'");
+                Self::System
+            }
+        })
+    }
+}
+
+/// 输出大小上限（KB）范围，UI 输入与 `sanitize` 共用。
+pub const MIN_MAX_SIZE_KB: u32 = 16;
+pub const MAX_MAX_SIZE_KB: u32 = 102_400;
+/// 重试次数上限，UI 输入与 `sanitize` 共用。
+pub const MAX_RETRY_LIMIT: u8 = 10;
+/// 超限重试收缩系数范围，UI 输入与 `sanitize` 共用。
+pub const MIN_SHRINK_FACTOR: f64 = 0.05;
+pub const MAX_SHRINK_FACTOR: f64 = 1.0;
+/// 码率大小系数范围（与 `transcoder::MIN_SIZE_FACTOR` 同源，设置表与行内输入共用）。
+pub const MIN_SIZE_FACTOR: f64 = crate::transcoder::MIN_SIZE_FACTOR;
+pub const MAX_SIZE_FACTOR: f64 = 10.0;
+/// 强制帧率上限（fps），UI 输入与 `sanitize` 共用。
+pub const MAX_TARGET_FPS: f64 = 240.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// 输出目录；空串表示未设置（load 时回填为 ./output）。
@@ -54,8 +105,9 @@ pub struct Settings {
     /// 强制输出帧率（fps）；0 表示跟随源/编码器自动。
     #[serde(default)]
     pub target_fps: f64,
-    /// 主题："light" / "dark"。
-    pub theme: String,
+    /// 主题：System / Light / Dark。
+    #[serde(default)]
+    pub theme: Theme,
     /// 转码引擎（类型化枚举：sidecar / inprocess；非法值反序列化即失败，
     /// load 整体回退默认——不再需要 engine_valid + sanitize 双重校验）。
     #[serde(default)]
@@ -126,7 +178,7 @@ impl Default for Settings {
             engine: crate::transcoder::Engine::default(),
             duration_factors: default_duration_factors(),
             target_fps: 0.0,
-            theme: "system".into(),
+            theme: Theme::System,
             keep_input_name: false,
             webm_duration_patch: true,
         }
@@ -283,12 +335,16 @@ fn sanitize(settings: &mut Settings) {
     if settings.output_dir.is_empty() {
         settings.output_dir = default_output_dir();
     }
-    let max_kb = settings.video_max_size_kb.clamp(16, 102_400);
+    let max_kb = settings
+        .video_max_size_kb
+        .clamp(MIN_MAX_SIZE_KB, MAX_MAX_SIZE_KB);
     if settings.video_max_size_kb != max_kb {
         log::warn!("video_max_size_kb out of range, clamped to {max_kb}");
         settings.video_max_size_kb = max_kb;
     }
-    let max_kb = settings.image_max_size_kb.clamp(16, 102_400);
+    let max_kb = settings
+        .image_max_size_kb
+        .clamp(MIN_MAX_SIZE_KB, MAX_MAX_SIZE_KB);
     if settings.image_max_size_kb != max_kb {
         log::warn!("image_max_size_kb out of range, clamped to {max_kb}");
         settings.image_max_size_kb = max_kb;
@@ -317,22 +373,26 @@ fn sanitize(settings: &mut Settings) {
     }
     clamp_f64(
         &mut settings.retry_shrink_factor,
-        0.05,
-        1.0,
+        MIN_SHRINK_FACTOR,
+        MAX_SHRINK_FACTOR,
         "retry_shrink_factor",
     );
-    clamp_f64(&mut settings.target_fps, 0.0, 240.0, "target_fps");
+    clamp_f64(&mut settings.target_fps, 0.0, MAX_TARGET_FPS, "target_fps");
     for (i, f) in settings.duration_factors.iter_mut().enumerate() {
-        clamp_f64(f, 0.05, 10.0, &format!("duration_factors[{i}]"));
+        clamp_f64(
+            f,
+            MIN_SIZE_FACTOR,
+            MAX_SIZE_FACTOR,
+            &format!("duration_factors[{i}]"),
+        );
     }
-    let max_retry = settings.max_retry.min(10);
+    let max_retry = settings.max_retry.min(MAX_RETRY_LIMIT);
     if settings.max_retry != max_retry {
-        log::warn!("max_retry out of range ({}), clamped to {max_retry}", settings.max_retry);
+        log::warn!(
+            "max_retry out of range ({}), clamped to {max_retry}",
+            settings.max_retry
+        );
         settings.max_retry = max_retry;
-    }
-    if !matches!(settings.theme.as_str(), "system" | "light" | "dark") {
-        log::warn!("unknown theme '{}', reset to 'system'", settings.theme);
-        settings.theme = "system".into();
     }
 }
 
@@ -408,7 +468,7 @@ mod tests {
             retry_shrink_factor: 0.9,
             duration_factors: [1.0; 6],
             target_fps: 30.0,
-            theme: "dark".into(),
+            theme: Theme::Dark,
             engine: crate::transcoder::Engine::Inprocess,
             keep_input_name: true,
             ..Settings::default()
@@ -483,17 +543,23 @@ mod tests {
         // 第二轮：上/下限反向与非有限值——四条钳制分支各过一遍
         s.image_max_size_kb = 0;
         s.max_retry = 99;
-        s.theme = "neon".into();
         s.retry_shrink_factor = 1.5;
         s.target_fps = -10.0;
         s.duration_factors[2] = f64::NAN;
         sanitize(&mut s);
-        assert_eq!(s.image_max_size_kb, 16); // 下限
-        assert_eq!(s.max_retry, 10);
-        assert_eq!(s.theme, "system");
-        assert_eq!(s.retry_shrink_factor, 1.0); // 上限
+        assert_eq!(s.image_max_size_kb, MIN_MAX_SIZE_KB); // 下限
+        assert_eq!(s.max_retry, MAX_RETRY_LIMIT);
+        assert_eq!(s.retry_shrink_factor, MAX_SHRINK_FACTOR); // 上限
         assert_eq!(s.target_fps, 0.0); // 负数钳到 0
-        assert_eq!(s.duration_factors[2], 0.05); // 非有限 → min
+        assert_eq!(s.duration_factors[2], MIN_SIZE_FACTOR); // 非有限 → min
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unknown_theme_deserializes_to_system() {
+        let raw = "output_dir = 'X'\nmax_retry = 3\nvideo_max_size_kb = 256\nimage_max_size_kb = 512\ntheme = 'neon'\n";
+        let parsed: Settings = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.theme, Theme::System);
     }
 
     #[test]

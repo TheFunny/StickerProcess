@@ -9,7 +9,11 @@ use crate::app::UiState;
 use crate::components::number_field::NumberInput;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::config::OutputDirState;
-use crate::config::{MAX_RESOLUTION, Settings, clamp_resolution};
+use crate::config::{
+    MAX_MAX_SIZE_KB, MAX_RESOLUTION, MAX_RETRY_LIMIT, MAX_SHRINK_FACTOR, MAX_SIZE_FACTOR,
+    MAX_TARGET_FPS, MIN_MAX_SIZE_KB, MIN_SHRINK_FACTOR, MIN_SIZE_FACTOR, Settings,
+    clamp_resolution,
+};
 use dioxus::prelude::*;
 
 /// 时长→系数表的固定区间标签，与 `Settings::duration_factors` 下标对应。
@@ -273,8 +277,8 @@ pub fn SettingsPanel() -> Element {
                     span { class: "label", "Video max size (KB)" }
                     NumberInput<u32> {
                         value: ctx.settings.read().video_max_size_kb,
-                        min: 16u32,
-                        max: 102400u32,
+                        min: MIN_MAX_SIZE_KB,
+                        max: MAX_MAX_SIZE_KB,
                         disabled: locked,
                         aria_label: Some("Video max size in KB"),
                         on_change: move |v| ctx.update_settings(move |s| s.video_max_size_kb = v),
@@ -286,8 +290,8 @@ pub fn SettingsPanel() -> Element {
                     span { class: "label", "Image max size (KB)" }
                     NumberInput<u32> {
                         value: ctx.settings.read().image_max_size_kb,
-                        min: 16u32,
-                        max: 102400u32,
+                        min: MIN_MAX_SIZE_KB,
+                        max: MAX_MAX_SIZE_KB,
                         disabled: locked,
                         aria_label: Some("Image max size in KB"),
                         on_change: move |v| ctx.update_settings(move |s| s.image_max_size_kb = v),
@@ -300,7 +304,7 @@ pub fn SettingsPanel() -> Element {
                     NumberInput<u8> {
                         value: ctx.settings.read().max_retry,
                         min: 0u8,
-                        max: 10u8,
+                        max: MAX_RETRY_LIMIT,
                         disabled: locked,
                         aria_label: Some("Max retry"),
                         on_change: move |v| ctx.update_settings(move |s| s.max_retry = v),
@@ -312,8 +316,8 @@ pub fn SettingsPanel() -> Element {
                     span { class: "label", "Retry shrink factor" }
                     NumberInput<f64> {
                         value: ctx.settings.read().retry_shrink_factor,
-                        min: 0.05,
-                        max: 1.0,
+                        min: MIN_SHRINK_FACTOR,
+                        max: MAX_SHRINK_FACTOR,
                         disabled: locked,
                         aria_label: Some("Retry shrink factor"),
                         on_change: move |v| ctx.update_settings(move |s| s.retry_shrink_factor = v),
@@ -330,8 +334,8 @@ pub fn SettingsPanel() -> Element {
                                 NumberInput<f64> {
                                     key: "{band}",
                                     value: factors[index],
-                                    min: 0.05,
-                                    max: 10.0,
+                                    min: MIN_SIZE_FACTOR,
+                                    max: MAX_SIZE_FACTOR,
                                     disabled: locked,
                                     on_change: move |v| {
                                         ctx.update_settings(move |s| s.duration_factors[index] = v);
@@ -368,7 +372,7 @@ pub fn SettingsPanel() -> Element {
                     NumberInput<f64> {
                         value: ctx.settings.read().target_fps,
                         min: 0.0,
-                        max: 240.0,
+                        max: MAX_TARGET_FPS,
                         disabled: locked,
                         aria_label: Some("Force FPS"),
                         on_change: move |v| ctx.update_settings(move |s| s.target_fps = v),
@@ -402,7 +406,7 @@ pub fn SettingsPanel() -> Element {
                             // 恢复默认值但保留用户已选择的输出目录与主题外观
                             ctx.update_settings(|s| {
                                 let dir = s.output_dir.clone();
-                                let theme = s.theme.clone();
+                                let theme = s.theme;
                                 *s = Settings::default();
                                 s.output_dir = dir;
                                 s.theme = theme;

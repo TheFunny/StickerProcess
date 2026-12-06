@@ -276,8 +276,8 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                         span { class: "factor-label", "×" }
                         NumberInput<f64> {
                             value: factor,
-                            min: 0.1,
-                            max: 10.0,
+                            min: crate::config::MIN_SIZE_FACTOR,
+                            max: crate::config::MAX_SIZE_FACTOR,
                             disabled: running,
                             aria_label: Some("Size factor"),
                             on_change: move |v| {

@@ -1509,31 +1509,35 @@ pub fn App() -> Element {
     // "system" 档：读取 prefers-color-scheme 并监听系统切换实时回写。
     // 派生信号：settings 其它字段改动（如目录逐键写入）不重跑本 effect，
     // 只有 theme 变化才重新注入。
-    let theme = use_memo(move || ctx.settings.read().theme.clone());
+    let theme = use_memo(move || ctx.settings.read().theme);
     use_effect(move || {
-        let theme = theme.cloned();
-        if theme == "system" {
-            document::eval(
-                "(() => {
-                    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-                    const apply = () => document.documentElement.setAttribute('data-theme', mq.matches ? 'dark' : 'light');
-                    window.__stp_theme_handler && mq.removeEventListener('change', window.__stp_theme_handler);
-                    window.__stp_theme_handler = apply;
-                    mq.addEventListener('change', apply);
-                    apply();
-                })()",
-            );
-        } else {
-            // 非 system 档只认 dark/light（未知值按 light 渲染，不进插值）
-            let attr = if theme == "dark" { "dark" } else { "light" };
-            document::eval(&format!(
-                "window.__stp_theme_handler && (() => {{
-                    window.matchMedia('(prefers-color-scheme: dark)')
-                        .removeEventListener('change', window.__stp_theme_handler);
-                    window.__stp_theme_handler = null;
-                }})();
-                document.documentElement.setAttribute('data-theme', '{attr}')"
-            ));
+        match theme() {
+            config::Theme::System => {
+                document::eval(
+                    "(() => {
+                        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+                        const apply = () => document.documentElement.setAttribute('data-theme', mq.matches ? 'dark' : 'light');
+                        window.__stp_theme_handler && mq.removeEventListener('change', window.__stp_theme_handler);
+                        window.__stp_theme_handler = apply;
+                        mq.addEventListener('change', apply);
+                        apply();
+                    })()",
+                );
+            }
+            mode => {
+                let attr = match mode {
+                    config::Theme::Dark => "dark",
+                    config::Theme::Light | config::Theme::System => "light",
+                };
+                document::eval(&format!(
+                    "window.__stp_theme_handler && (() => {{
+                        window.matchMedia('(prefers-color-scheme: dark)')
+                            .removeEventListener('change', window.__stp_theme_handler);
+                        window.__stp_theme_handler = null;
+                    }})();
+                    document.documentElement.setAttribute('data-theme', '{attr}')"
+                ));
+            }
         }
     });
 
