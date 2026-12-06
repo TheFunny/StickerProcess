@@ -149,7 +149,7 @@ impl Transcoder {
         command.input(
             self.media_file
                 .path()
-                .ok_or(TranscodeError::InvalidOutputPath)?
+                .ok_or(TranscodeError::InvalidInputPath)?
                 .to_string_lossy(),
         );
         if let Some(vf) = scale_filter(self.target_width, self.target_height) {

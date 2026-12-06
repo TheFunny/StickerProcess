@@ -11,6 +11,9 @@ pub enum TranscodeError {
     #[error("invalid media duration")]
     InvalidDuration,
     #[cfg(feature = "desktop")]
+    #[error("invalid input path")]
+    InvalidInputPath,
+    #[cfg(feature = "desktop")]
     #[error("invalid output path")]
     InvalidOutputPath,
     #[error("output not set")]

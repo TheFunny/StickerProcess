@@ -20,8 +20,9 @@ use ffmpeg_the_third::codec::threading;
 use ffmpeg_the_third::format::Pixel;
 use ffmpeg_the_third::frame::video::Video as VideoFrame;
 use ffmpeg_the_third::util::mathematics::Rescale;
+use std::path::Path;
 use std::sync::LazyLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// POSIX EAGAIN（Windows MSVC CRT errno.h / Linux 均为 11；macOS / BSD 为 35，
 /// 11 在 Darwin 上是 EDEADLK）。不使用 `std::io::Error::from_raw_os_error`：
@@ -53,6 +54,327 @@ const OUT_TB: Rational = Rational(1, 1000);
 static LIBAV_INIT: LazyLock<()> = LazyLock::new(|| {
     let _ = ffmpeg::init();
 });
+
+/// 已打开的输入容器与视频解码器元信息（视频与图片管道共用）。
+struct VideoInput {
+    ictx: ffmpeg::format::context::Input,
+    stream_index: usize,
+    decoder: ffmpeg::codec::decoder::Video,
+    in_tb: Rational,
+    sar: Rational,
+    stream_orient: Option<Orientation>,
+    avg_fps: Option<Rational>,
+}
+
+fn open_video_input(
+    path: &Path,
+    explicit_decoder: Option<&str>,
+    multithreaded: bool,
+) -> Result<VideoInput, TranscodeError> {
+    let ictx = ffmpeg::format::input(path)?;
+    let istream = ictx
+        .streams()
+        .best(ffmpeg::media::Type::Video)
+        .ok_or(TranscodeError::Decoder("no video stream".into()))?;
+    let stream_index = istream.index();
+    let src_fps = istream.avg_frame_rate();
+    let avg_fps = (src_fps.numerator() > 0 && src_fps.denominator() > 0).then_some(src_fps);
+    let stream_orient = stream_orientation(&istream);
+
+    let explicit = match explicit_decoder {
+        Some(name) => Some(
+            ffmpeg::codec::decoder::find_by_name(name)
+                .ok_or_else(|| TranscodeError::Decoder(format!("decoder {name} not built in")))?,
+        ),
+        None => None,
+    };
+    let mut dec_ctx = ffmpeg::codec::Context::from_parameters(istream.parameters())?;
+    if multithreaded {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
+        dec_ctx.set_threading(threading::Config {
+            kind: threading::Type::Frame,
+            count: threads,
+        });
+    }
+    // `Decoder::video()` 会按 codec id 重新查找（即原生 vp9），必须用 open_as 指定。
+    let decoder = match explicit {
+        Some(codec) => dec_ctx.decoder().open_as(codec)?.video()?,
+        None => dec_ctx.decoder().video()?,
+    };
+
+    // time_base：未 open 的 decoder 常为 0/1（无效），回退容器流 tb。
+    let in_tb = {
+        let tb = decoder.time_base();
+        if tb.numerator() <= 0 || tb.denominator() <= 0 {
+            istream.time_base()
+        } else {
+            tb
+        }
+    };
+    let mut sar = decoder.aspect_ratio();
+    if sar.numerator() == 0 {
+        sar = Rational(1, 1);
+    }
+
+    Ok(VideoInput {
+        ictx,
+        stream_index,
+        decoder,
+        in_tb,
+        sar,
+        stream_orient,
+        avg_fps,
+    })
+}
+
+/// 按首帧几何信息与方向构建的滤镜图状态（视频与图片管道共用）。
+struct FilterPipeline {
+    graph: ffmpeg::filter::Graph,
+    out_tb: Rational,
+    orient: Orientation,
+}
+
+fn build_filter_for_frame(
+    iframe: &VideoFrame,
+    input: &VideoInput,
+    target_w: u32,
+    target_h: u32,
+    target_fps: f64,
+    out_pix: Pixel,
+) -> Result<FilterPipeline, TranscodeError> {
+    let orient = frame_orientation(iframe)
+        .or(input.stream_orient)
+        .unwrap_or(Orientation::IDENTITY);
+    let (sw, sh) = if orient.swaps_axes {
+        (target_h, target_w)
+    } else {
+        (target_w, target_h)
+    };
+    let scale = scale_filter(sw, sh);
+    let spec = video_filter_spec(scale.as_deref(), target_fps);
+    let in_w = if iframe.width() > 0 {
+        iframe.width()
+    } else {
+        input.decoder.width()
+    };
+    let in_h = if iframe.height() > 0 {
+        iframe.height()
+    } else {
+        input.decoder.height()
+    };
+    let in_pix = if iframe.format() != Pixel::None {
+        iframe.format()
+    } else {
+        input.decoder.format()
+    };
+    let mut graph = build_graph(
+        in_w,
+        in_h,
+        in_pix,
+        input.in_tb,
+        input.sar,
+        out_pix,
+        spec.as_deref(),
+    )?;
+    let out_tb = sink_time_base(&mut graph, input.in_tb);
+    Ok(FilterPipeline {
+        graph,
+        out_tb,
+        orient,
+    })
+}
+
+enum Vp9EncoderState {
+    Pending {
+        codec: ffmpeg::Codec,
+        video: Box<ffmpeg::codec::encoder::video::Video>,
+        opts: ffmpeg::Dictionary,
+        out_pix: Pixel,
+        fps: Option<Rational>,
+    },
+    Open(Box<ffmpeg::codec::encoder::video::Encoder>),
+    Transitioning,
+}
+
+/// 进程内视频转码状态机：惰性建滤镜图、首帧开编码器并写封装头、收包写盘。
+struct VideoPipeline<'a> {
+    octx: ffmpeg::format::context::Output,
+    encoder: Vp9EncoderState,
+    filter: Option<FilterPipeline>,
+    packet: ffmpeg::Packet,
+    oframe: VideoFrame,
+    last_pts: Option<i64>,
+    duration: f64,
+    out_pix: Pixel,
+    target_w: u32,
+    target_h: u32,
+    target_fps: f64,
+    cancel_flag: &'a AtomicBool,
+}
+
+impl<'a> VideoPipeline<'a> {
+    fn open_encoder_if_needed(&mut self, width: u32, height: u32) -> Result<(), TranscodeError> {
+        if matches!(self.encoder, Vp9EncoderState::Open(_)) {
+            return Ok(());
+        }
+        let Vp9EncoderState::Pending {
+            codec,
+            mut video,
+            opts,
+            out_pix,
+            fps,
+        } = std::mem::replace(&mut self.encoder, Vp9EncoderState::Transitioning)
+        else {
+            return Err(TranscodeError::Encoder(
+                "encoder state machine corrupted".into(),
+            ));
+        };
+        video.set_width(width);
+        video.set_height(height);
+        video.set_format(out_pix);
+        if let Some(fps) = fps {
+            video.set_frame_rate(Some(fps));
+        }
+        let opened = video.open_with(opts).map_err(map_open_err)?;
+        let params = ffmpeg::codec::Parameters::from(&opened);
+        let mut ost = self
+            .octx
+            .add_stream(codec)
+            .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
+        ost.set_time_base(OUT_TB);
+        if let Some(fps) = fps {
+            ost.set_avg_frame_rate(fps);
+        }
+        ost.set_parameters(params);
+        self.octx
+            .write_header()
+            .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
+        self.encoder = Vp9EncoderState::Open(Box::new(opened));
+        Ok(())
+    }
+
+    fn write_packets(&mut self) -> Result<(), TranscodeError> {
+        let Vp9EncoderState::Open(encoder) = &mut self.encoder else {
+            return Ok(());
+        };
+        loop {
+            match encoder.receive_packet(&mut self.packet) {
+                Ok(()) => {
+                    self.packet.set_stream(0);
+                    self.packet
+                        .write_interleaved(&mut self.octx)
+                        .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
+                }
+                // VP9 delay：EOF 即收尾；EAGAIN 表示暂无包
+                Err(ffmpeg::Error::Eof) => break,
+                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
+                Err(e) => return Err(TranscodeError::Encoder(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_filter(&mut self, on_progress: &mut impl FnMut(f32)) -> Result<(), TranscodeError> {
+        loop {
+            if self.cancel_flag.load(Ordering::Relaxed) {
+                return Err(TranscodeError::Cancelled);
+            }
+            let Some(filter) = self.filter.as_mut() else {
+                return Ok(());
+            };
+            let (filter_out_tb, orient) = (filter.out_tb, filter.orient);
+            match sink_frame(&mut filter.graph, &mut self.oframe) {
+                Ok(()) => {
+                    let oriented = if orient.is_identity() {
+                        None
+                    } else {
+                        Some(transform_video_frame(&self.oframe, orient))
+                    };
+                    let (w, h) = match oriented.as_ref() {
+                        Some(f) => (f.width(), f.height()),
+                        None => (self.oframe.width(), self.oframe.height()),
+                    };
+                    self.open_encoder_if_needed(w, h)?;
+
+                    // VFR/异常源可能出现 pts=None 或非单调帧；统一走 next_pts 保证严格递增。
+                    let pts = next_pts(self.last_pts, self.oframe.pts(), filter_out_tb, OUT_TB);
+                    self.last_pts = Some(pts);
+                    if self.duration > 0.0 {
+                        let seconds = pts as f64 * OUT_TB.numerator() as f64
+                            / OUT_TB.denominator() as f64;
+                        on_progress((seconds / self.duration).clamp(0.0, 1.0) as f32);
+                    }
+
+                    let Vp9EncoderState::Open(encoder) = &mut self.encoder else {
+                        return Err(TranscodeError::Encoder("encoder not open".into()));
+                    };
+                    if let Some(mut f) = oriented {
+                        f.set_pts(Some(pts));
+                        f.set_kind(ffmpeg::util::picture::Type::None);
+                        encoder
+                            .send_frame(&f)
+                            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
+                    } else {
+                        self.oframe.set_pts(Some(pts));
+                        // 解码器（apng/png）把每帧标成 I 帧，libvpx 见 I 即强制关键帧，
+                        // 整段全 K 帧 → 体积膨胀约 18×。CLI 在编码前同样清为 NONE。
+                        self.oframe.set_kind(ffmpeg::util::picture::Type::None);
+                        encoder
+                            .send_frame(&self.oframe)
+                            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
+                    }
+                    self.write_packets()?;
+                }
+                Err(ffmpeg::Error::Eof) => break,
+                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
+                Err(e) => return Err(TranscodeError::Filter(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn push_decoded(
+        &mut self,
+        iframe: &VideoFrame,
+        input: &VideoInput,
+        on_progress: &mut impl FnMut(f32),
+    ) -> Result<(), TranscodeError> {
+        if self.filter.is_none() {
+            self.filter = Some(build_filter_for_frame(
+                iframe,
+                input,
+                self.target_w,
+                self.target_h,
+                self.target_fps,
+                self.out_pix,
+            )?);
+        }
+        let Some(filter) = self.filter.as_mut() else {
+            return Err(TranscodeError::Filter("filter graph not initialized".into()));
+        };
+        push_frame(&mut filter.graph, iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+        self.drain_filter(on_progress)
+    }
+
+    fn finish(mut self, on_progress: &mut impl FnMut(f32)) -> Result<(), TranscodeError> {
+        let Some(filter) = self.filter.as_mut() else {
+            return Err(TranscodeError::Decoder("no frame decoded".into()));
+        };
+        push_flush(&mut filter.graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+        self.drain_filter(on_progress)?;
+        let Vp9EncoderState::Open(encoder) = &mut self.encoder else {
+            return Err(TranscodeError::Decoder("no filtered frame".into()));
+        };
+        encoder
+            .send_eof()
+            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
+        self.write_packets()?;
+        self.octx
+            .write_trailer()
+            .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
+        Ok(())
+    }
+}
 
 impl Transcoder {
     /// 进程内转码：解码→滤镜→编码→封装，帧循环内检查 cancel_flag。
@@ -91,84 +413,30 @@ impl Transcoder {
         let input_path = self
             .media_file
             .path()
-            .ok_or(TranscodeError::InvalidOutputPath)?
+            .ok_or(TranscodeError::InvalidInputPath)?
             .to_path_buf();
-        let mut ictx = ffmpeg::format::input(&input_path)?;
-        let istream = ictx
-            .streams()
-            .best(ffmpeg::media::Type::Video)
-            .ok_or(TranscodeError::Decoder("no video stream".into()))?;
-        let stream_index = istream.index();
+        let mut input = open_video_input(&input_path, self.media_file.webm_decoder(), true)?;
 
-        // 输出流的平均帧率：强制 fps 优先，否则沿用源流（matroska 用它推
-        // 导 track 默认块时长——缺失时最后一帧时长记 0，流 DURATION 标签
-        // 会比 CLI 少一帧的时长）
+        // 输出流的平均帧率：强制 fps 优先，否则沿用源流
         let fps = if self.target_fps > 0.0 {
             Some(fps_rational(self.target_fps))
         } else {
-            let src_fps = istream.avg_frame_rate();
-            (src_fps.numerator() > 0 && src_fps.denominator() > 0).then_some(src_fps)
-        };
-        // 显式解码器：webm VP9 的 alpha 只有 libvpx-vp9 能解出（见 MediaFile::webm_decoder）。
-        // 指定了却不存在 → 报错而非静默回落（回落会丢 alpha 且无提示）。
-        let explicit = match self.media_file.webm_decoder() {
-            Some(name) => {
-                Some(ffmpeg::codec::decoder::find_by_name(name).ok_or_else(|| {
-                    TranscodeError::Decoder(format!("decoder {name} not built in"))
-                })?)
-            }
-            None => None,
-        };
-        let mut dec_ctx = ffmpeg::codec::Context::from_parameters(istream.parameters())?;
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-        dec_ctx.set_threading(threading::Config {
-            kind: threading::Type::Frame,
-            count: threads,
-        });
-        // `Decoder::video()` 会按 codec id 重新查找（即原生 vp9），必须用 open_as 指定。
-        let mut decoder = match explicit {
-            Some(codec) => dec_ctx.decoder().open_as(codec)?.video()?,
-            None => dec_ctx.decoder().video()?,
+            input.avg_fps
         };
 
-        // time_base：未 open 的 decoder 常为 0/1（无效），回退容器流 tb；
-        // packet 统一重缩放到该基，解码输出帧 pts 即在此基下。
-        let in_tb = {
-            let tb = decoder.time_base();
-            if tb.numerator() <= 0 || tb.denominator() <= 0 {
-                istream.time_base()
-            } else {
-                tb
-            }
-        };
-        let mut sar = decoder.aspect_ratio();
-        if sar.numerator() == 0 {
-            sar = Rational(1, 1);
-        }
-        let stream_orient = stream_orientation(&istream);
-
-        // 编码器（open 推迟到首帧：宽高以滤镜输出为准；setter 都在 Video 包装上）
+        // 编码器（open 推迟到首帧：宽高以滤镜输出为准）
         let codec = ffmpeg::codec::encoder::find_by_name("libvpx-vp9")
             .ok_or(TranscodeError::EncoderNotFound("libvpx-vp9"))?;
         let enc_ctx = ffmpeg::codec::Context::new_with_codec(codec);
-        let mut enc_video_opt = Some(enc_ctx.encoder().video()?);
+        let mut enc_video = enc_ctx.encoder().video()?;
         // webm muxer 需要全局头（open 时生成 extradata 供 copy_parameters）
-        enc_video_opt
-            .as_mut()
-            .unwrap()
-            .set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
-        enc_video_opt.as_mut().unwrap().set_time_base(OUT_TB);
-        enc_video_opt
-            .as_mut()
-            .unwrap()
-            .set_bit_rate(target_bitrate as usize);
-        // CLI 语义对齐：ffmpeg.c 的 -b:v 只设 AVCodecContext.bit_rate（libvpx 的
-        // rc_target_bitrate），rc_max_rate 保持 0（VBR）；-bufsize → rc_buffer_size。
-        // 之前多设 rc_max_rate=b:v 迫使 libvpx 进入 CBR 式封顶，输出比 CLI 小 ~35%。
-        let mut opts = Some(ffmpeg::Dictionary::new());
-        opts.as_mut().unwrap().set("crf", VP9_CRF.to_string());
-        opts.as_mut().unwrap().set("row-mt", "1");
-        opts.as_mut().unwrap().set(
+        enc_video.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+        enc_video.set_time_base(OUT_TB);
+        enc_video.set_bit_rate(target_bitrate as usize);
+        let mut opts = ffmpeg::Dictionary::new();
+        opts.set("crf", VP9_CRF.to_string());
+        opts.set("row-mt", "1");
+        opts.set(
             "rc_buffer_size",
             (target_bitrate as f64 * BUFSIZE_RATIO).to_string(),
         );
@@ -177,158 +445,36 @@ impl Transcoder {
             .get_output()
             .ok_or(TranscodeError::OutputNotSet)?
             .clone();
-        let mut octx = ffmpeg::format::output_as(&out_path, "webm")
+        let octx = ffmpeg::format::output_as(&out_path, "webm")
             .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
 
-        let mut packet = ffmpeg::Packet::empty();
+        let mut pipeline = VideoPipeline {
+            octx,
+            encoder: Vp9EncoderState::Pending {
+                codec,
+                video: Box::new(enc_video),
+                opts,
+                out_pix,
+                fps,
+            },
+            filter: None,
+            packet: ffmpeg::Packet::empty(),
+            oframe: VideoFrame::empty(),
+            last_pts: None,
+            duration,
+            out_pix,
+            target_w: self.target_width,
+            target_h: self.target_height,
+            target_fps: self.target_fps,
+            cancel_flag: &self.cancel_flag,
+        };
+
         let mut iframe = VideoFrame::empty();
-        let mut oframe = VideoFrame::empty();
-        let mut last_pts: Option<i64> = None;
         let mut decoded_frames = 0u64;
-        let mut enc: Option<ffmpeg::codec::encoder::video::Encoder> = None;
-        let mut graph_state: Option<(ffmpeg::filter::Graph, Rational, Orientation)> = None;
-        let (target_w, target_h, target_fps) =
-            (self.target_width, self.target_height, self.target_fps);
-        let fallback_dims = (decoder.width(), decoder.height(), decoder.format());
+        let stream_index = input.stream_index;
 
-        // 收编码器包并写盘（enc 已 open）
-        macro_rules! write_packets {
-            ($enc:expr) => {
-                loop {
-                    match $enc.receive_packet(&mut packet) {
-                        Ok(()) => {
-                            packet.set_stream(0);
-                            packet
-                                .write_interleaved(&mut octx)
-                                .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
-                        }
-                        // VP9 delay：EOF 即收尾；EAGAIN 表示暂无包
-                        Err(ffmpeg::Error::Eof) => break,
-                        Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
-                        Err(e) => return Err(TranscodeError::Encoder(e.to_string())),
-                    }
-                }
-            };
-        }
-
-        // 拉滤镜输出直到 EAGAIN/Eof，逐帧送编码器（首帧处 open + write_header）
-        macro_rules! drain_filter {
-            () => {{
-                let (graph, filter_out_tb, orient) = graph_state.as_mut().unwrap();
-                loop {
-                    if self.cancel_flag.load(Ordering::Relaxed) {
-                        return Err(TranscodeError::Cancelled);
-                    }
-                    match sink_frame(graph, &mut oframe) {
-                        Ok(()) => {
-                            let oriented = if orient.is_identity() {
-                                None
-                            } else {
-                                Some(transform_video_frame(&oframe, *orient))
-                            };
-                            let frame_ref = oriented.as_ref().unwrap_or(&oframe);
-                            if enc.is_none() {
-                                let mut enc_video = enc_video_opt.take().unwrap();
-                                enc_video.set_width(frame_ref.width());
-                                enc_video.set_height(frame_ref.height());
-                                enc_video.set_format(out_pix);
-                                if let Some(fps) = fps {
-                                    enc_video.set_frame_rate(Some(fps));
-                                }
-                                let opened = enc_video
-                                    .open_with(opts.take().unwrap())
-                                    .map_err(map_open_err)?;
-                                // opened: video::Encoder(pub Video(pub Context))；先导出参数
-                                let params = ffmpeg::codec::Parameters::from(&opened);
-                                let mut ost = octx
-                                    .add_stream(codec)
-                                    .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
-                                ost.set_time_base(OUT_TB);
-                                if let Some(fps) = fps {
-                                    ost.set_avg_frame_rate(fps);
-                                }
-                                ost.set_parameters(params);
-                                octx.write_header()
-                                    .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
-                                enc = Some(opened);
-                            }
-                            // VFR/异常源可能出现 pts=None 或非单调的帧；libvpx
-                            // 拿到 NOPTS/回退时间戳会产生损坏输出。统一走
-                            // next_pts：重缩放并钳位为 last+1ms，保证严格递增。
-                            let pts = next_pts(last_pts, oframe.pts(), *filter_out_tb, OUT_TB);
-                            last_pts = Some(pts);
-                            let send_owned;
-                            let send_ref = if let Some(mut f) = oriented {
-                                f.set_pts(Some(pts));
-                                f.set_kind(ffmpeg::util::picture::Type::None);
-                                send_owned = f;
-                                &send_owned
-                            } else {
-                                oframe.set_pts(Some(pts));
-                                // 解码器（apng/png）把每帧标成 I 帧，libvpx 见 I 即强制关键帧，
-                                // 整段全 K 帧 → 体积膨胀约 18×。CLI 在编码前同样清为 NONE。
-                                oframe.set_kind(ffmpeg::util::picture::Type::None);
-                                &oframe
-                            };
-                            if duration > 0.0 {
-                                let seconds = pts as f64 * OUT_TB.numerator() as f64
-                                    / OUT_TB.denominator() as f64;
-                                on_progress((seconds / duration).clamp(0.0, 1.0) as f32);
-                            }
-                            let encoder = enc.as_mut().unwrap();
-                            encoder
-                                .send_frame(send_ref)
-                                .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
-                            write_packets!(encoder);
-                        }
-                        Err(ffmpeg::Error::Eof) => break,
-                        Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
-                        Err(e) => return Err(TranscodeError::Filter(e.to_string())),
-                    }
-                }
-            }};
-        }
-
-        macro_rules! push_decoded {
-            () => {{
-                if graph_state.is_none() {
-                    let orient = frame_orientation(&iframe)
-                        .or(stream_orient)
-                        .unwrap_or(Orientation::IDENTITY);
-                    let (sw, sh) = if orient.swaps_axes {
-                        (target_h, target_w)
-                    } else {
-                        (target_w, target_h)
-                    };
-                    let scale = scale_filter(sw, sh);
-                    let spec = video_filter_spec(scale.as_deref(), target_fps);
-                    let in_w = if iframe.width() > 0 {
-                        iframe.width()
-                    } else {
-                        fallback_dims.0
-                    };
-                    let in_h = if iframe.height() > 0 {
-                        iframe.height()
-                    } else {
-                        fallback_dims.1
-                    };
-                    let in_pix = if iframe.format() != Pixel::None {
-                        iframe.format()
-                    } else {
-                        fallback_dims.2
-                    };
-                    let mut graph =
-                        build_graph(in_w, in_h, in_pix, in_tb, sar, out_pix, spec.as_deref())?;
-                    let filter_out_tb = sink_time_base(&mut graph, in_tb);
-                    graph_state = Some((graph, filter_out_tb, orient));
-                }
-                let (graph, _, _) = graph_state.as_mut().unwrap();
-                push_frame(graph, &iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
-                drain_filter!();
-            }};
-        }
-
-        for res in ictx.packets() {
+        // 逐包解码并送入滤镜/编码管道
+        while let Some(res) = input.ictx.packets().next() {
             let (stream, ipacket) = res.map_err(|e| TranscodeError::Decoder(e.to_string()))?;
             if stream.index() != stream_index {
                 continue;
@@ -336,15 +482,15 @@ impl Transcoder {
             if self.cancel_flag.load(Ordering::Relaxed) {
                 return Err(TranscodeError::Cancelled);
             }
-            // packet pts 已在流 tb（in_tb）下，无需重缩放（decoder tb = stream tb）
-            decoder
+            input
+                .decoder
                 .send_packet(&ipacket)
                 .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
             loop {
-                match decoder.receive_frame(&mut iframe) {
+                match input.decoder.receive_frame(&mut iframe) {
                     Ok(()) => {
                         decoded_frames += 1;
-                        push_decoded!();
+                        pipeline.push_decoded(&iframe, &input, on_progress)?;
                     }
                     Err(ffmpeg::Error::Eof) => break,
                     Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
@@ -353,19 +499,18 @@ impl Transcoder {
             }
         }
 
-        // 解码器 drain → 滤镜 flush → 编码器 EOF flush（VP9 delay 靠 Eof 收尾）
-        decoder
+        // 解码器 drain → 滤镜 flush → 编码器 EOF flush → 写 trailer
+        input
+            .decoder
             .send_eof()
             .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
         loop {
-            match decoder.receive_frame(&mut iframe) {
+            match input.decoder.receive_frame(&mut iframe) {
                 Ok(()) => {
                     decoded_frames += 1;
-                    push_decoded!();
+                    pipeline.push_decoded(&iframe, &input, on_progress)?;
                 }
                 Err(ffmpeg::Error::Eof) => break,
-                // EAGAIN 在 drain 阶段等于"暂时没帧"：已无输入可喂，continue 会
-                // 原地自旋（无 cancel 检查、持锁不放）；与兄弟循环一致按终止处理
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
                 Err(e) => return Err(TranscodeError::Decoder(e.to_string())),
             }
@@ -373,21 +518,7 @@ impl Transcoder {
         if decoded_frames == 0 {
             return Err(TranscodeError::Decoder("no frame decoded".into()));
         }
-        push_flush(&mut graph_state.as_mut().unwrap().0)
-            .map_err(|e| TranscodeError::Filter(e.to_string()))?;
-        drain_filter!();
-        if enc.is_none() {
-            return Err(TranscodeError::Decoder("no filtered frame".into()));
-        }
-        if let Some(encoder) = enc.as_mut() {
-            encoder
-                .send_eof()
-                .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
-            write_packets!(encoder);
-        }
-        octx.write_trailer()
-            .map_err(|e| TranscodeError::Muxer(e.to_string()))?;
-        Ok(())
+        pipeline.finish(on_progress)
     }
 
     /// 图片管道：解码首帧 → 滤镜(RGBA) → png 编码进内存 → oxipng → 写盘。
@@ -395,37 +526,16 @@ impl Transcoder {
         let input_path = self
             .media_file
             .path()
-            .ok_or(TranscodeError::InvalidOutputPath)?
+            .ok_or(TranscodeError::InvalidInputPath)?
             .to_path_buf();
-        let mut ictx = ffmpeg::format::input(&input_path)?;
-        let istream = ictx
-            .streams()
-            .best(ffmpeg::media::Type::Video)
-            .ok_or(TranscodeError::Decoder("no video stream".into()))?;
-        let stream_index = istream.index();
-        let mut decoder = ffmpeg::codec::Context::from_parameters(istream.parameters())?
-            .decoder()
-            .video()?;
-
-        let in_tb = {
-            let tb = decoder.time_base();
-            if tb.numerator() <= 0 || tb.denominator() <= 0 {
-                istream.time_base()
-            } else {
-                tb
-            }
-        };
-        let mut sar = decoder.aspect_ratio();
-        if sar.numerator() == 0 {
-            sar = Rational(1, 1);
-        }
-        let stream_orient = stream_orientation(&istream);
+        let mut input = open_video_input(&input_path, None, false)?;
 
         let mut iframe = VideoFrame::empty();
         let mut oframe = VideoFrame::empty();
         // 先解码首帧再建滤镜图：EXIF / 容器旋转与实际像素格式可能在首帧才确定
         let mut got = false;
-        for res in ictx.packets() {
+        let stream_index = input.stream_index;
+        for res in input.ictx.packets() {
             let (stream, ipacket) = res.map_err(|e| TranscodeError::Decoder(e.to_string()))?;
             if stream.index() != stream_index {
                 continue;
@@ -433,10 +543,11 @@ impl Transcoder {
             if self.cancel_flag.load(Ordering::Relaxed) {
                 return Err(TranscodeError::Cancelled);
             }
-            decoder
+            input
+                .decoder
                 .send_packet(&ipacket)
                 .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
-            match decoder.receive_frame(&mut iframe) {
+            match input.decoder.receive_frame(&mut iframe) {
                 Ok(()) => {
                     got = true;
                     break;
@@ -447,10 +558,11 @@ impl Transcoder {
             }
         }
         if !got {
-            decoder
+            input
+                .decoder
                 .send_eof()
                 .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
-            match decoder.receive_frame(&mut iframe) {
+            match input.decoder.receive_frame(&mut iframe) {
                 Ok(()) => got = true,
                 Err(ffmpeg::Error::Eof) => {}
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
@@ -461,46 +573,22 @@ impl Transcoder {
             return Err(TranscodeError::Decoder("no frame decoded".into()));
         }
 
-        let orient = frame_orientation(&iframe)
-            .or(stream_orient)
-            .unwrap_or(Orientation::IDENTITY);
-        let (sw, sh) = if orient.swaps_axes {
-            (self.target_height, self.target_width)
-        } else {
-            (self.target_width, self.target_height)
-        };
-        let scale = scale_filter(sw, sh);
-        let in_w = if iframe.width() > 0 {
-            iframe.width()
-        } else {
-            decoder.width()
-        };
-        let in_h = if iframe.height() > 0 {
-            iframe.height()
-        } else {
-            decoder.height()
-        };
-        let in_pix = if iframe.format() != Pixel::None {
-            iframe.format()
-        } else {
-            decoder.format()
-        };
-        let mut graph = build_graph(
-            in_w,
-            in_h,
-            in_pix,
-            in_tb,
-            sar,
+        let mut filter = build_filter_for_frame(
+            &iframe,
+            &input,
+            self.target_width,
+            self.target_height,
+            0.0,
             Pixel::RGBA,
-            scale.as_deref(),
         )?;
-        push_frame(&mut graph, &iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+        push_frame(&mut filter.graph, &iframe)
+            .map_err(|e| TranscodeError::Filter(e.to_string()))?;
 
         // 滤镜 flush 后取输出帧（静态图单帧）
-        push_flush(&mut graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+        push_flush(&mut filter.graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
         let mut out_frame = None;
         loop {
-            match sink_frame(&mut graph, &mut oframe) {
+            match sink_frame(&mut filter.graph, &mut oframe) {
                 Ok(()) => out_frame = Some(oframe.clone()),
                 Err(ffmpeg::Error::Eof) => break,
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
@@ -508,10 +596,10 @@ impl Transcoder {
             }
         }
         let out_frame = out_frame.ok_or(TranscodeError::Filter("no filtered frame".into()))?;
-        let out_frame = if orient.is_identity() {
+        let out_frame = if filter.orient.is_identity() {
             out_frame
         } else {
-            transform_video_frame(&out_frame, orient)
+            transform_video_frame(&out_frame, filter.orient)
         };
         // png 编码进内存（PNG 裸流即文件格式，无需 muxer；alpha 对不透明源无害）
         let codec = ffmpeg::codec::encoder::find_by_name("png")
@@ -541,7 +629,7 @@ impl Transcoder {
                     }
                 }
                 Err(ffmpeg::Error::Eof) => break,
-                // 同上：drain 阶段 EAGAIN 不能 continue（原地自旋，无帧可喂）
+                // drain 阶段 EAGAIN 不能 continue（原地自旋，无帧可喂）
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
                 Err(e) => return Err(TranscodeError::Encoder(e.to_string())),
             }
