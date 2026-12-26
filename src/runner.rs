@@ -759,8 +759,30 @@ async fn exec_attempt(
         // 穷尽匹配：Engine 类型一路保留，未知引擎串已不可能出现
         let out = match engine {
             crate::transcoder::Engine::Webcodecs => {
-                crate::transcoder::web::exec_webcodecs(job, Arc::clone(cancel_flag), on_progress)
-                    .await?
+                let fallback_job = (job.kind == "video").then(|| job.clone());
+                let tx_fb = progress_tx.clone();
+                match crate::transcoder::web::exec_webcodecs(
+                    job,
+                    Arc::clone(cancel_flag),
+                    on_progress,
+                )
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(TranscodeError::UnsupportedEngine(_)) if fallback_job.is_some() => {
+                        let mut stage_sig = ctx.active_stage;
+                        crate::transcoder::web::exec_ffmpeg_wasm(
+                            fallback_job.unwrap(),
+                            Arc::clone(cancel_flag),
+                            move |pct| {
+                                let _ = tx_fb.send(ProgressUpdate { task_id, pct });
+                            },
+                            move |stage| stage_sig.set(stage),
+                        )
+                        .await?
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             crate::transcoder::Engine::FfmpegWasm => {
                 let mut stage_sig = ctx.active_stage;

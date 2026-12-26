@@ -651,3 +651,97 @@ test("video cancel during createImageBitmap skips closed encoder and encode erro
   await assert.rejects(() => pending2, /encode boom/);
   assert.equal(vfClosed, 1, "VideoFrame must be closed even if encoder.encode throws");
 });
+
+test("video transcode rejects 0x0 media, propagates backpressure play() failure, and tags unsupported high-level VP9", async () => {
+  // 1. 0x0 video must fail clearly instead of NaN dimensions
+  const wZero = createSandbox({
+    document: {
+      createElement: () => {
+        const el = {
+          videoWidth: 0,
+          videoHeight: 0,
+          duration: 1,
+          set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+          removeAttribute() {},
+          load() {},
+        };
+        return el;
+      },
+    },
+    WebMMuxer: { ArrayBufferTarget: class {}, Muxer: class {} },
+  });
+  await assert.rejects(
+    () => wZero.stickerWebcodecsTranscode(new Uint8Array([1]).buffer, "audio.mp4", 500000, 0, "video", 512, 512, () => {}),
+    /0x0/,
+  );
+
+  // 2. Backpressure resume play() failure must reject promptly instead of hanging
+  const rvfcs = [];
+  let playCalls = 0;
+  let enc;
+  const wPlay = createSandbox({
+    document: {
+      createElement: () => {
+        const el = {
+          videoWidth: 100,
+          videoHeight: 100,
+          duration: 2,
+          set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+          removeAttribute() {},
+          load() {},
+          pause() { enc.encodeQueueSize = 0; },
+          play: async () => {
+            playCalls += 1;
+            if (playCalls === 2) throw new Error("autoplay resume denied");
+          },
+          requestVideoFrameCallback: (cb) => rvfcs.push(cb),
+        };
+        return el;
+      },
+    },
+    createImageBitmap: async () => ({ close() {} }),
+    OffscreenCanvas: class { getContext() { return { clearRect() {}, drawImage() {} }; } },
+    VideoFrame: class { close() {} },
+    VideoEncoder: class {
+      constructor() { this.state = "configured"; this.encodeQueueSize = 10; enc = this; }
+      static async isConfigSupported() { return { supported: true }; }
+      configure() {}
+      encode() {}
+      async flush() {}
+      close() { this.state = "closed"; }
+    },
+    WebMMuxer: {
+      ArrayBufferTarget: class { constructor() { this.buffer = new Uint8Array(0).buffer; } },
+      Muxer: class { constructor(o) { this.target = o.target; } addVideoChunk() {} finalize() {} },
+    },
+  });
+  const pPlay = wPlay.stickerWebcodecsTranscode(new Uint8Array([1]).buffer, "bp.mp4", 500000, 0, "video", 512, 512, () => {});
+  while (rvfcs.length === 0) await new Promise((r) => setTimeout(r, 2));
+  rvfcs.shift()(0, { mediaTime: 0.1 });
+  await assert.rejects(() => pPlay, /autoplay resume denied/);
+
+  // 3. Unsupported high-level VP9 config tags error with WEBCODECS_UNSUPPORTED for Rust fallback
+  const wUnsup = createSandbox({
+    document: {
+      createElement: () => {
+        const el = {
+          videoWidth: 2048,
+          videoHeight: 2048,
+          duration: 1,
+          set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+          removeAttribute() {},
+          load() {},
+        };
+        return el;
+      },
+    },
+    VideoEncoder: class {
+      static async isConfigSupported() { return { supported: false }; }
+    },
+    WebMMuxer: { ArrayBufferTarget: class {}, Muxer: class {} },
+  });
+  await assert.rejects(
+    () => wUnsup.stickerWebcodecsTranscode(new Uint8Array([1]).buffer, "4k.mp4", 500000, 0, "video", 2048, 2048, () => {}),
+    /WEBCODECS_UNSUPPORTED/,
+  );
+});

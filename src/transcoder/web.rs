@@ -74,6 +74,7 @@ pub fn cancel_active() {
 
 /// 已解出锁的任务参数（锁不跨 await）。engine/kind 决定运行期分发，
 /// pix_fmt 仅 ffmpeg-wasm 分支消费（MP4=10-bit，GIF/APNG=alpha）。
+#[derive(Clone)]
 pub struct WebJob {
     pub data: Arc<[u8]>,
     pub name: String,
@@ -375,7 +376,11 @@ fn js_error(e: JsValue, cancel_flag: &AtomicBool) -> TranscodeError {
         TranscodeError::Cancelled
     } else {
         let msg = e.as_string().unwrap_or_else(|| format!("{e:?}"));
-        TranscodeError::Engine(msg)
+        if msg.contains("WEBCODECS_UNSUPPORTED:") {
+            TranscodeError::UnsupportedEngine("WebCodecs VP9 config unsupported")
+        } else {
+            TranscodeError::Engine(msg)
+        }
     }
 }
 

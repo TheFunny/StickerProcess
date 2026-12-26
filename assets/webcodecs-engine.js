@@ -29,6 +29,9 @@
   // 与桌面 ffmpeg `scale=W:H:force_original_aspect_ratio=decrease` 对齐：
   // 允许小图等比放大至贴合目标框，单边 0 按另一边等比，双 0 保持原尺寸。
   function fitDims(w, h, maxW, maxH, requireEven) {
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      throw new Error(`invalid media dimensions (${w}x${h})`);
+    }
     let s = 1;
     if (maxW > 0 && maxH > 0) s = Math.min(maxW / w, maxH / h);
     else if (maxW > 0) s = maxW / w;
@@ -352,7 +355,7 @@
     };
     if (d.videoEncoder) {
       const r = await VideoEncoder.isConfigSupported({
-        codec: "vp09.00.10.08", width: 512, height: 512, bitrate: 500000,
+        codec: "vp09.00.10.08", width: 512, height: 512, bitrate: 500000, framerate: 30,
       }).catch(() => null);
       d.vp9_8bit = !!(r && r.supported);
     }
@@ -500,9 +503,11 @@
   }) {
     let frameNo = 0;
     let lastUs = -1;
+    let prevEncodedUs = -1;
     let nextDueUs = 0;
     const stepUs = fps > 0 ? 1e6 / fps : 0;
-    const durUs = Math.round((v.duration || 0) * 1e6);
+    const defaultDurUs = Math.round(1e6 / frameRate);
+    const durUs = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration * 1e6) : 0;
     const gop = Math.max(1, Math.round(frameRate * 2));
     // 整体超时（≥10× 实时）：中途解码 stall 不让任务永远卡 Processing。
     const playMs = 30000 + Math.ceil(v.duration || 10) * 20000;
@@ -533,7 +538,8 @@
             await new Promise((r) => setTimeout(r, 10));
           }
           if (!settled && !cancelRequested && !getEncodeError() && !ended) {
-            await v.play?.().catch(() => {});
+            // 绝不吞掉 play() 拒绝：后台标签或自动播放策略拦住后吞错会让 <video> 永久暂停直到 watchdog 超时。
+            await v.play?.();
           }
         };
 
@@ -549,8 +555,8 @@
               if (fps > 0) {
                 nextDueUs = Math.max(nextDueUs + stepUs, tsUs + 1);
               }
-              await waitForEncoderQueue();
               if (settled || cancelRequested || getEncodeError() || encoder.state === "closed") return;
+              // 先于背压暂停/恢复抓当前帧，确保画面与 meta.mediaTime 对应而不受恢复播放漂移影响。
               const bmp = await createImageBitmap(v);
               try {
                 if (settled || cancelRequested || getEncodeError() || encoder.state === "closed") return;
@@ -559,10 +565,16 @@
               } finally {
                 bmp.close();
               }
+              await waitForEncoderQueue();
               if (settled || cancelRequested || getEncodeError() || encoder.state === "closed") return;
+              const frameDurUs =
+                fps > 0 || prevEncodedUs < 0
+                  ? defaultDurUs
+                  : Math.min(Math.max(1, tsUs - prevEncodedUs), 1_000_000);
+              prevEncodedUs = tsUs;
               const vf = new VideoFrame(canvas, {
                 timestamp: tsUs,
-                duration: Math.round(1e6 / frameRate),
+                duration: frameDurUs,
               });
               try {
                 encoder.encode(vf, { keyFrame: frameNo % gop === 0 });
@@ -621,9 +633,12 @@
         10000,
         "mp4 metadata timeout"
       );
+      if (!v.videoWidth || !v.videoHeight) {
+        throw new Error("video has no video track (0x0)");
+      }
       const dims = fitDims(v.videoWidth, v.videoHeight, maxW, maxH, true);
       const frameRate = fps > 0 ? fps : 30;
-      const encConfig = {
+      let encConfig = {
         codec: vp9CodecFor(dims.width, dims.height),
         width: dims.width,
         height: dims.height,
@@ -633,9 +648,24 @@
         // ponytail: alpha:'keep' 真机不支持；MP4 无透明需求，GIF/APNG 走 A 引擎
       };
       if (typeof VideoEncoder.isConfigSupported === "function") {
-        const sup = await VideoEncoder.isConfigSupported(encConfig).catch(() => null);
+        let sup = await VideoEncoder.isConfigSupported(encConfig).catch(() => null);
         if (sup && !sup.supported) {
-          throw new Error(`VP9 ${encConfig.codec} (${dims.width}x${dims.height}) not supported by browser`);
+          // 部分浏览器拒收 latencyMode:"quality" 但支持默认模式，回退重检一次
+          const fallbackConfig = {
+            codec: encConfig.codec,
+            width: encConfig.width,
+            height: encConfig.height,
+            bitrate: encConfig.bitrate,
+            framerate: encConfig.framerate,
+          };
+          const supFallback = await VideoEncoder.isConfigSupported(fallbackConfig).catch(() => null);
+          if (supFallback && supFallback.supported) {
+            encConfig = fallbackConfig;
+          } else {
+            throw new Error(
+              `WEBCODECS_UNSUPPORTED: VP9 ${encConfig.codec} (${dims.width}x${dims.height}) not supported by browser`
+            );
+          }
         }
       }
 
