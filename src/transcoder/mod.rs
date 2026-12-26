@@ -147,14 +147,9 @@ impl Engine {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Transcoder {
-    pub media_file: MediaFile,
-    pub size_factor: Option<f64>,
-    pub output_size: Option<u64>,
-    pub status: Status,
-    /// 置位后中断正在运行的 ffmpeg 进程（runner 经 Arc 桥接 UI 的 cancel 信号）。
-    pub cancel_flag: Arc<AtomicBool>,
+/// 单次转码尝试的配置快照（从 `Settings` 按媒体类型派生，供全引擎共用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscodeOptions {
     /// 时长→默认系数表，区间固定：<1s, <2s, <3s, <5s, <8s, ≥8s（来自设置）。
     pub duration_factors: [f64; 6],
     /// 视频目标大小上限（KB），作为码率计算基准（来自设置，默认 256 KB）。
@@ -167,14 +162,66 @@ pub struct Transcoder {
     pub target_width: u32,
     /// 目标分辨率高（px）；0 表示不限高（与 `target_width` 同为 0 时保持原分辨率）。
     pub target_height: u32,
-    /// 内存输出（网页端契约）：Bytes 源任务转码产物写这里而非磁盘。
-    /// 桌面 Path 源恒为 None（走 output 路径）。
-    pub output_bytes: Option<Vec<u8>>,
     /// 是否在封装后给 webm 打时长补丁（设置 `webm_duration_patch`，默认 true）。
     pub duration_patch: bool,
     /// 解码/编码线程配额（桌面并行转码时按 `cores / concurrency` 分摊；0 = 自动）。
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub max_threads: usize,
+}
+
+impl Default for TranscodeOptions {
+    fn default() -> Self {
+        Self {
+            duration_factors: command::DEFAULT_DURATION_FACTORS,
+            video_max_size_kb: command::DEFAULT_VIDEO_MAX_SIZE_KB,
+            image_max_size_kb: command::DEFAULT_IMAGE_MAX_SIZE_KB,
+            target_fps: 0.0,
+            target_width: command::DEFAULT_RESOLUTION,
+            target_height: command::DEFAULT_RESOLUTION,
+            duration_patch: true,
+            max_threads: 0,
+        }
+    }
+}
+
+impl TranscodeOptions {
+    /// 从全局设置按任务媒体类型生成本次尝试的参数快照。
+    pub fn from_settings(
+        settings: &crate::config::Settings,
+        media_type: Option<&MediaType>,
+        max_threads: usize,
+    ) -> Self {
+        let (target_width, target_height) = if matches!(media_type, Some(MediaType::Video(_))) {
+            (settings.video_width, settings.video_height)
+        } else {
+            (settings.image_width, settings.image_height)
+        };
+        Self {
+            duration_factors: settings.duration_factors,
+            video_max_size_kb: settings.video_max_size_kb,
+            image_max_size_kb: settings.image_max_size_kb,
+            target_fps: settings.target_fps,
+            target_width,
+            target_height,
+            duration_patch: settings.webm_duration_patch,
+            max_threads,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Transcoder {
+    pub media_file: MediaFile,
+    pub size_factor: Option<f64>,
+    pub output_size: Option<u64>,
+    pub status: Status,
+    /// 置位后中断正在运行的 ffmpeg 进程（runner 经 Arc 桥接 UI 的 cancel 信号）。
+    pub cancel_flag: Arc<AtomicBool>,
+    /// 本次尝试的参数快照（由 runner 在每次 attempt 前经 `TranscodeOptions::from_settings` 同步）。
+    pub options: TranscodeOptions,
+    /// 内存输出（网页端契约）：Bytes 源任务转码产物写这里而非磁盘。
+    /// 桌面 Path 源恒为 None（走 output 路径）。
+    pub output_bytes: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "desktop")]
@@ -220,15 +267,8 @@ impl Transcoder {
             output_size: None,
             status: Status::Probing,
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            duration_factors: command::DEFAULT_DURATION_FACTORS,
-            video_max_size_kb: command::DEFAULT_VIDEO_MAX_SIZE_KB,
-            image_max_size_kb: command::DEFAULT_IMAGE_MAX_SIZE_KB,
-            target_fps: 0.0,
-            target_width: command::DEFAULT_RESOLUTION,
-            target_height: command::DEFAULT_RESOLUTION,
+            options: TranscodeOptions::default(),
             output_bytes: None,
-            duration_patch: true,
-            max_threads: 0,
         }
     }
 

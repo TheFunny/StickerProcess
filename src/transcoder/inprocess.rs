@@ -425,12 +425,12 @@ impl Transcoder {
             &input_path,
             self.media_file.webm_decoder(),
             true,
-            self.max_threads,
+            self.options.max_threads,
         )?;
 
         // 输出流的平均帧率：强制 fps 优先，否则沿用源流
-        let fps = if self.target_fps > 0.0 {
-            Some(fps_rational(self.target_fps))
+        let fps = if self.options.target_fps > 0.0 {
+            Some(fps_rational(self.options.target_fps))
         } else {
             input.avg_fps
         };
@@ -474,9 +474,9 @@ impl Transcoder {
             last_pts: None,
             duration,
             out_pix,
-            target_w: self.target_width,
-            target_h: self.target_height,
-            target_fps: self.target_fps,
+            target_w: self.options.target_width,
+            target_h: self.options.target_height,
+            target_fps: self.options.target_fps,
             cancel_flag: &self.cancel_flag,
         };
 
@@ -541,8 +541,8 @@ impl Transcoder {
             .to_path_buf();
         let frame = decode_first_frame_rgba(
             &input_path,
-            self.target_width,
-            self.target_height,
+            self.options.target_width,
+            self.options.target_height,
             Some(&self.cancel_flag),
         )?;
         // 后续由 write_optimized_png 走 oxipng 重压，此处 Fast 压缩即可，同时免去对 libav png 编码器的依赖
@@ -557,7 +557,7 @@ impl Transcoder {
         option.optimize_alpha = true;
         let optimized = oxipng::optimize_from_memory(raw, &option)
             .map_err(|_| TranscodeError::ImagePipe("optimize failed"))?;
-        let max_bytes = (self.image_max_size_kb as usize).saturating_mul(1024);
+        let max_bytes = (self.options.image_max_size_kb as usize).saturating_mul(1024);
         let final_png = if max_bytes > 0 && optimized.len() > max_bytes {
             super::png_quant::shrink_png_to_limit(&optimized, max_bytes, |candidate| {
                 oxipng::optimize_from_memory(candidate, &option)
@@ -1014,8 +1014,8 @@ mod tests {
         let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.set_duration(2.0);
         t.media_file.probe().unwrap();
-        t.target_fps = 10.0;
-        t.duration_patch = false;
+        t.options.target_fps = 10.0;
+        t.options.duration_patch = false;
         t.set_output(output.path());
         t.run_inprocess(|_| {}).unwrap();
 
@@ -1072,8 +1072,8 @@ mod tests {
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.probe().unwrap();
-        t.target_width = 32;
-        t.target_height = 32;
+        t.options.target_width = 32;
+        t.options.target_height = 32;
         t.set_output(output.path());
         t.run_inprocess(|_| {}).unwrap();
         t.check_size().unwrap();
@@ -1120,7 +1120,7 @@ mod tests {
                 "input/1.mp4",
             )));
             t.media_file.probe().unwrap();
-            t.target_fps = 15.0;
+            t.options.target_fps = 15.0;
             t.set_output(&out);
             t.run_with_progress(engine, |_| {}).unwrap();
             out

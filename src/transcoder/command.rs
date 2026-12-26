@@ -112,7 +112,7 @@ impl Transcoder {
         let mut factor = match self.size_factor {
             Some(factor) => factor,
             None => {
-                let factor = default_factor(duration, &self.duration_factors);
+                let factor = default_factor(duration, &self.options.duration_factors);
                 self.size_factor = Some(factor);
                 factor
             }
@@ -133,7 +133,7 @@ impl Transcoder {
         let duration = self.effective_duration()?;
         let factor = self.resolve_factor(duration, v_type);
         let bitrate = quantized_bitrate(
-            target_bitrate_bps(duration, self.video_max_size_kb),
+            target_bitrate_bps(duration, self.options.video_max_size_kb),
             factor,
         )
         .max(MIN_VIDEO_BITRATE_BPS);
@@ -158,7 +158,7 @@ impl Transcoder {
                 .ok_or(TranscodeError::InvalidInputPath)?
                 .to_string_lossy(),
         );
-        if let Some(vf) = scale_filter(self.target_width, self.target_height) {
+        if let Some(vf) = scale_filter(self.options.target_width, self.options.target_height) {
             command.filter(vf.as_str());
         }
         command.overwrite();
@@ -168,8 +168,8 @@ impl Transcoder {
             .ok_or(TranscodeError::InvalidMediaType)?
         {
             let (_, target_bitrate) = self.video_bitrate(&v_type)?;
-            if self.target_fps > 0.0 {
-                command.args(["-r", &self.target_fps.to_string()]);
+            if self.options.target_fps > 0.0 {
+                command.args(["-r", &self.options.target_fps.to_string()]);
             }
             command
                 .no_audio()
@@ -181,7 +181,11 @@ impl Transcoder {
                     "-bufsize",
                     &(target_bitrate as f64 * BUFSIZE_RATIO).to_string(),
                 ])
-                .args(["-row-mt", "1"])
+                .args(["-row-mt", "1"]);
+            if self.options.max_threads > 0 {
+                command.args(["-threads", &self.options.max_threads.to_string()]);
+            }
+            command
                 .format("webm")
                 .output(
                     self.media_file
@@ -239,12 +243,12 @@ mod tests {
 
         let mut t_double = Transcoder::new(MediaFile::from_bytes(vec![1], "a.mp4".into()));
         t_double.media_file.set_duration(2.0);
-        t_double.video_max_size_kb = 512;
+        t_double.options.video_max_size_kb = 512;
         let (_, bv_512) = t_double.video_bitrate(&VideoType::Mp4).unwrap();
 
         let mut t_half = Transcoder::new(MediaFile::from_bytes(vec![1], "a.mp4".into()));
         t_half.media_file.set_duration(2.0);
-        t_half.video_max_size_kb = 128;
+        t_half.options.video_max_size_kb = 128;
         let (_, bv_128) = t_half.video_bitrate(&VideoType::Mp4).unwrap();
 
         assert_eq!(bv_256, 1_048_570);
@@ -376,8 +380,8 @@ mod tests {
         let args_of = |w: u32, h: u32, input: &str, out: &str| -> Vec<String> {
             let mut t = Transcoder::new(MediaFile::new(Path::new(input)));
             t.media_file.set_duration(1.0);
-            t.target_width = w;
-            t.target_height = h;
+            t.options.target_width = w;
+            t.options.target_height = h;
             t.set_output(out);
             let cmd = t.gen_command().unwrap();
             cmd.get_args()
@@ -408,5 +412,39 @@ mod tests {
             !keep_image.iter().any(is_vf_flag),
             "0x0 image must omit scale filter: {keep_image:?}"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn gen_command_emits_threads_only_when_bounded() {
+        use crate::media::MediaFile;
+        use std::path::Path;
+
+        let mut auto_t = Transcoder::new(MediaFile::new(Path::new("a.mp4")));
+        auto_t.media_file.set_duration(1.0);
+        auto_t.set_output("out/a.webm");
+        let auto_args: Vec<String> = auto_t
+            .gen_command()
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!auto_args.iter().any(|a| a == "-threads"));
+
+        let mut capped = Transcoder::new(MediaFile::new(Path::new("a.mp4")));
+        capped.media_file.set_duration(1.0);
+        capped.options.max_threads = 3;
+        capped.set_output("out/a.webm");
+        let capped_args: Vec<String> = capped
+            .gen_command()
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = capped_args
+            .iter()
+            .position(|a| a == "-threads")
+            .expect("-threads must be emitted when max_threads > 0");
+        assert_eq!(capped_args[pos + 1], "3");
     }
 }

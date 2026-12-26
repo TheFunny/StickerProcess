@@ -14,7 +14,9 @@ use crate::components::toast::ToastKind;
 use crate::media::MediaType;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::transcoder::Engine;
-use crate::transcoder::{Status, TranscodeError, Transcoder, excess_for, shrunk_factor};
+use crate::transcoder::{
+    Status, TranscodeError, TranscodeOptions, Transcoder, excess_for, shrunk_factor,
+};
 use dioxus::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
@@ -801,36 +803,18 @@ async fn run_single_task(
             max_retry,
         });
         let (video_limit, image_limit) = (settings.video_max_size(), settings.image_max_size());
-        let video_max_size_kb = settings.video_max_size_kb;
-        let image_max_size_kb = settings.image_max_size_kb;
-        let duration_factors = settings.duration_factors;
-        let target_fps = settings.target_fps;
         let retry_shrink = settings.retry_shrink_factor;
-        let duration_patch = settings.webm_duration_patch;
-        let (video_w, video_h) = (settings.video_width, settings.video_height);
-        let (image_w, image_h) = (settings.image_width, settings.image_height);
         #[cfg(not(target_arch = "wasm32"))]
         let max_threads = threads_per_job(concurrency);
         #[cfg(target_arch = "wasm32")]
-        let _ = concurrency;
+        let max_threads = {
+            let _ = concurrency;
+            0
+        };
 
         ctx.with_task_by_id(task_id, |t| {
-            t.duration_factors = duration_factors;
-            t.video_max_size_kb = video_max_size_kb;
-            t.image_max_size_kb = image_max_size_kb;
-            t.target_fps = target_fps;
-            t.duration_patch = duration_patch;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                t.max_threads = max_threads;
-            }
-            let (w, h) = if matches!(t.media_file.r#type(), Some(MediaType::Video(_))) {
-                (video_w, video_h)
-            } else {
-                (image_w, image_h)
-            };
-            t.target_width = w;
-            t.target_height = h;
+            t.options =
+                TranscodeOptions::from_settings(&settings, t.media_file.r#type().as_ref(), max_threads);
             t.status = Status::Processing;
         });
         ctx.progress.with_mut(|map| {

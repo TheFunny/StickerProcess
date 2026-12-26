@@ -114,9 +114,9 @@ impl Transcoder {
             data,
             name,
             bitrate,
-            fps: self.target_fps,
-            width: self.target_width,
-            height: self.target_height,
+            fps: self.options.target_fps,
+            width: self.options.target_width,
+            height: self.options.target_height,
             engine,
             kind,
             pix_fmt,
@@ -131,9 +131,11 @@ impl Transcoder {
     /// 调色板量化压小 → store_output（Bytes 源写内存）。
     pub fn finish_web_job(&mut self, out: Vec<u8>) -> Result<(), TranscodeError> {
         let out = match self.media_file.r#type() {
-            Some(MediaType::Video(_)) if self.duration_patch => steps::patch_webm_bytes(out)?,
+            Some(MediaType::Video(_)) if self.options.duration_patch => {
+                steps::patch_webm_bytes(out)?
+            }
             Some(MediaType::Image(_)) => {
-                let max_bytes = (self.image_max_size_kb as usize).saturating_mul(1024);
+                let max_bytes = (self.options.image_max_size_kb as usize).saturating_mul(1024);
                 if max_bytes > 0 && out.len() > max_bytes {
                     super::png_quant::shrink_png_to_limit(&out, max_bytes, |raw| raw.to_vec())
                         .unwrap_or(out)

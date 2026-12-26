@@ -17,7 +17,7 @@ impl Transcoder {
     /// 设置关掉补丁时直接返回（产物保留编码器给的原始 Duration）。
     #[cfg(feature = "desktop")]
     pub(super) fn run_video(&mut self) -> Result<(), TranscodeError> {
-        if !self.duration_patch {
+        if !self.options.duration_patch {
             return Ok(());
         }
         let path = self
@@ -445,7 +445,7 @@ mod tests {
             std::path::Path::new("input/clip.mp4"),
         ));
         t.set_output(file.path());
-        t.duration_patch = false;
+        t.options.duration_patch = false;
         t.run_video().unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), data);
     }
