@@ -8,6 +8,8 @@ const {
   SHELL_ASSETS,
   isCacheFirstPath,
   isCacheableResponse,
+  pruneSupersededAssets,
+  extractReferencedAssets,
   createFetchHandler,
 } = require("./sw.js");
 
@@ -28,19 +30,57 @@ test("CACHE_NAME ties to ffmpeg-core-st tag and SHELL_ASSETS omits 29.5MB wasm c
   assert.ok(!SHELL_ASSETS.some((p) => p.includes("ffmpeg-core-st")));
 });
 
-test("isCacheFirstPath classifies immutable/heavy assets vs app shell", () => {
+test("isCacheFirstPath classifies immutable/heavy assets vs unhashed app shell", () => {
   assert.equal(isCacheFirstPath("/StickerProcess/ffmpeg-core-st.wasm"), true);
   assert.equal(isCacheFirstPath("/StickerProcess/ffmpeg-core-st.js"), true);
-  assert.equal(isCacheFirstPath("/StickerProcess/ffmpeg.js"), true);
-  assert.equal(isCacheFirstPath("/StickerProcess/814.ffmpeg.js"), true);
-  assert.equal(isCacheFirstPath("/StickerProcess/webm-muxer.js"), true);
   assert.equal(isCacheFirstPath("/StickerProcess/assets/StickerProcess-abc123.wasm"), true);
   assert.equal(isCacheFirstPath("/StickerProcess/assets/dioxus-xyz.js"), true);
 
+  // Unhashed wrappers & glue must use network-first so updates aren't permanently stale
+  assert.equal(isCacheFirstPath("/StickerProcess/ffmpeg.js"), false);
+  assert.equal(isCacheFirstPath("/StickerProcess/814.ffmpeg.js"), false);
+  assert.equal(isCacheFirstPath("/StickerProcess/webm-muxer.js"), false);
   assert.equal(isCacheFirstPath("/StickerProcess/"), false);
   assert.equal(isCacheFirstPath("/StickerProcess/index.html"), false);
   assert.equal(isCacheFirstPath("/StickerProcess/ffmpeg-engine.js"), false);
   assert.equal(isCacheFirstPath("/StickerProcess/webcodecs-engine.js"), false);
+});
+
+test("pruneSupersededAssets removes old hashed bundles while keeping current and unrelated entries", async () => {
+  const store = new Map([
+    ["https://app.test/StickerProcess/assets/StickerProcess-oldhash1.wasm", "old-wasm"],
+    ["https://app.test/StickerProcess/assets/StickerProcess-newhash2.wasm", "new-wasm"],
+    ["https://app.test/StickerProcess/assets/StickerProcess-oldhash1.js", "old-js"],
+    ["https://app.test/StickerProcess/ffmpeg-core-st.wasm", "core"],
+  ]);
+  const cache = {
+    async keys() { return Array.from(store.keys(), (url) => ({ url })); },
+    async delete(req) { store.delete(req.url); },
+  };
+  await pruneSupersededAssets(
+    cache,
+    "https://app.test/StickerProcess/assets/StickerProcess-newhash2.wasm"
+  );
+  assert.deepEqual(Array.from(store.keys()).sort(), [
+    "https://app.test/StickerProcess/assets/StickerProcess-newhash2.wasm",
+    "https://app.test/StickerProcess/assets/StickerProcess-oldhash1.js",
+    "https://app.test/StickerProcess/ffmpeg-core-st.wasm",
+  ]);
+});
+
+test("extractReferencedAssets finds hashed bundle URLs from index HTML", () => {
+  const html = `
+    <link rel="preload" href="/StickerProcess/assets/StickerProcess-abc1234.wasm">
+    <script type="module" src="/StickerProcess/assets/StickerProcess-abc1234.js"></script>
+    <link rel="stylesheet" href="/StickerProcess/assets/main-def5678.css">
+    <script src="ffmpeg-engine.js"></script>
+  `;
+  const refs = extractReferencedAssets(html, "https://app.test/StickerProcess/");
+  assert.deepEqual(refs, [
+    "https://app.test/StickerProcess/assets/StickerProcess-abc1234.wasm",
+    "https://app.test/StickerProcess/assets/StickerProcess-abc1234.js",
+    "https://app.test/StickerProcess/assets/main-def5678.css",
+  ]);
 });
 
 test("isCacheableResponse rejects errors, opaque, and HTML SPA fallback for non-nav assets", () => {
