@@ -35,15 +35,10 @@ jobs:
           restore-keys: |
             desktop-${{ runner.os }}-
 
-      # 与 deploy-web.yml 同一防线：Release 资产可变，钉 sha256 再解压。
+      # 版本与全平台 SHA-256 唯一出处见 scripts/install-dx.sh。
       - name: Install dx CLI
         shell: bash
-        run: |
-          curl -sSL -o dx.zip \
-            https://github.com/dioxuslabs/dioxus/releases/download/v0.7.10/dx-x86_64-pc-windows-msvc.zip
-          echo "45eb4f87b7f86fdba8508ee7e0ef1f9e13cf8f2ffcc6a2d5858d0e8ea7dd1531  dx.zip" | sha256sum -c -
-          unzip -o dx.zip -d "$CARGO_HOME/bin"
-          dx --version
+        run: bash scripts/install-dx.sh
 
       # 预构建静态 ffmpeg：由 ffmpeg-static-win 仓库的 CI 构建并发布（tag + sha256
       # 钉在 scripts/fetch-ffmpeg-static.sh，唯一出处）。
@@ -128,18 +123,9 @@ jobs:
           restore-keys: |
             desktop-${{ runner.os }}-
 
-      - name: Cache dx CLI
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: ~/.cargo/bin/dx
-          key: dx-cli-${{ runner.os }}-${{ runner.arch }}-0.7.10
-
+      # 直接下载官方预编译 arm64 二进制并验 SHA-256（~2s，取代原先 ~11m 的 cargo install）。
       - name: Install dx CLI
-        run: |
-          if [ ! -x "$HOME/.cargo/bin/dx" ]; then
-            cargo install dioxus-cli --version 0.7.10 --locked
-          fi
-          dx --version | grep -F "dioxus 0.7.10"
+        run: bash scripts/install-dx.sh
 
       - name: Test
         run: cargo test --locked --release
