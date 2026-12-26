@@ -6,10 +6,45 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # 5 秒前置门禁：tag 触发时校验 Cargo.toml 版本 == tag（去掉前缀 v），
+  # 避免跑完 Windows/macOS 构建才发现 NSIS/DMG 与便携版版本号分裂。
+  verify-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify Cargo.toml version matches tag
+        id: ver
+        run: |
+          pkg_ver="$(python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          try:
+              import tomllib
+              print(tomllib.loads(text)["package"]["version"])
+          except ModuleNotFoundError:
+              m = re.search(r'^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"', text, re.M)
+              assert m, "package.version not found in Cargo.toml"
+              print(m.group(1))
+          PY
+          )"
+          echo "Cargo.toml version: $pkg_ver"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_ver="${GITHUB_REF_NAME#v}"
+            if [ "$pkg_ver" != "$tag_ver" ]; then
+              echo "Version mismatch: tag is v$tag_ver but Cargo.toml is $pkg_ver" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$pkg_ver" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: verify-version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -27,16 +62,26 @@ jobs:
         shell: bash
         run: bash scripts/install-dx.sh
 
+      # 与 ci.yml 共享同一缓存键：日常 CI 预热后发版可直接命中零下载。
+      - name: Cache ffmpeg static libs
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ffmpeg-dist
+          key: ffmpeg-static-win-${{ hashFiles('scripts/fetch-ffmpeg-static.sh') }}
+
       # 预构建静态 ffmpeg：由 ffmpeg-static-win 仓库的 CI 构建并发布（tag + sha256
       # 钉在 scripts/fetch-ffmpeg-static.sh，唯一出处）。
       - name: Fetch prebuilt ffmpeg static libs
         shell: bash
         run: |
-          bash scripts/fetch-ffmpeg-static.sh
+          if [ ! -f ffmpeg-dist/lib/avcodec.lib ]; then
+            bash scripts/fetch-ffmpeg-static.sh
+          fi
           echo "FFMPEG_DIR=$GITHUB_WORKSPACE/ffmpeg-dist" >> "$GITHUB_ENV"
 
+      # 使用默认 debug profile 跑单测（启用 debug_assertions，避免多编一遍 lto=fat）。
       - name: Test
-        run: cargo test --locked --release
+        run: cargo test --locked
 
       # 两个安装包变体：Dioxus.toml 的 webview_install_mode 无命令行覆盖，
       # 只能 sed 改 TOML 换装两次。产物必须 cp 到 dist/ —— 第二次 dx bundle
@@ -61,15 +106,32 @@ jobs:
           b=$(basename "$f")
           cp "$f" "dist/${b%-setup.exe}-setup-no-webview.exe"
 
-      # 便携版：静态构建 exe 零 DLL 依赖（FFMPEG_DIR 树只链 .lib），解压即跑。
-      # 显式 cargo build --release 保证 target/release/ 产物存在（不赌 dx bundle
-      # 的内部输出路径；缓存热时该步近乎秒过）。
-      - name: Build portable exe
+      # 便携版：直接复用 dx bundle (desktop-release profile) 已构建并剥离符号的
+      # 静态 StickerProcess.exe（含应用图标，零 DLL 依赖），避免再做一次 ~3 分钟的
+      # cargo build --release 全量 LTO 链接。
+      - name: Package portable exe
         shell: bash
         run: |
-          cargo build --locked --release
-          v=${GITHUB_REF_NAME#v}
-          cp target/release/StickerProcess.exe "dist/StickerProcess_${v}_x64-portable.exe"
+          exe=""
+          for candidate in \
+            target/dx/StickerProcess/bundle/windows/StickerProcess.exe \
+            target/dx/StickerProcess/release/windows/app/StickerProcess.exe; do
+            if [ -f "$candidate" ]; then
+              exe="$candidate"
+              break
+            fi
+          done
+          if [ -z "$exe" ]; then
+            exe="$(find target/dx/StickerProcess -maxdepth 4 -type f -name 'StickerProcess.exe' | head -n 1)"
+          fi
+          if [ -z "$exe" ] || [ ! -s "$exe" ]; then
+            echo "missing dx-bundled StickerProcess.exe under target/dx/StickerProcess" >&2
+            find target/dx/StickerProcess -maxdepth 4 >&2 || true
+            exit 1
+          fi
+          v="${{ needs.verify-version.outputs.version }}"
+          cp "$exe" "dist/StickerProcess_${v}_x64-portable.exe"
+          ls -lh "dist/StickerProcess_${v}_x64-portable.exe"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -79,6 +141,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    needs: verify-version
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -86,9 +149,17 @@ jobs:
       - name: Install Rust toolchain (macOS)
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
 
+      - name: Cache ffmpeg static libs
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ffmpeg-dist
+          key: ffmpeg-static-mac-${{ hashFiles('scripts/fetch-ffmpeg-static-mac.sh') }}
+
       - name: Fetch prebuilt ffmpeg static libs
         run: |
-          bash scripts/fetch-ffmpeg-static-mac.sh
+          if [ ! -f ffmpeg-dist/lib/libavcodec.a ]; then
+            bash scripts/fetch-ffmpeg-static-mac.sh
+          fi
           echo "FFMPEG_DIR=$GITHUB_WORKSPACE/ffmpeg-dist" >> "$GITHUB_ENV"
           echo "FFMPEG_STATIC=1" >> "$GITHUB_ENV"
 
@@ -102,7 +173,7 @@ jobs:
         run: bash scripts/install-dx.sh
 
       - name: Test
-        run: cargo test --locked --release
+        run: cargo test --locked
 
       - name: Bundle macOS app & dmg
         run: |
@@ -130,6 +201,8 @@ jobs:
     needs: [build, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -137,10 +210,15 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: List release artifacts
-        run: ls -la dist
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd dist && sha256sum -- * > ../SHA256SUMS.txt)
+          mv SHA256SUMS.txt dist/SHA256SUMS.txt
+          ls -la dist
+          cat dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8 # v2.3.2
         with:
+          generate_release_notes: true
           files: dist/*
