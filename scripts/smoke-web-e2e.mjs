@@ -30,19 +30,27 @@ function parseArgs(argv) {
   let artifact = "web-dist";
   let basePath = "/StickerProcess/";
   let requireFfmpegCore = false;
+  let artifactDir = process.env.E2E_ARTIFACT_DIR || "";
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--base-path") {
       basePath = argv[++i] || "/";
     } else if (a === "--require-ffmpeg-core") {
       requireFfmpegCore = true;
+    } else if (a === "--artifact-dir") {
+      artifactDir = argv[++i] || "";
     } else if (!a.startsWith("--")) {
       artifact = a;
     }
   }
   if (!basePath.startsWith("/")) basePath = "/" + basePath;
   if (!basePath.endsWith("/")) basePath += "/";
-  return { artifact: path.resolve(artifact), basePath, requireFfmpegCore };
+  return {
+    artifact: path.resolve(artifact),
+    basePath,
+    requireFfmpegCore,
+    artifactDir: artifactDir ? path.resolve(artifactDir) : "",
+  };
 }
 
 function findChrome() {
@@ -357,7 +365,7 @@ async function launchChrome(chromeBin, profileDir) {
 }
 
 async function main() {
-  const { artifact, basePath, requireFfmpegCore } = parseArgs(process.argv.slice(2));
+  const { artifact, basePath, requireFfmpegCore, artifactDir } = parseArgs(process.argv.slice(2));
   assert.ok(fs.existsSync(path.join(artifact, "index.html")), `missing ${artifact}/index.html`);
 
   const hasFfmpegCore = fs.existsSync(path.join(artifact, "ffmpeg-core-st.wasm"));
@@ -379,14 +387,14 @@ async function main() {
   const chromeBin = findChrome();
   let chromeProc = null;
   let cdp = null;
+  const pageErrors = [];
+  const consoleErrors = [];
 
   try {
     const launched = await launchChrome(chromeBin, profileDir);
     chromeProc = launched.proc;
     cdp = launched.cdp;
 
-    const pageErrors = [];
-    const consoleErrors = [];
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("DOM.enable");
@@ -414,13 +422,25 @@ async function main() {
     console.log(`[e2e] opening ${url} (ffmpeg-core=${hasFfmpegCore})`);
     await cdp.send("Page.navigate", { url });
 
-    // 1. App mounted cleanly
+    // 1. App mounted cleanly + PWA assets (manifest.webmanifest & sw.js) reachable
     await cdp.waitFor(
       "Dioxus app mount",
       `Boolean(document.querySelector('.app') && document.body.innerText.includes('Drop files here'))`,
       20000
     );
-    console.log("[e2e] 1/7 app mounted");
+    const pwaCheck = await cdp.eval(`(async () => {
+      const mRes = await fetch('manifest.webmanifest');
+      const mJson = mRes.ok ? await mRes.json() : null;
+      const swRes = await fetch('sw.js');
+      const swCt = (swRes.headers.get('content-type') || '').toLowerCase();
+      return {
+        manifestOk: mRes.ok && mJson?.short_name === 'StickerProcess',
+        swOk: swRes.ok && swCt.includes('javascript'),
+      };
+    })()`);
+    assert.ok(pwaCheck?.manifestOk, `manifest.webmanifest invalid or unreachable: ${JSON.stringify(pwaCheck)}`);
+    assert.ok(pwaCheck?.swOk, `sw.js unreachable or wrong content-type: ${JSON.stringify(pwaCheck)}`);
+    console.log("[e2e] 1/7 app mounted & PWA assets verified");
 
     // 2. Compatibility Report: verify asset reachability
     await cdp.eval(`document.getElementById('more-btn').click()`);
@@ -575,6 +595,30 @@ async function main() {
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${JSON.stringify(pageErrors)}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${JSON.stringify(consoleErrors)}`);
     console.log("[e2e] ALL CHECKS PASSED");
+  } catch (err) {
+    if (artifactDir && cdp) {
+      try {
+        fs.mkdirSync(artifactDir, { recursive: true });
+        const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+        if (shot?.data) {
+          fs.writeFileSync(path.join(artifactDir, "failure-screenshot.png"), Buffer.from(shot.data, "base64"));
+        }
+        const diag = await cdp.eval(`({
+          url: location.href,
+          title: document.title,
+          lang: document.documentElement.lang,
+          bodyText: (document.body?.innerText || '').slice(0, 4000),
+        })`).catch(() => null);
+        fs.writeFileSync(
+          path.join(artifactDir, "failure-debug.json"),
+          JSON.stringify({ error: String(err?.stack || err), pageErrors, consoleErrors, page: diag }, null, 2)
+        );
+        console.error(`[e2e] saved failure diagnostics to ${artifactDir}`);
+      } catch (diagErr) {
+        console.error("[e2e] failed to capture diagnostics:", diagErr);
+      }
+    }
+    throw err;
   } finally {
     cdp?.close();
     if (chromeProc && chromeProc.exitCode === null) {

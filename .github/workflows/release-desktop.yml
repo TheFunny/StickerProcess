@@ -133,6 +133,43 @@ jobs:
           cp "$exe" "dist/StickerProcess_${v}_x64-portable.exe"
           ls -lh "dist/StickerProcess_${v}_x64-portable.exe"
 
+      # 镜像 macOS 的 otool -L 门禁：确保静态构建的 Windows exe 仅依赖系统 DLL
+      # （api-ms-win-*/ext-ms-win-* 或 System32 下自带库），无泄露的 ffmpeg/vpx/WebView2Loader DLL。
+      - name: Verify zero non-system DLL dependencies
+        shell: bash
+        run: |
+          v="${{ needs.verify-version.outputs.version }}"
+          exe="dist/StickerProcess_${v}_x64-portable.exe"
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs_root="$("$vswhere" -latest -property installationPath | tr -d '\r')"
+          vs_posix="$(cygpath -u "$vs_root")"
+          dumpbin="$(ls -d "$vs_posix"/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe | sort -V | tail -n 1)"
+          test -x "$dumpbin" || { echo "dumpbin.exe not found" >&2; exit 1; }
+          out="$(MSYS_NO_PATHCONV=1 "$dumpbin" /nologo /dependents "$exe" | tr -d '\r')"
+          echo "$out"
+          dlls="$(echo "$out" | awk '/Image has the following (delay load )?dependencies:/{flag=1; next} /^  Summary/{flag=0} flag && /\.(dll|DLL|drv|DRV)$/{print $1}')"
+          test -n "$dlls" || { echo "failed to parse DLL dependencies from dumpbin output" >&2; exit 1; }
+          bad=""
+          while IFS= read -r dll; do
+            [ -z "$dll" ] && continue
+            lower="$(echo "$dll" | tr '[:upper:]' '[:lower:]')"
+            case "$lower" in
+              api-ms-win-*.dll | ext-ms-win-*.dll) continue ;;
+              avcodec*.dll | avformat*.dll | avutil*.dll | swscale*.dll | swresample*.dll | avfilter*.dll | avdevice*.dll | *vpx*.dll | webview2loader*.dll | vcruntime140d*.dll | ucrtbased*.dll)
+                bad+="$dll (forbidden)\n"
+                continue
+                ;;
+            esac
+            if [ ! -f "/c/Windows/System32/$dll" ]; then
+              bad+="$dll (not in System32)\n"
+            fi
+          done <<< "$dlls"
+          if [ -n "$bad" ]; then
+            echo "Unexpected non-system DLL dependency:" >&2
+            printf "%b" "$bad" >&2
+            exit 1
+          fi
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

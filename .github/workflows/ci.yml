@@ -239,7 +239,18 @@ jobs:
         run: bash scripts/assemble-web.sh web-dist --inject-meta
 
       - name: Run headless Chrome E2E smoke test
+        env:
+          E2E_ARTIFACT_DIR: e2e-artifacts
         run: bash scripts/smoke-web.sh web-dist
+
+      - name: Upload E2E failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-failure-diagnostics
+          path: e2e-artifacts
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload web artifact for Pages deploy
         if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
