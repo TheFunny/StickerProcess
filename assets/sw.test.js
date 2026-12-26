@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
 
 const {
@@ -11,6 +13,16 @@ const {
 
 test("CACHE_NAME ties to ffmpeg-core-st tag and SHELL_ASSETS omits 29.5MB wasm core", () => {
   assert.match(CACHE_NAME, /^stp-v\d+-st-core-v\d+$/);
+  const fetchScript = fs.readFileSync(
+    path.join(__dirname, "..", "scripts", "fetch-ffmpeg-core.sh"),
+    "utf8"
+  );
+  const tagMatch = fetchScript.match(/^TAG="([^"]+)"/m);
+  assert.ok(tagMatch, "scripts/fetch-ffmpeg-core.sh must define TAG=\"...\"");
+  assert.ok(
+    CACHE_NAME.endsWith(`-${tagMatch[1]}`),
+    `sw.js CACHE_NAME (${CACHE_NAME}) must end with -${tagMatch[1]} from scripts/fetch-ffmpeg-core.sh`
+  );
   assert.ok(SHELL_ASSETS.includes("./"));
   assert.ok(SHELL_ASSETS.includes("manifest.webmanifest"));
   assert.ok(!SHELL_ASSETS.some((p) => p.includes("ffmpeg-core-st")));
