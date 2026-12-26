@@ -11,7 +11,7 @@
 use dioxus::desktop::{Config, wry};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use wry::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
@@ -77,13 +77,29 @@ fn global_allowlist() -> &'static AllowList {
     ALLOWED_PATHS.get_or_init(AllowList::new)
 }
 
-/// 用当前队列中全部任务的输入与输出路径替换 `preview://` 访问白名单。
+const MAX_THUMB_CACHE: usize = 256;
+const THUMB_DIM: u32 = 64;
+
+fn thumb_cache() -> &'static RwLock<HashMap<PathBuf, Vec<u8>>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, Vec<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 用当前队列中全部任务的输入与输出路径替换 `preview://` 访问白名单，并同步回收已离队缩略图缓存。
 pub fn sync_allowed<I, P>(paths: I)
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    global_allowlist().sync(paths);
+    let allowed: HashSet<PathBuf> = paths
+        .into_iter()
+        .filter(|p| !p.as_ref().as_os_str().is_empty())
+        .map(|p| normalize_path(p.as_ref()))
+        .collect();
+    if let Ok(mut cache) = thumb_cache().write() {
+        cache.retain(|k, _| allowed.contains(k));
+    }
+    global_allowlist().sync(allowed);
 }
 
 /// 为本地文件构造预览 URL。
@@ -93,6 +109,20 @@ pub fn media_url(path: &Path) -> String {
         URL_PREFIX,
         percent_encode(&path.to_string_lossy())
     )
+}
+
+/// 为任务行构造缩略图 URL：图片/动图直连 `media_url`（由浏览器 `<img>` 懒加载），
+/// 视频容器（mp4/webm）走 `&thumb=1` 服务端首帧 PNG 缩略图，避免列表里挂几十个 `<video>`。
+pub fn thumb_url(path: &Path) -> String {
+    let is_video_container = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("webm"));
+    if is_video_container {
+        format!("{}&thumb=1", media_url(path))
+    } else {
+        media_url(path)
+    }
 }
 
 /// 注册到 `Config`；读盘放在 tokio 阻塞线程，避免卡 UI。
@@ -126,6 +156,28 @@ fn handle_with(
     let Some(mime) = mime_for(&path) else {
         return not_found();
     };
+    if query_param(request.uri().query(), "thumb").as_deref() == Some("1") {
+        let key = normalize_path(&path);
+        if let Some(cached) = thumb_cache()
+            .read()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+        {
+            return full("image/png", cached);
+        }
+        return match crate::transcoder::render_video_thumbnail(&path, THUMB_DIM) {
+            Ok(png) => {
+                if let Ok(mut cache) = thumb_cache().write() {
+                    if cache.len() >= MAX_THUMB_CACHE {
+                        cache.clear();
+                    }
+                    cache.insert(key, png.clone());
+                }
+                full("image/png", png)
+            }
+            Err(_) => not_found(),
+        };
+    }
     let Ok(meta) = std::fs::metadata(&path) else {
         return not_found();
     };
@@ -503,5 +555,38 @@ mod tests {
             percent_decode(url_cn.rsplit("?p=").next().unwrap()),
             r"D:\目 录\a.png"
         );
+    }
+
+    #[test]
+    fn thumb_url_and_video_thumbnail_route() {
+        assert!(!thumb_url(Path::new("a.png")).contains("thumb=1"));
+        assert!(!thumb_url(Path::new("a.gif")).contains("thumb=1"));
+        assert!(thumb_url(Path::new("a.mp4")).ends_with("&thumb=1"));
+        assert!(thumb_url(Path::new("a.webm")).ends_with("&thumb=1"));
+
+        let input = crate::test_support::TempPath::file("thumb_in", "mp4");
+        let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\nFRAME\n".to_vec();
+        y4m.extend_from_slice(&vec![0x80u8; 32 * 32 * 3 / 2]);
+        std::fs::write(&input, &y4m).unwrap();
+
+        let allow = AllowList::new();
+        let blocked_req = HttpRequest::builder()
+            .uri(thumb_url(input.path()))
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_with(blocked_req, &allow).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        allow.insert(input.path());
+        let ok_req = HttpRequest::builder()
+            .uri(thumb_url(input.path()))
+            .body(Vec::new())
+            .unwrap();
+        let resp = handle_with(ok_req, &allow);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[CONTENT_TYPE], "image/png");
+        assert_eq!(&resp.body()[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

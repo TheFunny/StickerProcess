@@ -307,13 +307,15 @@ pub async fn webcodecs_supported() -> bool {
 pub(crate) struct NativeProbe {
     pub duration: f64,
     pub apng: bool,
+    pub thumb: Option<String>,
 }
-/// 探测时长（秒）与 APNG 标志；注入失败/异常 → 全零：MP4/GIF 保持
+/// 探测时长（秒）、APNG 标志与轻量缩略图 data URL；注入失败/异常 → 全零：MP4/GIF 保持
 /// InvalidDuration Alert，png 按静态图片继续（语义与扩展名判定一致）。
 pub(crate) async fn native_probe(name: &str, data: &[u8]) -> NativeProbe {
     let unknown = || NativeProbe {
         duration: 0.0,
         apng: false,
+        thumb: None,
     };
     if ensure_webcodecs_glue().await.is_err() {
         return unknown();
@@ -327,6 +329,9 @@ pub(crate) async fn native_probe(name: &str, data: &[u8]) -> NativeProbe {
     NativeProbe {
         duration: js_prop(&v, "duration").and_then(|d| d.as_f64()).unwrap_or(0.0),
         apng: js_bool(&v, "apng"),
+        thumb: js_prop(&v, "thumb")
+            .and_then(|s| s.as_string())
+            .filter(|s| !s.is_empty()),
     }
 }
 

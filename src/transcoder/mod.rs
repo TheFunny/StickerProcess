@@ -23,6 +23,8 @@ pub use command::{
     DEFAULT_VIDEO_MAX_SIZE_KB,
 };
 pub use error::TranscodeError;
+#[cfg(feature = "desktop")]
+pub use inprocess::render_video_thumbnail;
 
 /// 产物文件名里输入名主干的最大 UTF-8 字节数（防多字节 Emoji 文件名超过 255 字节段上限）。
 const MAX_NAME_STEM_BYTES: usize = 64;

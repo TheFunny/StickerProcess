@@ -379,3 +379,46 @@ test("image transcode falls back to createImageBitmap and HTMLCanvasElement when
     global.document = prevDoc;
   }
 });
+
+test("native probe attaches 64x64 thumbnail data URL when canvas is available", async () => {
+  const prevDecoder = global.ImageDecoder;
+  const prevBitmap = global.createImageBitmap;
+  const prevDoc = global.document;
+  global.ImageDecoder = undefined;
+  let thumbSize = null;
+  global.createImageBitmap = async () => ({
+    width: 200,
+    height: 100,
+    close() {},
+  });
+  global.document = {
+    createElement(tag) {
+      assert.equal(tag, "canvas");
+      const el = {
+        width: 0,
+        height: 0,
+        getContext() {
+          thumbSize = { w: el.width, h: el.height };
+          return { drawImage() {} };
+        },
+        toDataURL() {
+          return "data:image/png;base64,AAAA";
+        },
+      };
+      return el;
+    },
+  };
+  global.window = global;
+  try {
+    (0, eval)(source);
+    const res = await global.stickerNativeProbe("pic.jpg", new Uint8Array([1, 2, 3]));
+    assert.deepEqual(thumbSize, { w: 64, h: 32 });
+    assert.equal(res.thumb, "data:image/png;base64,AAAA");
+    assert.equal(res.duration, 0);
+    assert.equal(res.apng, false);
+  } finally {
+    global.ImageDecoder = prevDecoder;
+    global.createImageBitmap = prevBitmap;
+    global.document = prevDoc;
+  }
+});

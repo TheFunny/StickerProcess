@@ -347,6 +347,7 @@ impl UiState {
                     }
                 };
                 let probe = crate::transcoder::web::native_probe(&name, &data).await;
+                let thumb = probe.thumb;
                 let result = (|| {
                     let Ok(mut t) = task_arc.lock() else {
                         return Err("transcoder lock poisoned".to_string());
@@ -360,6 +361,9 @@ impl UiState {
                     }
                     t.media_file.probe()
                 })();
+                if let Some(url) = thumb {
+                    ctx.touch_entry_by_id(entry.id, |e| e.thumb_url = Some(url));
+                }
                 Self::write_back_probe(&mut ctx, &entry, result.map(|()| None));
             }
         });

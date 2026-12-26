@@ -41,6 +41,9 @@ pub struct TaskMirror {
     pub elapsed_ms: Option<u64>,
     /// 最近一次失败的错误详情（悬停工具提示展示）。
     pub error: Option<String>,
+    /// 网页端轻量缩略图 data URL（64×64 PNG，探测阶段回填；桌面端直接走 `preview://` 协议）。
+    #[cfg(target_arch = "wasm32")]
+    pub thumb_url: Option<String>,
 }
 
 /// 队列中的一个任务：稳定行 id + 共享 Transcoder（逻辑层）+ 显示镜像（渲染层）。
@@ -79,6 +82,8 @@ impl TaskEntry {
                 factor: None,
                 elapsed_ms: None,
                 error: None,
+                #[cfg(target_arch = "wasm32")]
+                thumb_url: None,
             },
         }
     }

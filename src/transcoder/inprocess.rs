@@ -669,6 +669,95 @@ impl Transcoder {
     }
 }
 
+/// 解码输入文件首帧并缩放到 `max_dim×max_dim` 内，返回轻量 RGBA PNG 字节（供桌面任务行缩略图使用）。
+pub fn render_video_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>, TranscodeError> {
+    LazyLock::force(&LIBAV_INIT);
+    let dim = max_dim.clamp(16, 256);
+    let mut input = open_video_input(path, None, false, 1)?;
+    let mut iframe = VideoFrame::empty();
+    let mut oframe = VideoFrame::empty();
+    let stream_index = input.stream_index;
+    let mut got = false;
+
+    for res in input.ictx.packets() {
+        let (stream, ipacket) = res.map_err(|e| TranscodeError::Decoder(e.to_string()))?;
+        if stream.index() != stream_index {
+            continue;
+        }
+        input
+            .decoder
+            .send_packet(&ipacket)
+            .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
+        match input.decoder.receive_frame(&mut iframe) {
+            Ok(()) => {
+                got = true;
+                break;
+            }
+            Err(ffmpeg::Error::Eof) => break,
+            Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
+            Err(e) => return Err(TranscodeError::Decoder(e.to_string())),
+        }
+    }
+    if !got {
+        input
+            .decoder
+            .send_eof()
+            .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
+        if input.decoder.receive_frame(&mut iframe).is_ok() {
+            got = true;
+        }
+    }
+    if !got {
+        return Err(TranscodeError::Decoder("no frame decoded".into()));
+    }
+
+    let mut filter = build_filter_for_frame(&iframe, &input, dim, dim, 0.0, Pixel::RGBA)?;
+    push_frame(&mut filter.graph, &iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+    push_flush(&mut filter.graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
+
+    let mut out_frame = None;
+    loop {
+        match sink_frame(&mut filter.graph, &mut oframe) {
+            Ok(()) => out_frame = Some(oframe.clone()),
+            Err(ffmpeg::Error::Eof) => break,
+            Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
+            Err(e) => return Err(TranscodeError::Filter(e.to_string())),
+        }
+    }
+    let out_frame = out_frame.ok_or(TranscodeError::Filter("no filtered frame".into()))?;
+    let out_frame = if filter.orient.is_identity() {
+        out_frame
+    } else {
+        transform_video_frame(&out_frame, filter.orient)
+    };
+
+    let w = out_frame.width();
+    let h = out_frame.height();
+    let stride = out_frame.stride(0);
+    let data = out_frame.data(0);
+    let row_bytes = (w as usize) * 4;
+    let mut packed = Vec::with_capacity(row_bytes * (h as usize));
+    for y in 0..h as usize {
+        let start = y * stride;
+        packed.extend_from_slice(&data[start..start + row_bytes]);
+    }
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
+        writer
+            .write_image_data(&packed)
+            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
+    }
+    Ok(png_bytes)
+}
+
 /// 共享 pix_fmt 字符串 → libav 像素格式枚举。`VideoType::pix_fmt` 返回字符串是
 /// 因为 CLI 与浏览器 glue 都按名字要格式；这里把它翻译回 libav 的类型。
 fn pixel_of(pix_fmt: &str) -> Pixel {

@@ -139,6 +139,12 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
         None => entry.mirror.input_path.clone(),
     };
     let (file_name, parent_dir) = split_display_path(&entry.mirror.input_path);
+    #[cfg(not(target_arch = "wasm32"))]
+    let thumb_url: Option<String> = Some(crate::preview::thumb_url(std::path::Path::new(
+        &entry.mirror.input_path,
+    )));
+    #[cfg(target_arch = "wasm32")]
+    let thumb_url: Option<String> = entry.mirror.thumb_url.clone();
     #[cfg(target_arch = "wasm32")]
     let out_icon = rsx! { crate::components::icon::IconDownload {} };
     #[cfg(not(target_arch = "wasm32"))]
@@ -166,6 +172,17 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
             },
             div { class: "row-main",
                 span { class: "{status_class}", "{entry.mirror.status.label()}" }
+                span { class: "row-thumb", "aria-hidden": "true",
+                    if let Some(src) = thumb_url.as_deref() {
+                        img {
+                            class: "row-thumb-img",
+                            src: "{src}",
+                            alt: "",
+                            loading: "lazy",
+                            decoding: "async",
+                        }
+                    }
+                }
                 span { class: "type-tag", if entry.mirror.is_video { "VID" } else { "IMG" } }
                 button {
                     id: "task-row-{entry.id}",

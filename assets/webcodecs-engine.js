@@ -58,18 +58,6 @@
     ]).finally(() => clearTimeout(timer));
   };
 
-  // 逐帧解码累加时长（μs→s）；image.duration 缺失按 100ms（GIF/APNG 同款）。
-  const sumFrameDurations = async (d) => {
-    const n = d.tracks.selectedTrack.frameCount;
-    let total = 0;
-    for (let i = 0; i < n; i++) {
-      const { image } = await d.decode({ frameIndex: i });
-      total += (image.duration ?? 100000) / 1e6;
-      image.close();
-    }
-    return total;
-  };
-
   // ---- 纯 JS 二进制头解析兜底（无 ImageDecoder 的 Safari / 旧浏览器）----
   const toBytes = (data) => (data instanceof Uint8Array ? data : new Uint8Array(data));
 
@@ -163,43 +151,122 @@
     return { duration, apng: true };
   }
 
+  // 生成 64×64 轻量 PNG 缩略图 data URL（用于任务行预览，失败静默返回 "" 不影响探测）。
+  function makeThumbDataUrl(source, sw, sh) {
+    if (!source || !sw || !sh || typeof document === "undefined" || typeof document.createElement !== "function") {
+      return "";
+    }
+    try {
+      const dims = fitDims(sw, sh, 64, 64, false);
+      const c = document.createElement("canvas");
+      if (!c || typeof c.getContext !== "function" || typeof c.toDataURL !== "function") {
+        return "";
+      }
+      c.width = dims.width;
+      c.height = dims.height;
+      const ctx = c.getContext("2d");
+      if (!ctx || typeof ctx.drawImage !== "function") return "";
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(source, 0, 0, dims.width, dims.height);
+      return c.toDataURL("image/png");
+    } catch {
+      return "";
+    }
+  }
+
+  async function tryImageThumb(data, mime) {
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return "";
+    }
+    try {
+      const decoded = await decodeFirstImageFrame(data, mime);
+      try {
+        return makeThumbDataUrl(decoded.source, decoded.width, decoded.height);
+      } finally {
+        decoded.release();
+      }
+    } catch {
+      return "";
+    }
+  }
+
   // ---- 统一原生探测（GIF/APNG/MP4/图片）：不加载任何引擎、不依赖 VideoEncoder ----
-  // 返回 { duration: 秒, apng: bool }。0/false 表示未知/否。
+  // 返回 { duration: 秒, apng: bool, thumb?: dataURL }。0/false 表示未知/否。
   // 优先用 ImageDecoder；Safari 等缺 ImageDecoder 的浏览器自动退回纯 JS 块解析。
   window.stickerNativeProbe = async (name, data) => {
     try {
       const ext = extOf(name);
       if (ext === "gif") {
+        let duration = 0;
+        let thumb = "";
         if (typeof ImageDecoder !== "undefined") {
           const d = new ImageDecoder({ data, type: "image/gif" });
           try {
             await d.tracks.ready;
-            return { duration: await sumFrameDurations(d), apng: false };
+            const n = d.tracks.selectedTrack.frameCount;
+            for (let i = 0; i < n; i++) {
+              const { image } = await d.decode({ frameIndex: i });
+              if (i === 0) {
+                thumb = makeThumbDataUrl(image, image.displayWidth, image.displayHeight);
+              }
+              duration += (image.duration ?? 100000) / 1e6;
+              image.close();
+            }
           } finally {
             d.close?.();
           }
+        } else {
+          duration = probeGifDurationBytes(data);
+          thumb = await tryImageThumb(data, "image/gif");
         }
-        return { duration: probeGifDurationBytes(data), apng: false };
+        return thumb ? { duration, apng: false, thumb } : { duration, apng: false };
       }
       if (ext === "png" || ext === "apng") {
+        let duration = 0;
+        let apng = false;
+        let thumb = "";
         if (typeof ImageDecoder !== "undefined") {
           const d = new ImageDecoder({ data, type: "image/png" });
           try {
             await d.tracks.ready;
             // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
-            if (d.tracks.selectedTrack.frameCount <= 1) return { duration: 0, apng: false };
-            return { duration: await sumFrameDurations(d), apng: true };
+            if (d.tracks.selectedTrack.frameCount > 1) {
+              apng = true;
+              const n = d.tracks.selectedTrack.frameCount;
+              for (let i = 0; i < n; i++) {
+                const { image } = await d.decode({ frameIndex: i });
+                if (i === 0) {
+                  thumb = makeThumbDataUrl(image, image.displayWidth, image.displayHeight);
+                }
+                duration += (image.duration ?? 100000) / 1e6;
+                image.close();
+              }
+            }
           } finally {
             d.close?.();
           }
+        } else {
+          const parsed = probePngApngBytes(data);
+          duration = parsed.duration;
+          apng = parsed.apng;
         }
-        return probePngApngBytes(data);
+        if (!thumb && !apng) {
+          thumb = await tryImageThumb(data, "image/png");
+        }
+        return thumb ? { duration, apng, thumb } : { duration, apng };
+      }
+      if (ext === "jpg" || ext === "jpeg" || ext === "webp") {
+        const thumb = await tryImageThumb(data, MIME_BY_EXT[ext] || "image/png");
+        return thumb ? { duration: 0, apng: false, thumb } : { duration: 0, apng: false };
       }
       if (ext === "mp4" || ext === "webm") {
         const url = URL.createObjectURL(new Blob([data], { type: ext === "webm" ? "video/webm" : "video/mp4" }));
         try {
           const v = document.createElement("video");
-          v.preload = "metadata";
+          v.preload = "auto";
+          v.muted = true;
+          v.playsInline = true;
           v.src = url;
           await withTimeout(
             new Promise((res, rej) => {
@@ -224,7 +291,22 @@
           const dur = isFinite(v.duration) && v.duration > 0
             ? v.duration
             : (isFinite(v.currentTime) && v.currentTime > 0 ? v.currentTime : 0);
-          return { duration: dur, apng: false };
+          let thumb = "";
+          if (v.videoWidth > 0 && v.videoHeight > 0) {
+            if ((v.readyState ?? 0) < 2 && typeof v.addEventListener === "function") {
+              await withTimeout(
+                new Promise((res) => {
+                  v.addEventListener("loadeddata", res, { once: true });
+                }),
+                1500,
+                "thumb timeout"
+              ).catch(() => {});
+            }
+            if ((v.readyState ?? 0) >= 2) {
+              thumb = makeThumbDataUrl(v, v.videoWidth, v.videoHeight);
+            }
+          }
+          return thumb ? { duration: dur, apng: false, thumb } : { duration: dur, apng: false };
         } finally {
           URL.revokeObjectURL(url);
         }
