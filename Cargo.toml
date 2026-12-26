@@ -11,6 +11,8 @@ log = "0.4.34"
 tokio = { version = "1.53", features = ["rt", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+# 静态图超限兜底（调色板量化编码 Indexed PNG）；纯 Rust，桌面与 wasm32 共用
+png = "0.18"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # 设置持久化用 JSON（localStorage）——桌面用 toml

@@ -637,14 +637,25 @@ impl Transcoder {
         Ok(png)
     }
 
-    /// oxipng 内存优化（preset 4）→ 写盘。sidecar `run_image` 同样复用。
+    /// oxipng 无损优化（preset 4）→ 若仍超图片体积上限，自动调色板量化并再优化 → 写盘。
+    /// sidecar `run_image` 同样复用。
     pub(super) fn write_optimized_png(&mut self, raw: &[u8]) -> Result<(), TranscodeError> {
         let mut option = oxipng::Options::from_preset(4);
         option.strip = oxipng::StripChunks::Safe;
         option.optimize_alpha = true;
         let optimized = oxipng::optimize_from_memory(raw, &option)
             .map_err(|_| TranscodeError::ImagePipe("optimize failed"))?;
-        self.store_output(optimized)
+        let max_bytes = (self.image_max_size_kb as usize).saturating_mul(1024);
+        let final_png = if max_bytes > 0 && optimized.len() > max_bytes {
+            super::png_quant::shrink_png_to_limit(&optimized, max_bytes, |candidate| {
+                oxipng::optimize_from_memory(candidate, &option)
+                    .unwrap_or_else(|_| candidate.to_vec())
+            })
+            .unwrap_or(optimized)
+        } else {
+            optimized
+        };
+        self.store_output(final_png)
     }
 }
 

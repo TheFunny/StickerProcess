@@ -563,6 +563,7 @@ async fn run_single_task(
         }));
         let (video_limit, image_limit) = (settings.video_max_size(), settings.image_max_size());
         let video_max_size_kb = settings.video_max_size_kb;
+        let image_max_size_kb = settings.image_max_size_kb;
         let duration_factors = settings.duration_factors;
         let target_fps = settings.target_fps;
         let retry_shrink = settings.retry_shrink_factor;
@@ -573,6 +574,7 @@ async fn run_single_task(
         ctx.with_task(index, |t| {
             t.duration_factors = duration_factors;
             t.video_max_size_kb = video_max_size_kb;
+            t.image_max_size_kb = image_max_size_kb;
             t.target_fps = target_fps;
             t.duration_patch = duration_patch;
             let (w, h) = if matches!(t.media_file.r#type(), Some(MediaType::Video(_))) {

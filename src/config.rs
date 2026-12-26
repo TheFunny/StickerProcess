@@ -169,7 +169,7 @@ impl Default for Settings {
             output_dir: String::new(),
             max_retry: 3,
             video_max_size_kb: crate::transcoder::DEFAULT_VIDEO_MAX_SIZE_KB,
-            image_max_size_kb: 512,
+            image_max_size_kb: crate::transcoder::DEFAULT_IMAGE_MAX_SIZE_KB,
             video_width: default_resolution(),
             video_height: default_resolution(),
             image_width: default_resolution(),

@@ -126,14 +126,21 @@ impl Transcoder {
 
     // 码率链共享 command.rs::video_bitrate（三引擎唯一出处）
 
-    /// 阶段 2（锁内，同步）：视频走 webm 时长补丁（设置关掉则原样），
-    /// 图片（PNG）原样 → store_output（Bytes 源写内存）。
-    // ponytail: web 图片不跑 oxipng——libdeflate-sys 需 wasm C 工具链（clang）；
-    // 浏览器 convertToBlob 的 PNG 已合法且贴纸远小于 512KB 上限。web 图片若超限
-    // 再接 wasm 版 oxipng 或后端压缩。
+    /// 阶段 2（锁内，同步）：视频走 webm 时长补丁（设置关掉则原样）；
+    /// 图片优先保留浏览器无损 PNG，若超过 `image_max_size_kb` 则走纯 Rust
+    /// 调色板量化压小 → store_output（Bytes 源写内存）。
     pub fn finish_web_job(&mut self, out: Vec<u8>) -> Result<(), TranscodeError> {
         let out = match self.media_file.r#type() {
             Some(MediaType::Video(_)) if self.duration_patch => steps::patch_webm_bytes(out)?,
+            Some(MediaType::Image(_)) => {
+                let max_bytes = (self.image_max_size_kb as usize).saturating_mul(1024);
+                if max_bytes > 0 && out.len() > max_bytes {
+                    super::png_quant::shrink_png_to_limit(&out, max_bytes, |raw| raw.to_vec())
+                        .unwrap_or(out)
+                } else {
+                    out
+                }
+            }
             _ => out,
         };
         self.store_output(out)

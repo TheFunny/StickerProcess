@@ -12,12 +12,16 @@ mod error;
 mod inprocess;
 #[cfg(feature = "desktop")]
 mod orientation;
+mod png_quant;
 mod steps;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
-/// 时长→系数表、默认视频体积上限与默认分辨率的出厂值（config 与 Transcoder 共用一份，避免两处漂移）。
-pub use command::{DEFAULT_DURATION_FACTORS, DEFAULT_RESOLUTION, DEFAULT_VIDEO_MAX_SIZE_KB};
+/// 时长→系数表、默认体积上限与默认分辨率的出厂值（config 与 Transcoder 共用一份，避免两处漂移）。
+pub use command::{
+    DEFAULT_DURATION_FACTORS, DEFAULT_IMAGE_MAX_SIZE_KB, DEFAULT_RESOLUTION,
+    DEFAULT_VIDEO_MAX_SIZE_KB,
+};
 pub use error::TranscodeError;
 
 /// 产物文件名里输入名主干的最大 UTF-8 字节数（防多字节 Emoji 文件名超过 255 字节段上限）。
@@ -153,6 +157,8 @@ pub struct Transcoder {
     pub duration_factors: [f64; 6],
     /// 视频目标大小上限（KB），作为码率计算基准（来自设置，默认 256 KB）。
     pub video_max_size_kb: u32,
+    /// 图片目标大小上限（KB），无损 PNG 超限时触发自动量化压小（来自设置，默认 512 KB）。
+    pub image_max_size_kb: u32,
     /// 强制输出帧率（fps）；<=0 表示不强制。
     pub target_fps: f64,
     /// 目标分辨率宽（px）；0 表示不限宽（与 `target_height` 同为 0 时保持原分辨率）。
@@ -211,6 +217,7 @@ impl Transcoder {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             duration_factors: command::DEFAULT_DURATION_FACTORS,
             video_max_size_kb: command::DEFAULT_VIDEO_MAX_SIZE_KB,
+            image_max_size_kb: command::DEFAULT_IMAGE_MAX_SIZE_KB,
             target_fps: 0.0,
             target_width: command::DEFAULT_RESOLUTION,
             target_height: command::DEFAULT_RESOLUTION,

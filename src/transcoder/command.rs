@@ -12,6 +12,9 @@ use ffmpeg_sidecar::command::FfmpegCommand;
 /// 默认视频目标体积上限（KB），也是 Telegram 动态贴纸上限。
 pub const DEFAULT_VIDEO_MAX_SIZE_KB: u32 = 256;
 
+/// 默认静态图目标体积上限（KB），也是 Telegram 静态贴纸上限。
+pub const DEFAULT_IMAGE_MAX_SIZE_KB: u32 = 512;
+
 /// VP9 恒定质量模式的目标质量（越低质量越高、体积越大）。
 #[cfg(feature = "desktop")]
 pub(super) const VP9_CRF: u32 = 26;
