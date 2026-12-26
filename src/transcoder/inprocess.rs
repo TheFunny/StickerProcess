@@ -1055,6 +1055,79 @@ mod tests {
         assert_eq!(buf[(31 * 4) + 3], 255);
     }
 
+    #[test]
+    fn inprocess_video_respects_cancel_flag() {
+        let input = crate::test_support::TempPath::file("cancel_in", "mp4");
+        let output = crate::test_support::TempPath::file("cancel_out", "webm");
+        std::fs::write(&input, crate::test_support::make_y4m(32, 32, 25, 20)).unwrap();
+
+        let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
+        t.media_file.set_duration(0.8);
+        t.media_file.probe().unwrap();
+        t.set_output(output.path());
+        let cancel = std::sync::Arc::clone(&t.cancel_flag);
+        let err = t
+            .run_inprocess(|_| {
+                cancel.store(true, Ordering::Relaxed);
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, TranscodeError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn inprocess_image_quantizes_when_exceeding_max_size() {
+        let input = crate::test_support::TempPath::file("quant_in", "png");
+        let output = crate::test_support::TempPath::file("quant_out", "png");
+
+        let (w, h) = (128u32, 128u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut state: u32 = 0x1234_5678;
+        for y in 0..h {
+            for x in 0..w {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if x < 16 && y < 16 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[
+                        ((state >> 24) & 0xFF) as u8,
+                        ((state >> 16) & 0xFF) as u8,
+                        ((state >> 8) & 0xFF) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        let src_png = crate::test_support::encode_rgba_png(w, h, &rgba);
+        assert!(src_png.len() > 30_000, "fixture should exceed 16 KB limit");
+        std::fs::write(&input, &src_png).unwrap();
+
+        let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
+        t.media_file.probe().unwrap();
+        t.options.target_width = 0;
+        t.options.target_height = 0;
+        t.options.image_max_size_kb = 16;
+        t.set_output(output.path());
+        t.run_inprocess(|_| {}).unwrap();
+        t.check_size().unwrap();
+
+        let out_bytes = std::fs::read(output.path()).unwrap();
+        assert!(
+            out_bytes.len() <= 16 * 1024,
+            "expected quantized PNG <= 16 KiB, got {} bytes",
+            out_bytes.len()
+        );
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(&out_bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (128, 128));
+        assert_eq!(buf[3], 0, "top-left transparent region must stay transparent");
+    }
+
     /// Force FPS 双引擎帧数对齐：sidecar `-r` 与 inprocess `fps` 滤镜应产出
     /// 相同帧数（用 ffprobe 计数；无 ffprobe 时跳过）。需 ffmpeg CLI 在 PATH。
     #[test]

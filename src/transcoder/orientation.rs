@@ -151,7 +151,15 @@ mod tests {
     fn orientation_parses_display_matrix_rotations_and_flips() {
         let mut m = [0i32; 9];
         unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 0.0) };
-        assert_eq!(Orientation::from_display_matrix(&m), Orientation::IDENTITY);
+        let id = Orientation::from_display_matrix(&m);
+        assert_eq!(id, Orientation::IDENTITY);
+        assert!(id.is_identity());
+
+        // 零/退化矩阵回退 IDENTITY；字节不足 36 返回 None
+        assert_eq!(Orientation::from_display_matrix(&[0; 9]), Orientation::IDENTITY);
+        assert!(decode_display_matrix(&[0u8; 35]).is_none());
+        let raw_bytes: Vec<u8> = m.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        assert_eq!(decode_display_matrix(&raw_bytes), Some(m));
 
         // 90 deg CW: top-left (0,0) -> (h-1, 0)
         unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 90.0) };
@@ -188,7 +196,24 @@ mod tests {
                 flip_y: false
             }
         );
+        assert!(!hflip.is_identity());
         assert_eq!(hflip.map_point(0, 1, 4, 2), (3, 1));
+
+        // vertical flip
+        unsafe {
+            ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 0.0);
+            ffmpeg::ffi::av_display_matrix_flip(m.as_mut_ptr(), 0, 1);
+        }
+        let vflip = Orientation::from_display_matrix(&m);
+        assert_eq!(
+            vflip,
+            Orientation {
+                swaps_axes: false,
+                flip_x: false,
+                flip_y: true
+            }
+        );
+        assert_eq!(vflip.map_point(1, 0, 4, 2), (1, 1));
     }
 
     #[test]
@@ -221,5 +246,39 @@ mod tests {
         let oy = out_yuv.data(0);
         assert_eq!(&oy[2..4], &0x0311u16.to_ne_bytes());
         assert_eq!(&oy[0..2], &0x0222u16.to_ne_bytes());
+    }
+
+    #[test]
+    fn transform_video_frame_rotates_yuv420p_chroma_and_yuva420p_alpha() {
+        let mut m = [0i32; 9];
+        unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 90.0) };
+        let cw90 = Orientation::from_display_matrix(&m);
+
+        // YUV420P 4x4 (1 byte/sample): U/V chroma planes are 2x2
+        let mut yuv = VideoFrame::new(Pixel::YUV420P, 4, 4);
+        yuv.data_mut(0)[0] = 0xAA; // Y (0,0) -> (3,0)
+        yuv.data_mut(1)[0] = 0xBB; // U (0,0) -> (1,0)
+        let v_stride = yuv.stride(2);
+        yuv.data_mut(2)[v_stride] = 0xCC; // V (0,1) -> (0,0)
+        let out_yuv = transform_video_frame(&yuv, cw90);
+        assert_eq!((out_yuv.width(), out_yuv.height()), (4, 4));
+        assert_eq!(out_yuv.data(0)[3], 0xAA);
+        assert_eq!(out_yuv.data(1)[1], 0xBB);
+        assert_eq!(out_yuv.data(2)[0], 0xCC);
+
+        // YUVA420P 4x2 vertical flip: verify plane 3 (alpha) flips top <-> bottom
+        let vflip = Orientation {
+            swaps_axes: false,
+            flip_x: false,
+            flip_y: true,
+        };
+        let mut yuva = VideoFrame::new(Pixel::YUVA420P, 4, 2);
+        let a_stride = yuva.stride(3);
+        yuva.data_mut(3)[1] = 0x42; // (1,0) -> (1,1)
+        yuva.data_mut(3)[a_stride + 2] = 0x99; // (2,1) -> (2,0)
+        let out_yuva = transform_video_frame(&yuva, vflip);
+        let oa_stride = out_yuva.stride(3);
+        assert_eq!(out_yuva.data(3)[oa_stride + 1], 0x42);
+        assert_eq!(out_yuva.data(3)[2], 0x99);
     }
 }

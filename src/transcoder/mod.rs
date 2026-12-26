@@ -706,4 +706,84 @@ mod tests {
             "ChildGuard::drop should kill and reap child promptly"
         );
     }
+
+    #[test]
+    fn excess_for_selects_limit_by_media_kind() {
+        assert_eq!(super::excess_for(true, None, 256, 512), None);
+        assert_eq!(super::excess_for(true, Some(256), 256, 512), Some(1.0));
+        assert_eq!(super::excess_for(true, Some(512), 256, 512), Some(2.0));
+        assert_eq!(super::excess_for(false, Some(512), 256, 512), Some(1.0));
+        assert_eq!(super::excess_for(false, Some(768), 256, 512), Some(1.5));
+    }
+
+    #[test]
+    fn transcode_options_from_settings_picks_resolution_by_media_type() {
+        use crate::config::Settings;
+        use crate::media::{ImageType, MediaType, VideoType};
+
+        let settings = Settings {
+            video_width: 100,
+            video_height: 200,
+            image_width: 300,
+            image_height: 400,
+            video_max_size_kb: 128,
+            image_max_size_kb: 256,
+            target_fps: 24.0,
+            webm_duration_patch: false,
+            ..Settings::default()
+        };
+
+        let video_opts = super::TranscodeOptions::from_settings(
+            &settings,
+            Some(&MediaType::Video(VideoType::Mp4)),
+            3,
+        );
+        assert_eq!((video_opts.target_width, video_opts.target_height), (100, 200));
+        assert_eq!(video_opts.video_max_size_kb, 128);
+        assert_eq!(video_opts.image_max_size_kb, 256);
+        assert_eq!(video_opts.target_fps, 24.0);
+        assert!(!video_opts.duration_patch);
+        assert_eq!(video_opts.max_threads, 3);
+
+        let image_opts = super::TranscodeOptions::from_settings(
+            &settings,
+            Some(&MediaType::Image(ImageType::Png)),
+            0,
+        );
+        assert_eq!((image_opts.target_width, image_opts.target_height), (300, 400));
+
+        let none_opts = super::TranscodeOptions::from_settings(&settings, None, 0);
+        assert_eq!((none_opts.target_width, none_opts.target_height), (300, 400));
+    }
+
+    #[test]
+    fn store_check_and_discard_output_cover_bytes_and_path_sources() {
+        use crate::media::MediaFile;
+
+        let mut bytes_t = Transcoder::new(MediaFile::from_bytes(vec![1, 2], "a.png".into()));
+        bytes_t.store_output(vec![9, 8, 7]).unwrap();
+        assert_eq!(bytes_t.output_size, Some(3));
+        assert_eq!(bytes_t.output_bytes.as_deref(), Some(&[9, 8, 7][..]));
+        bytes_t.output_size = None;
+        bytes_t.check_size().unwrap();
+        assert_eq!(bytes_t.output_size, Some(3));
+        bytes_t.discard_output();
+        assert!(bytes_t.output_size.is_none());
+        assert!(bytes_t.output_bytes.is_none());
+
+        #[cfg(feature = "desktop")]
+        {
+            let out = crate::test_support::TempPath::file("store_discard", "png");
+            let mut path_t = Transcoder::new(MediaFile::new(std::path::Path::new("a.png")));
+            path_t.set_output(out.path());
+            path_t.store_output(vec![1, 2, 3, 4, 5]).unwrap();
+            assert!(out.path().is_file());
+            path_t.check_size().unwrap();
+            assert_eq!(path_t.output_size, Some(5));
+            path_t.discard_output();
+            assert!(!out.path().exists());
+            assert!(path_t.get_output().is_none());
+            assert!(path_t.output_size.is_none());
+        }
+    }
 }

@@ -447,4 +447,101 @@ mod tests {
             .expect("-threads must be emitted when max_threads > 0");
         assert_eq!(capped_args[pos + 1], "3");
     }
+
+    #[test]
+    fn factor_bufsize_and_duration_edge_cases() {
+        use crate::media::MediaFile;
+
+        assert_eq!(default_factor(f64::NAN, &DEFAULT_DURATION_FACTORS), 1.0);
+        assert_eq!(vp9_bufsize(0), 0);
+        assert_eq!(vp9_bufsize(u32::MAX), u32::MAX);
+
+        let mut t = Transcoder::new(MediaFile::from_bytes(vec![1], "a.mp4".into()));
+        assert!(matches!(
+            t.effective_duration(),
+            Err(TranscodeError::InvalidDuration)
+        ));
+        t.media_file.set_duration(0.0);
+        assert!(matches!(
+            t.effective_duration(),
+            Err(TranscodeError::InvalidDuration)
+        ));
+        t.media_file.set_duration(-2.5);
+        assert!(matches!(
+            t.effective_duration(),
+            Err(TranscodeError::InvalidDuration)
+        ));
+
+        #[cfg(feature = "desktop")]
+        {
+            assert!((parse_progress_time(" 01:02:03.50 ") - 3723.5).abs() < 1e-9);
+            assert_eq!(parse_progress_time(""), 0.0);
+            assert_eq!(parse_progress_time("N/A"), 0.0);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn gen_command_handles_webm_decoder_fps_and_image_stdout() {
+        use crate::media::MediaFile;
+        use std::path::Path;
+
+        // 含 V_VP9 CodecID 元素的临时 webm：-c:v libvpx-vp9 必须放在 -i 之前（保留 alpha）
+        let webm = crate::test_support::TempPath::file("cmd_vp9", "webm");
+        let mut header = vec![0x16, 0x54, 0xAE, 0x6B, 0x86, 0x85];
+        header.extend_from_slice(b"V_VP9");
+        std::fs::write(&webm, &header).unwrap();
+
+        let mut vt = Transcoder::new(MediaFile::new(webm.path()));
+        vt.media_file.set_duration(2.0);
+        vt.options.target_fps = 15.0;
+        vt.set_output("out/a.webm");
+        let vargs: Vec<String> = vt
+            .gen_command()
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let in_pos = vargs.iter().position(|a| a == "-i").expect("-i present");
+        let dec_pos = vargs
+            .iter()
+            .position(|a| a == "-c:v")
+            .expect("input -c:v present");
+        assert!(dec_pos < in_pos, "webm decoder must precede -i: {vargs:?}");
+        assert_eq!(vargs[dec_pos + 1], "libvpx-vp9");
+
+        let fps_pos = vargs.iter().position(|a| a == "-r").expect("-r present");
+        assert_eq!(vargs[fps_pos + 1], "15");
+        let pix_pos = vargs
+            .iter()
+            .position(|a| a == "-pix_fmt")
+            .expect("-pix_fmt present");
+        assert_eq!(vargs[pix_pos + 1], "yuva420p");
+
+        // 静态图路径：输出 png / image2 到 stdout 管道，不带视频参数
+        let mut it = Transcoder::new(MediaFile::new(Path::new("pic.png")));
+        let iargs: Vec<String> = it
+            .gen_command()
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let codec_pos = iargs
+            .iter()
+            .position(|a| a == "-c:v")
+            .expect("image -c:v present");
+        assert_eq!(iargs[codec_pos + 1], "png");
+        let fmt_pos = iargs
+            .iter()
+            .position(|a| a == "-f")
+            .expect("image -f present");
+        assert_eq!(iargs[fmt_pos + 1], "image2");
+        assert_eq!(
+            iargs.last().map(String::as_str),
+            Some("-"),
+            "image path must pipe PNG to stdout: {iargs:?}"
+        );
+        assert!(!iargs.iter().any(|a| a == "-b:v" || a == "-an"));
+    }
 }

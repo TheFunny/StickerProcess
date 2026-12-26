@@ -449,4 +449,42 @@ mod tests {
         t.run_video().unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), data);
     }
+
+    #[test]
+    fn duration_patch_handles_invalid_sizes_malformed_vint_and_4byte_bytes_patch() {
+        // 4 字节 float 的内存补丁路径（wasm 共用）
+        let info4 = ebml_elem(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &ebml_elem(&[0x44, 0x89], &500f32.to_be_bytes()),
+        );
+        let data4 = make_webm(&info4, false);
+        let field4 = find_duration_payload(&data4).unwrap();
+        assert_eq!(field4.len, 4);
+        let patched4 = patch_webm_bytes(data4).unwrap();
+        assert_eq!(
+            &patched4[field4.offset..field4.offset + 4],
+            &100f32.to_be_bytes()
+        );
+
+        // 非 4/8 字节的 Duration 元素应明确报 unsupported duration element size
+        let info2 = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &ebml_elem(&[0x44, 0x89], &[1, 2]));
+        let err = patch_webm_bytes(make_webm(&info2, false)).unwrap_err();
+        assert!(matches!(
+            err,
+            TranscodeError::DurationPatch("unsupported duration element size")
+        ));
+
+        // 空切片、缺 Segment、非法 VINT 首字节 0x00 均不得 panic 或死循环
+        for bad in [
+            vec![],
+            vec![0x00; 16],
+            ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], b"webm"),
+            make_webm(&[0x00, 0x00, 0x00, 0x00], false),
+        ] {
+            assert!(matches!(
+                patch_webm_bytes(bad),
+                Err(TranscodeError::DurationPatch(_))
+            ));
+        }
+    }
 }

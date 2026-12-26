@@ -400,4 +400,65 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn handles_invalid_zero_limit_transparent_semitransparent_and_rgb_inputs() {
+        let noisy = make_noisy_rgba_png(32, 32);
+        assert!(shrink_png_to_limit(&noisy, 0, |b| b.to_vec()).is_none());
+        assert!(shrink_png_to_limit(b"not a png", 10, |b| b.to_vec()).is_none());
+
+        // 全透明图：samples 为空，调色板只含透明槽 0，输出仍全透明
+        let all_clear = vec![0u8; 32 * 32 * 4];
+        let clear_pal = build_palette(&all_clear, 16);
+        assert_eq!(clear_pal, vec![[0, 0, 0, 0]]);
+        let clear_idx = map_pixels_dithered(&all_clear, 32, 32, &clear_pal);
+        let clear_png = encode_indexed_png(32, 32, &clear_pal, &clear_idx).unwrap();
+        let (_, _, decoded_clear) = decode_rgba8(&clear_png).unwrap();
+        assert!(decoded_clear.as_chunks::<4>().0.iter().all(|px| px[3] == 0));
+
+        // 少色含半透明图（samples.len() <= budget）：保留半透明 alpha
+        let mut semi = Vec::with_capacity(16 * 16 * 4);
+        for x in 0..256 {
+            if x % 2 == 0 {
+                semi.extend_from_slice(&[200, 100, 50, 128]);
+            } else {
+                semi.extend_from_slice(&[20, 40, 220, 255]);
+            }
+        }
+        let semi_pal = build_palette(&semi, 16);
+        assert_eq!(semi_pal.len(), 2);
+        let semi_idx = map_pixels_dithered(&semi, 16, 16, &semi_pal);
+        let semi_png = encode_indexed_png(16, 16, &semi_pal, &semi_idx).unwrap();
+        let (_, _, decoded_semi) = decode_rgba8(&semi_png).unwrap();
+        assert!(decoded_semi.as_chunks::<4>().0.iter().any(|px| px[3] == 128));
+
+        // 纯 RGB 源图（无透明）：encode_indexed_png 不应写入 tRNS chunk 且可被完整解码
+        let mut rgb = Vec::with_capacity(64 * 64 * 3);
+        let mut state: u32 = 0xCAFE_BABEu32;
+        for _ in 0..(64 * 64) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rgb.extend_from_slice(&[
+                ((state >> 24) & 0xFF) as u8,
+                ((state >> 16) & 0xFF) as u8,
+                ((state >> 8) & 0xFF) as u8,
+            ]);
+        }
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgb_png, 64, 64);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&rgb).unwrap();
+        }
+        let shrunk_rgb = shrink_png_to_limit(&rgb_png, rgb_png.len() / 2, |b| b.to_vec())
+            .expect("oversized RGB PNG must quantize");
+        assert!(
+            !shrunk_rgb.windows(4).any(|w| w == b"tRNS"),
+            "opaque RGB quantized PNG must not emit tRNS chunk"
+        );
+        let (rw, rh, decoded_rgb) = decode_rgba8(&shrunk_rgb).unwrap();
+        assert_eq!((rw, rh), (64, 64));
+        assert!(decoded_rgb.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
 }
