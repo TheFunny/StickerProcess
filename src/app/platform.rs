@@ -45,32 +45,102 @@ pub fn output_action_label(locale: &str, web_label: Cow<'static, str>) -> Cow<'s
     }
 }
 
+/// 将本地路径解析为绝对路径，避免相对路径以 `-` 开头或形如 URL 被文件管理器误解析。
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_local_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let abs = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) if path.is_absolute() => path.to_path_buf(),
+        Err(_) => std::env::current_dir()?.join(path),
+    };
+    #[cfg(target_os = "windows")]
+    let abs = strip_windows_verbatim(abs);
+    Ok(abs)
+}
+
+/// 剥离 `std::fs::canonicalize` 在 Windows 上附加的 `\\?\` 扩展前缀（`explorer.exe` 不识别）。
+#[cfg(any(test, target_os = "windows"))]
+#[cfg(not(target_arch = "wasm32"))]
+fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+/// 构造 Windows `explorer.exe` 的 `/select,"<path>"` 原始参数：
+/// 必须把引号紧贴路径（`/select,"..."`），既防含逗号文件名（如 `a,calc,.webm`）被
+/// `explorer` 拆分注入，又防 Rust 默认给整段加引号（`"/select,..."`）破坏含空格路径。
+#[cfg(any(test, target_os = "windows"))]
+#[cfg(not(target_arch = "wasm32"))]
+fn format_windows_select_arg(path: &std::path::Path) -> std::io::Result<std::ffi::OsString> {
+    let raw = path.to_string_lossy();
+    if raw.contains('"') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains illegal quote character",
+        ));
+    }
+    let mut arg = std::ffi::OsString::from("/select,\"");
+    arg.push(path.as_os_str());
+    arg.push("\"");
+    Ok(arg)
+}
+
+/// Linux `xdg-open` 定位目录：过滤掉 `Path::parent()` 对单段路径返回的空路径 `""`。
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+#[cfg(not(target_arch = "wasm32"))]
+fn reveal_parent_dir(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path)
+}
+
 /// 在系统文件管理器中打开目录。
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_folder(dir: &str) -> std::io::Result<std::process::Child> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty directory path",
+        ));
+    }
+    let abs = resolve_local_path(std::path::Path::new(trimmed))?;
     #[cfg(target_os = "windows")]
-    return std::process::Command::new("explorer").arg(dir).spawn();
+    return std::process::Command::new("explorer").arg(&abs).spawn();
     #[cfg(target_os = "macos")]
-    return std::process::Command::new("open").arg(dir).spawn();
+    return std::process::Command::new("open")
+        .arg("--")
+        .arg(&abs)
+        .spawn();
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    return std::process::Command::new("xdg-open").arg(dir).spawn();
+    return std::process::Command::new("xdg-open").arg(&abs).spawn();
 }
 
 /// 在系统文件管理器中定位并选中指定文件。
 #[cfg(not(target_arch = "wasm32"))]
 pub fn reveal_file(path: &std::path::Path) -> std::io::Result<std::process::Child> {
+    let abs = resolve_local_path(path)?;
     #[cfg(target_os = "windows")]
-    return std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        let arg = format_windows_select_arg(&abs)?;
+        return std::process::Command::new("explorer").raw_arg(arg).spawn();
+    }
     #[cfg(target_os = "macos")]
     return std::process::Command::new("open")
         .arg("-R")
-        .arg(path)
+        .arg("--")
+        .arg(&abs)
         .spawn();
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     return std::process::Command::new("xdg-open")
-        .arg(path.parent().unwrap_or(path))
+        .arg(reveal_parent_dir(&abs))
         .spawn();
 }
 
@@ -256,5 +326,47 @@ impl UiState {
                 ctx.check_output_dir_writable();
             }
         });
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn windows_select_arg_quotes_commas_and_rejects_quotes() {
+        let arg = format_windows_select_arg(Path::new(r"C:\out\a,calc,.webm")).unwrap();
+        assert_eq!(arg, std::ffi::OsStr::new(r#"/select,"C:\out\a,calc,.webm""#));
+        assert!(format_windows_select_arg(Path::new(r#"C:\out\bad"name.webm"#)).is_err());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_handles_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim(PathBuf::from(r"\\?\C:\Users\demo\a.webm")),
+            PathBuf::from(r"C:\Users\demo\a.webm")
+        );
+        assert_eq!(
+            strip_windows_verbatim(PathBuf::from(r"\\?\UNC\server\share\a.webm")),
+            PathBuf::from(r"\\server\share\a.webm")
+        );
+        assert_eq!(
+            strip_windows_verbatim(PathBuf::from(r"C:\plain\a.webm")),
+            PathBuf::from(r"C:\plain\a.webm")
+        );
+    }
+
+    #[test]
+    fn reveal_parent_dir_avoids_empty_parent() {
+        assert_eq!(reveal_parent_dir(Path::new("sticker.webm")), Path::new("sticker.webm"));
+        assert_eq!(reveal_parent_dir(Path::new("/tmp/sticker.webm")), Path::new("/tmp"));
+    }
+
+    #[test]
+    fn resolve_local_path_turns_relative_dash_path_absolute() {
+        let resolved = resolve_local_path(Path::new("-leading-dash")).unwrap();
+        assert!(resolved.is_absolute());
+        assert!(!resolved.to_string_lossy().starts_with('-'));
     }
 }
