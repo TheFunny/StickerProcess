@@ -745,3 +745,57 @@ test("video transcode rejects 0x0 media, propagates backpressure play() failure,
     /WEBCODECS_UNSUPPORTED/,
   );
 });
+
+test("video transcode with Infinity duration does not collapse watchdog timeout to 0ms", async () => {
+  const rvfcs = [];
+  let videoEl;
+  const w = createSandbox({
+    document: {
+      createElement: () => {
+        videoEl = {
+          videoWidth: 100,
+          videoHeight: 100,
+          duration: Infinity,
+          set src(_v) { setTimeout(() => videoEl.onloadedmetadata?.(), 0); },
+          removeAttribute() {},
+          load() {},
+          play: async () => {},
+          requestVideoFrameCallback: (cb) => rvfcs.push(cb),
+        };
+        return videoEl;
+      },
+    },
+    createImageBitmap: async () => ({ close() {} }),
+    OffscreenCanvas: class { getContext() { return { clearRect() {}, drawImage() {} }; } },
+    VideoFrame: class { close() {} },
+    VideoEncoder: class {
+      constructor() { this.state = "configured"; }
+      static async isConfigSupported() { return { supported: true }; }
+      configure() {}
+      encode() {}
+      async flush() {}
+      close() { this.state = "closed"; }
+    },
+    WebMMuxer: {
+      ArrayBufferTarget: class { constructor() { this.buffer = new Uint8Array([1, 2, 3]).buffer; } },
+      Muxer: class { constructor(o) { this.target = o.target; } addVideoChunk() {} finalize() {} },
+    },
+  });
+
+  const pending = w.stickerWebcodecsTranscode(
+    new Uint8Array([1]).buffer,
+    "stream.mp4",
+    500000,
+    0,
+    "video",
+    512,
+    512,
+    () => {},
+  );
+  while (rvfcs.length === 0) await new Promise((r) => setTimeout(r, 2));
+  await new Promise((r) => setTimeout(r, 15)); // would immediately fail if watchdog were 0ms
+  rvfcs.shift()(0, { mediaTime: 0.05 });
+  videoEl.onended?.();
+  const out = await pending;
+  assert.deepEqual(Array.from(out), [1, 2, 3]);
+});

@@ -509,8 +509,10 @@
     const defaultDurUs = Math.round(1e6 / frameRate);
     const durUs = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration * 1e6) : 0;
     const gop = Math.max(1, Math.round(frameRate * 2));
-    // 整体超时（≥10× 实时）：中途解码 stall 不让任务永远卡 Processing。
-    const playMs = 30000 + Math.ceil(v.duration || 10) * 20000;
+    // 整体超时（≥10× 实时）：对 Infinity/超长值设上界（≤1h），防止 setTimeout(fn, Infinity)
+    // 按 JS ToInt32 折算为 0ms 立即误杀看门狗。
+    const safeDurSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 10;
+    const playMs = Math.min(30000 + Math.ceil(safeDurSec) * 20000, 3_600_000);
 
     await withTimeout(
       new Promise((res, rej) => {
