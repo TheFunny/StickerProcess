@@ -206,18 +206,16 @@ impl Transcoder {
 mod tests {
     use super::*;
 
-    const DEFAULT_TABLE: [f64; 6] = [1.2, 1.1, 1.0, 0.9, 0.8, 0.7];
-
     #[test]
     fn factor_table_band_edges() {
         // 左闭右开区间：边界值落在更高一档
-        assert_eq!(default_factor(0.999, &DEFAULT_TABLE), 1.2);
-        assert_eq!(default_factor(1.0, &DEFAULT_TABLE), 1.1);
-        assert_eq!(default_factor(2.0, &DEFAULT_TABLE), 1.0);
-        assert_eq!(default_factor(3.0, &DEFAULT_TABLE), 0.9);
-        assert_eq!(default_factor(5.0, &DEFAULT_TABLE), 0.8);
-        assert_eq!(default_factor(8.0, &DEFAULT_TABLE), 0.7);
-        assert_eq!(default_factor(60.0, &DEFAULT_TABLE), 0.7);
+        assert_eq!(default_factor(0.999, &DEFAULT_DURATION_FACTORS), 1.2);
+        assert_eq!(default_factor(1.0, &DEFAULT_DURATION_FACTORS), 1.1);
+        assert_eq!(default_factor(2.0, &DEFAULT_DURATION_FACTORS), 1.0);
+        assert_eq!(default_factor(3.0, &DEFAULT_DURATION_FACTORS), 0.9);
+        assert_eq!(default_factor(5.0, &DEFAULT_DURATION_FACTORS), 0.8);
+        assert_eq!(default_factor(8.0, &DEFAULT_DURATION_FACTORS), 0.7);
+        assert_eq!(default_factor(60.0, &DEFAULT_DURATION_FACTORS), 0.7);
     }
 
     #[test]

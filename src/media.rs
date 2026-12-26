@@ -447,59 +447,37 @@ pub fn dotted_exts() -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_new_media_file_mp4() {
-        let media_file = MediaFile::new(Path::new("test.mp4"));
-        assert_eq!(media_file.r#type, Some(MediaType::Video(VideoType::Mp4)));
-    }
-
-    #[test]
-    fn test_new_media_file_jpg() {
-        let media_file = MediaFile::new(Path::new("test.jpg"));
-        assert_eq!(media_file.r#type, Some(MediaType::Image(ImageType::Jpg)));
-    }
-
-    #[test]
-    fn test_new_media_file_gif() {
-        let media_file = MediaFile::new(Path::new("test.gif"));
-        assert_eq!(media_file.r#type, Some(MediaType::Video(VideoType::Gif)));
-    }
-
-    #[test]
-    fn test_new_media_file_apng() {
-        let media_file = MediaFile::new(Path::new("test.apng"));
-        assert_eq!(media_file.r#type, Some(MediaType::Video(VideoType::Apng)));
-    }
-
-    /// 扩展名阶段 webp 恒为静态图：动画 webp 的识别发生在桌面 probe
-    /// （codec id WEBP_ANIM → Video(AnimatedWebP)），此处锁住不误判。
-    #[test]
-    fn anim_webp_extension_stays_image_until_probe() {
-        let media_file = MediaFile::new(Path::new("x.webp"));
-        assert_eq!(media_file.r#type, Some(MediaType::Image(ImageType::Webp)));
-    }
-
-    #[test]
-    fn test_new_media_file_empty() {
-        let media_file = MediaFile::new(Path::new("test"));
-        assert_eq!(media_file.r#type, None);
-    }
-
-    /// 表驱动探测的保证：SUPPORTED 表的每一项都必须能被 MediaFile 识别
-    /// （type_of_ext 与表同源，此测钉住 ext_of → type_of_ext 的接线）。
+    /// 表驱动探测保证：`SUPPORTED` 每项都精确匹配预期 `MediaType`（且大小写不敏感）；
+    /// `webp` 在扩展名阶段恒为静态图（动画 webp 由桌面 probe 纠正为 `AnimatedWebP`）；
+    /// 无扩展名与未支持扩展名被拒绝。
     #[test]
     fn supported_extensions_are_consistent() {
-        for (ext, _) in SUPPORTED {
-            let file = MediaFile::new(Path::new(&format!("file.{ext}")));
-            assert!(
-                file.r#type.is_some(),
-                "SUPPORTED extension '{ext}' not recognized by MediaFile::new"
+        for (ext, expected) in SUPPORTED {
+            let lower = MediaFile::new(Path::new(&format!("file.{ext}")));
+            assert_eq!(
+                lower.r#type.as_ref(),
+                Some(&expected),
+                "SUPPORTED extension '{ext}' mismatch"
+            );
+            let upper = MediaFile::new(Path::new(&format!("file.{}", ext.to_ascii_uppercase())));
+            assert_eq!(
+                upper.r#type.as_ref(),
+                Some(&expected),
+                "uppercase extension '.{}' mismatch",
+                ext.to_ascii_uppercase()
             );
         }
-        // 反向：不在 SUPPORTED 里的已知扩展必须被拒绝
+        assert_eq!(
+            MediaFile::new(Path::new("x.webp")).r#type,
+            Some(MediaType::Image(ImageType::Webp))
+        );
+        assert_eq!(MediaFile::new(Path::new("test")).r#type, None);
         for ext in ["bmp", "txt"] {
-            let file = MediaFile::new(Path::new(&format!("file.{ext}")));
-            assert!(file.r#type.is_none(), "'{ext}' should be rejected");
+            assert_eq!(
+                MediaFile::new(Path::new(&format!("file.{ext}"))).r#type,
+                None,
+                "'{ext}' should be rejected"
+            );
         }
     }
 

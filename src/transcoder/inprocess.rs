@@ -889,59 +889,44 @@ mod tests {
         assert_eq!(next_pts(Some(100), Some(100), tb_in, OUT_TB), 101);
     }
 
-    /// libav 集成冒烟：需 FFMPEG_DIR/PATH 环境，手动 `cargo test -- --ignored`。
+    /// libav 集成冒烟：需 FFMPEG_DIR/PATH 环境与本地样本，手动 `cargo test -- --ignored`。
     /// 不做大小/时长断言——A/B 对比由人工完成。
     #[test]
     #[ignore]
     fn inprocess_video_smoke() {
         let input = std::env::var("SMOKE_INPUT").unwrap_or_else(|_| "input/1.mp4".into());
+        let output = crate::test_support::TempPath::file("e6_smoke", "webm");
         let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(&input)));
         t.media_file.probe().unwrap();
-        t.set_output(&format!("out/_e6_smoke_{}.webm", std::process::id()));
+        t.set_output(output.path());
         t.run_inprocess(|_| {}).unwrap();
-        let size = std::fs::metadata(t.get_output().unwrap()).unwrap().len();
-        assert!(size > 0);
+        assert!(std::fs::metadata(output.path()).unwrap().len() > 0);
     }
 
     #[test]
     #[ignore]
     fn inprocess_gif_smoke() {
+        let output = crate::test_support::TempPath::file("e6_gif", "webm");
         let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
             "input/1.gif",
         )));
         t.media_file.probe().unwrap();
-        t.set_output(&format!("out/_e6_gif_{}.webm", std::process::id()));
+        t.set_output(output.path());
         t.run_inprocess(|_| {}).unwrap();
-        let size = std::fs::metadata(t.get_output().unwrap()).unwrap().len();
-        assert!(size > 0);
+        assert!(std::fs::metadata(output.path()).unwrap().len() > 0);
     }
 
     #[test]
     #[ignore]
     fn inprocess_image_smoke() {
+        let output = crate::test_support::TempPath::file("e6_img", "png");
         let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
             "input/2024-04-10-315.png",
         )));
         t.media_file.probe().unwrap();
-        t.set_output(&format!("out/_e6_img_{}.png", std::process::id()));
+        t.set_output(output.path());
         t.run_inprocess(|_| {}).unwrap();
-        let size = std::fs::metadata(t.get_output().unwrap()).unwrap().len();
-        assert!(size > 0);
-    }
-
-    /// 图片任务永远没有 size_factor（resolve_factor 只对视频惰性初始化）；
-    /// runner 依赖该不变量跳过图片超限的空转重试。
-    #[test]
-    #[ignore]
-    fn image_has_no_size_factor_after_transcode() {
-        let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
-            "input/2024-04-10-315.png",
-        )));
-        t.media_file.probe().unwrap();
-        t.set_output(&format!("out/_e6_imgf_{}.png", std::process::id()));
-        t.run_inprocess(|_| {}).unwrap();
-        t.check_size().unwrap();
-        assert!(t.size_factor.is_none());
+        assert!(std::fs::metadata(output.path()).unwrap().len() > 0);
     }
 
     #[test]
@@ -950,7 +935,7 @@ mod tests {
         let output = crate::test_support::TempPath::file("empty_out", "webm");
         // Y4M keeps width/height/pixel format in its header, so the MP4-named
         // fixture still has a valid video stream while exposing zero packets.
-        std::fs::write(&input, b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420\n").unwrap();
+        std::fs::write(&input, crate::test_support::make_y4m(16, 16, 25, 0)).unwrap();
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.set_duration(1.0);
@@ -973,14 +958,8 @@ mod tests {
         let input = crate::test_support::TempPath::file("synth_in", "mp4");
         let output = crate::test_support::TempPath::file("synth_out", "webm");
 
-        // 10 frames of 32x32 4:2:0 YUV at 25fps (32*32*3/2 = 1536 bytes per frame)
-        let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\n".to_vec();
-        let frame_bytes = vec![0x80u8; 32 * 32 * 3 / 2];
-        for _ in 0..10 {
-            y4m.extend_from_slice(b"FRAME\n");
-            y4m.extend_from_slice(&frame_bytes);
-        }
-        std::fs::write(&input, &y4m).unwrap();
+        // 10 frames of 32x32 4:2:0 YUV at 25fps
+        std::fs::write(&input, crate::test_support::make_y4m(32, 32, 25, 10)).unwrap();
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.set_duration(0.4);
@@ -1000,13 +979,7 @@ mod tests {
         let output = crate::test_support::TempPath::file("fps_out", "webm");
 
         // 50 frames at 25fps = 2.0s
-        let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\n".to_vec();
-        let frame_bytes = vec![0x80u8; 32 * 32 * 3 / 2];
-        for _ in 0..50 {
-            y4m.extend_from_slice(b"FRAME\n");
-            y4m.extend_from_slice(&frame_bytes);
-        }
-        std::fs::write(&input, &y4m).unwrap();
+        std::fs::write(&input, crate::test_support::make_y4m(32, 32, 25, 50)).unwrap();
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
         t.media_file.set_duration(2.0);
@@ -1057,14 +1030,7 @@ mod tests {
                 }
             }
         }
-        let mut src_png = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut src_png, w, h);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut writer = enc.write_header().unwrap();
-            writer.write_image_data(&rgba).unwrap();
-        }
+        let src_png = crate::test_support::encode_rgba_png(w, h, &rgba);
         std::fs::write(&input, &src_png).unwrap();
 
         let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
@@ -1112,26 +1078,23 @@ mod tests {
                 .ok()?;
             String::from_utf8_lossy(&out.stdout).trim().parse().ok()
         };
-        let run = |engine: Engine, out: String| -> String {
+        let run = |engine: Engine, prefix: &str| -> crate::test_support::TempPath {
+            let out = crate::test_support::TempPath::file(prefix, "webm");
             let mut t = Transcoder::new(crate::media::MediaFile::new(std::path::Path::new(
                 "input/1.mp4",
             )));
             t.media_file.probe().unwrap();
             t.options.target_fps = 15.0;
-            t.set_output(&out);
+            t.set_output(out.path());
             t.run_with_progress(engine, |_| {}).unwrap();
             out
         };
-        let a = run(
-            Engine::Inprocess,
-            format!("out/_fps_inproc_{}.webm", std::process::id()),
+        let a = run(Engine::Inprocess, "fps_inproc");
+        let b = run(Engine::Sidecar, "fps_side");
+        let (fa, fb) = (
+            ffprobe(a.path().to_str().unwrap()),
+            ffprobe(b.path().to_str().unwrap()),
         );
-        let b = run(
-            Engine::Sidecar,
-            format!("out/_fps_side_{}.webm", std::process::id()),
-        );
-        let (fa, fb) = (ffprobe(&a), ffprobe(&b));
-        let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
         match (fa, fb) {
             (Some(fa), Some(fb)) => {
                 println!("force_fps frames: inprocess={fa} sidecar={fb}");

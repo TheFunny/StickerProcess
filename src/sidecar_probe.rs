@@ -239,20 +239,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detect_returns_result_without_panic() {
-        // 本机有无 ffmpeg 都不能 panic；有则校验路径存在
-        let probe = SidecarProbe::detect();
-        if probe.exe.as_os_str().is_empty() {
-            assert!(!probe.has_vp9);
+    fn detect_and_probe_are_consistent_without_panic() {
+        // 本机有无 ffmpeg 都不能 panic；有则校验路径存在，且 probe 缓存与 detect 一致
+        let detected = SidecarProbe::detect();
+        if detected.exe.as_os_str().is_empty() {
+            assert!(!detected.has_vp9);
+            assert!(SidecarProbe::probe().is_none());
         } else {
-            assert!(probe.exe.is_file());
+            assert!(detected.exe.is_file());
+            let cached = SidecarProbe::probe().expect("probe must cache detected sidecar");
+            assert_eq!(cached.exe, detected.exe);
+            assert_eq!(cached.has_vp9, detected.has_vp9);
         }
-    }
-
-    #[test]
-    fn probe_stands_alone() {
-        // 无前置初始化要求，单独调用不 panic
-        let _ = SidecarProbe::probe();
     }
 
     fn make_exec(path: &Path) {
@@ -312,17 +310,9 @@ mod tests {
 
     #[test]
     fn probe_timeout_returns_false() {
-        #[cfg(target_os = "windows")]
-        let child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        #[cfg(unix)]
-        let child = Command::new("sh")
-            .args(["-c", "sleep 30"])
+        let (prog, args) = crate::test_support::sleep_command();
+        let child = Command::new(prog)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

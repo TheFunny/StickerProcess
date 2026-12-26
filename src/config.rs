@@ -678,14 +678,7 @@ mod tests {
         assert_eq!(parsed.image_height, 512);
         assert_eq!(parsed.concurrency, 2);
         assert_eq!(parsed.language, Language::System);
-    }
-
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))] // toml 是桌面专属依赖（wasm 走 serde_json）
-    fn missing_engine_falls_back_to_inprocess() {
-        // 兼容旧版 settings.toml：缺 engine 键时用默认 inprocess（零外部依赖）
-        let legacy = "output_dir = 'X'\nmax_retry = 2\nvideo_max_size_kb = 256\nimage_max_size_kb = 512\ntheme = 'light'\n";
-        let parsed: Settings = toml::from_str(legacy).unwrap();
+        // 缺 engine 键时回退默认 inprocess（零外部依赖）
         assert_eq!(parsed.engine, crate::transcoder::Engine::Inprocess);
     }
 

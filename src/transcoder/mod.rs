@@ -693,14 +693,9 @@ mod tests {
     #[test]
     #[cfg(feature = "desktop")]
     fn child_guard_kills_and_reaps_on_drop() {
-        #[cfg(target_os = "windows")]
-        let mut cmd = ffmpeg_sidecar::command::FfmpegCommand::new_with_path("powershell.exe");
-        #[cfg(target_os = "windows")]
-        cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
-        #[cfg(unix)]
-        let mut cmd = ffmpeg_sidecar::command::FfmpegCommand::new_with_path("sh");
-        #[cfg(unix)]
-        cmd.args(["-c", "sleep 30"]);
+        let (prog, args) = crate::test_support::sleep_command();
+        let mut cmd = ffmpeg_sidecar::command::FfmpegCommand::new_with_path(prog);
+        cmd.args(args);
 
         let started = std::time::Instant::now();
         let child = cmd.spawn().expect("spawn sleep command");

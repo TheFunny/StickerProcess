@@ -489,10 +489,12 @@ mod tests {
         assert_eq!(partial.headers()[CONTENT_RANGE], "bytes 2-5/10");
 
         let invalid = handle_with(request(path, Some("bytes=-5")), &allow);
+        assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(invalid.headers()[CONTENT_RANGE], "bytes */10");
 
         let malformed = handle_with(request(path, Some("bytes=0-abc")), &allow);
         assert_eq!(malformed.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(malformed.headers()[CONTENT_RANGE], "bytes */10");
 
         std::fs::File::create(path)
             .unwrap()
@@ -587,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_sync_evicts_removed_paths() {
+    fn allowlist_sync_evicts_removed_paths_and_updates_cache() {
         let dir = crate::test_support::TempPath::dir("allow_sync");
         let dir = dir.path();
         let a = dir.join("a.png");
@@ -597,10 +599,17 @@ mod tests {
 
         let allow = AllowList::new();
         allow.sync([&a, &b]);
+        assert_eq!(allow.0.read().unwrap().resolved_cache.len(), 2);
         assert_eq!(handle_with(request(&a, None), &allow).status(), StatusCode::OK);
         assert_eq!(handle_with(request(&b, None), &allow).status(), StatusCode::OK);
 
         allow.sync([&b]);
+        {
+            let guard = allow.0.read().unwrap();
+            assert_eq!(guard.resolved_cache.len(), 1);
+            assert!(guard.resolved_cache.contains_key(&b));
+            assert!(!guard.resolved_cache.contains_key(&a));
+        }
         assert_eq!(
             handle_with(request(&a, None), &allow).status(),
             StatusCode::FORBIDDEN
@@ -642,9 +651,7 @@ mod tests {
         assert!(thumb_url(Path::new("a.webm")).ends_with("&thumb=1"));
 
         let input = crate::test_support::TempPath::file("thumb_in", "mp4");
-        let mut y4m = b"YUV4MPEG2 W32 H32 F25:1 Ip A1:1 C420\nFRAME\n".to_vec();
-        y4m.extend_from_slice(&vec![0x80u8; 32 * 32 * 3 / 2]);
-        std::fs::write(&input, &y4m).unwrap();
+        std::fs::write(&input, crate::test_support::make_y4m(32, 32, 25, 1)).unwrap();
 
         let allow = AllowList::new();
         let blocked_req = HttpRequest::builder()
@@ -689,22 +696,5 @@ mod tests {
         assert_eq!(cache.get(&c), Some(vec![3]));
     }
 
-    #[test]
-    fn allowlist_sync_reuses_resolved_cache_and_drops_removed_entries() {
-        let dir = crate::test_support::TempPath::dir("allow_cache");
-        let a = dir.path().join("a.png");
-        let b = dir.path().join("b.png");
-        std::fs::write(&a, b"a").unwrap();
-        std::fs::write(&b, b"b").unwrap();
 
-        let allow = AllowList::new();
-        allow.sync([&a, &b]);
-        assert_eq!(allow.0.read().unwrap().resolved_cache.len(), 2);
-
-        allow.sync([&b]);
-        let guard = allow.0.read().unwrap();
-        assert_eq!(guard.resolved_cache.len(), 1);
-        assert!(guard.resolved_cache.contains_key(&b));
-        assert!(!guard.resolved_cache.contains_key(&a));
-    }
 }

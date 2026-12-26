@@ -23,7 +23,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod preview; // wry 自定义协议，桌面专属
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_probe; // ffmpeg.exe 子进程探测，桌面专属
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod test_support;
 
 // 桌面入口：wry 窗口 + preview:// 协议 + sidecar 探测

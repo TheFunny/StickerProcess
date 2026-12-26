@@ -368,15 +368,7 @@ mod tests {
                 }
             }
         }
-        let mut out = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut out, w, h);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut w = enc.write_header().unwrap();
-            w.write_image_data(&rgba).unwrap();
-        }
-        out
+        crate::test_support::encode_rgba_png(w, h, &rgba)
     }
 
     #[test]

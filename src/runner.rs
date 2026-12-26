@@ -1001,8 +1001,9 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))] // resolve_engine 桌面专属（web 矩阵即策略）
-    fn resolve_engine_webcodecs_falls_back_on_desktop() {
+    fn resolve_engine_web_engines_fall_back_on_desktop() {
         assert_eq!(resolve_engine(Engine::Webcodecs), Engine::Inprocess);
+        assert_eq!(resolve_engine(Engine::FfmpegWasm), Engine::Inprocess);
     }
 
     #[test]
@@ -1043,12 +1044,6 @@ mod tests {
         );
         assert_eq!(size, None);
         assert!(!bytes);
-    }
-
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn resolve_engine_ffmpeg_wasm_falls_back_on_desktop() {
-        assert_eq!(resolve_engine(Engine::FfmpegWasm), Engine::Inprocess);
     }
 
     #[test]

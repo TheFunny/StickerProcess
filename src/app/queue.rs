@@ -762,42 +762,10 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn probe_concurrency_limit_is_clamped() {
+    fn probe_semaphore_matches_clamped_concurrency_limit() {
         let limit = super::probe_concurrency_limit();
         assert!((2..=8).contains(&limit));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn probe_semaphore_bounds_concurrency() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let sem = Arc::new(tokio::sync::Semaphore::new(2));
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let completed = Arc::new(AtomicUsize::new(0));
-
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let sem = Arc::clone(&sem);
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            let completed = Arc::clone(&completed);
-            handles.push(tokio::spawn(async move {
-                let _permit = sem.acquire().await.unwrap();
-                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(cur, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                active.fetch_sub(1, Ordering::SeqCst);
-                completed.fetch_add(1, Ordering::SeqCst);
-            }));
-        }
-        for h in handles {
-            h.await.unwrap();
-        }
-        assert!(peak.load(Ordering::SeqCst) <= 2);
-        assert_eq!(completed.load(Ordering::SeqCst), 8);
+        assert_eq!(super::probe_semaphore().available_permits(), limit);
     }
 
     #[test]
