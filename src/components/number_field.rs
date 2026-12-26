@@ -60,6 +60,23 @@ impl NumEdit for f64 {
     }
 }
 
+/// 仅在用户实际改过文本（`dirty` 且与进入编辑时的展示文本不同）时解析并提交，
+/// 避免 >3 位小数的 `f64`（如超限收缩后的 factor `0.7138294`）仅被 Tab 聚焦+失焦就
+/// 四舍五入回写并把 `Done` 任务打回 `Pending`。
+fn resolve_commit<T: NumEdit>(
+    draft: &str,
+    initial_display: &str,
+    dirty: bool,
+    value: T,
+    min: T,
+    max: T,
+) -> Option<T> {
+    if !dirty || draft.trim() == initial_display {
+        return None;
+    }
+    commit_draft(draft, min, max).filter(|&v| v != value)
+}
+
 #[component]
 pub fn NumberInput<T: NumEdit + 'static>(
     value: T,
@@ -70,16 +87,25 @@ pub fn NumberInput<T: NumEdit + 'static>(
     #[props(default)] aria_label: Option<String>,
 ) -> Element {
     let mut draft = use_signal(String::new);
+    let mut initial_display = use_signal(String::new);
     let mut editing = use_signal(|| false);
+    let mut dirty = use_signal(|| false);
     let mut commit = move || {
         if editing() {
+            let was_dirty = *dirty.peek();
             editing.set(false);
+            dirty.set(false);
             if disabled {
                 return;
             }
-            if let Some(v) = commit_draft(&draft.peek(), min, max)
-                && v != value
-            {
+            if let Some(v) = resolve_commit(
+                &draft.peek(),
+                &initial_display.peek(),
+                was_dirty,
+                value,
+                min,
+                max,
+            ) {
                 on_change.call(v);
             }
         }
@@ -93,11 +119,15 @@ pub fn NumberInput<T: NumEdit + 'static>(
             "aria-label": aria_label,
             value: if editing() { draft.cloned() } else { value.pretty() },
             onfocus: move |_| {
+                let shown = value.pretty();
                 editing.set(true);
-                draft.set(value.pretty());
+                dirty.set(false);
+                initial_display.set(shown.clone());
+                draft.set(shown);
             },
             onblur: move |_| commit(),
             oninput: move |evt: Event<FormData>| {
+                dirty.set(true);
                 draft.set(evt.data.value());
             },
             onkeydown: move |evt: Event<KeyboardData>| {
@@ -111,6 +141,7 @@ pub fn NumberInput<T: NumEdit + 'static>(
                         evt.prevent_default();
                         evt.stop_propagation();
                         editing.set(false);
+                        dirty.set(false);
                         let _ = document::eval("document.activeElement?.blur()");
                     }
                     _ => {}
@@ -139,5 +170,18 @@ mod tests {
         assert_eq!(commit_draft("", 16u32, 4096u32), None);
         assert_eq!(commit_draft("abc", 0.1f64, 10.0f64), None);
         assert_eq!(commit_draft("1.25", 0.1f64, 10.0f64), Some(1.25));
+    }
+
+    #[test]
+    fn untouched_blur_does_not_truncate_high_precision_f64() {
+        let value = 0.7138294f64;
+        let shown = value.pretty();
+        assert_eq!(shown, "0.714");
+        // Untouched focus+blur must not emit a rounded 0.714 mutation
+        assert_eq!(resolve_commit(&shown, &shown, false, value, 0.05, 10.0), None);
+        // Editing back to the original formatted display also must not truncate
+        assert_eq!(resolve_commit(" 0.714 ", &shown, true, value, 0.05, 10.0), None);
+        // Genuine edit commits normally
+        assert_eq!(resolve_commit("0.8", &shown, true, value, 0.05, 10.0), Some(0.8));
     }
 }
