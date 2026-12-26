@@ -17,8 +17,12 @@
   --accent-soft: rgba(9, 105, 218, 0.2);
   --success: #1a7f37;
   --success-hover: #166b2e;
+  --success-fill: #1a7f37;
+  --success-fill-hover: #166b2e;
   --danger: #cf222e;
   --danger-hover: #a40e26;
+  --danger-fill: #cf222e;
+  --danger-fill-hover: #a40e26;
   --warning: #bc4c00;
 }
 
@@ -37,8 +41,13 @@
   --accent-soft: rgba(68, 147, 248, 0.25);
   --success: #3fb950;
   --success-hover: #4ac269;
+  /* 白字实心按钮专用填充色：保证深色模式下与 #fff 对比度 ≥ 4.5:1（WCAG 2.1 AA） */
+  --success-fill: #238636;
+  --success-fill-hover: #1f7a32;
   --danger: #f85149;
   --danger-hover: #ff6a63;
+  --danger-fill: #c9322c;
+  --danger-fill-hover: #b62324;
   --warning: #d29922;
 }
 
@@ -153,25 +162,25 @@ body {
 }
 
 .btn-primary:not(:disabled) {
-  background: var(--success);
-  border-color: var(--success);
+  background: var(--success-fill);
+  border-color: var(--success-fill);
   color: #fff;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--success-hover);
-  border-color: var(--success-hover);
+  background: var(--success-fill-hover);
+  border-color: var(--success-fill-hover);
 }
 
 .btn-danger:not(:disabled) {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
+  border-color: var(--danger-fill);
   color: #fff;
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: var(--danger-hover);
-  border-color: var(--danger-hover);
+  background: var(--danger-fill-hover);
+  border-color: var(--danger-fill-hover);
 }
 
 /* "⋯" 溢出菜单：低频动作（清空完成 / 下载全部 / 主题三档）收在这里 */
@@ -1186,8 +1195,8 @@ body {
 
 /* 移除按钮 hover 红色警示 */
 .btn-mini.btn-remove:hover:not(:disabled) {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
+  border-color: var(--danger-fill);
   color: #fff;
 }
 
