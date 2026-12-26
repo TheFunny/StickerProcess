@@ -1,15 +1,30 @@
 name: CI
 
-# 门禁：clippy 两端零告警（本地约定见 AGENTS.md「Lint state」）。
-# 独立于 deploy-web.yml —— 不让一处 lint 挡住线上部署，但 PR/推送里可见。
+# 门禁与 Web 发布一体化：
+# - PR / push master 跑三端 clippy、双桌面单测、JS 单测与 Web 真实浏览器 E2E；
+# - 仅在 push master / 手动触发于 master 且 test-desktop + e2e-web 通过后
+#   部署 GitHub Pages（刻意不依赖 clippy-*：一处 lint 不挡线上部署，但正确性挡）。
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "AGENTS.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "AGENTS.md"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# PR 上新提交取消进行中的旧 CI；master 保留完整运行不被打断。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   # wasm 目标不需要 ffmpeg（build.rs 在非 desktop 特性下直接返回）
@@ -301,3 +316,46 @@ jobs:
 
       - name: Run headless Chrome E2E smoke test
         run: bash scripts/smoke-web.sh web-dist
+
+      - name: Upload web artifact for Pages deploy
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web-dist
+          path: web-dist
+          retention-days: 1
+          if-no-files-found: error
+
+  # Pages 源 = workflow（build_type: workflow）。
+  # 仅依赖 test-desktop 与 e2e-web，不依赖 clippy-*（lint 不挡部署，正确性挡），
+  # 且直接复用 e2e-web 验过的 web-dist，避免 push master 时重复跑测试与构建。
+  deploy-pages:
+    name: Deploy web to GitHub Pages
+    needs: [test-desktop, e2e-web]
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.out.outputs.page_url }}
+    steps:
+      - name: Download web artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: web-dist
+          path: web-dist
+
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: web-dist
+
+      - id: out
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
