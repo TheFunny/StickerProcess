@@ -16,8 +16,8 @@ mod steps;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
-/// 时长→系数表与默认分辨率的出厂值（config 与 Transcoder 共用一份，避免两处漂移）。
-pub use command::{DEFAULT_DURATION_FACTORS, DEFAULT_RESOLUTION};
+/// 时长→系数表、默认视频体积上限与默认分辨率的出厂值（config 与 Transcoder 共用一份，避免两处漂移）。
+pub use command::{DEFAULT_DURATION_FACTORS, DEFAULT_RESOLUTION, DEFAULT_VIDEO_MAX_SIZE_KB};
 pub use error::TranscodeError;
 
 /// 产物文件名里输入名主干的最大 UTF-8 字节数（防多字节 Emoji 文件名超过 255 字节段上限）。
@@ -84,8 +84,8 @@ impl Status {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Engine {
-    #[default]
     Sidecar,
+    #[default]
     Inprocess,
     Webcodecs,
     FfmpegWasm,
@@ -151,6 +151,8 @@ pub struct Transcoder {
     pub cancel_flag: Arc<AtomicBool>,
     /// 时长→默认系数表，区间固定：<1s, <2s, <3s, <5s, <8s, ≥8s（来自设置）。
     pub duration_factors: [f64; 6],
+    /// 视频目标大小上限（KB），作为码率计算基准（来自设置，默认 256 KB）。
+    pub video_max_size_kb: u32,
     /// 强制输出帧率（fps）；<=0 表示不强制。
     pub target_fps: f64,
     /// 目标分辨率宽（px）；0 表示不限宽（与 `target_height` 同为 0 时保持原分辨率）。
@@ -208,6 +210,7 @@ impl Transcoder {
             status: Status::Probing,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             duration_factors: command::DEFAULT_DURATION_FACTORS,
+            video_max_size_kb: command::DEFAULT_VIDEO_MAX_SIZE_KB,
             target_fps: 0.0,
             target_width: command::DEFAULT_RESOLUTION,
             target_height: command::DEFAULT_RESOLUTION,

@@ -168,7 +168,7 @@ impl Default for Settings {
         Self {
             output_dir: String::new(),
             max_retry: 3,
-            video_max_size_kb: 256,
+            video_max_size_kb: crate::transcoder::DEFAULT_VIDEO_MAX_SIZE_KB,
             image_max_size_kb: 512,
             video_width: default_resolution(),
             video_height: default_resolution(),
@@ -497,11 +497,11 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))] // toml 是桌面专属依赖（wasm 走 serde_json）
-    fn missing_engine_falls_back_to_sidecar() {
-        // 兼容旧版 settings.toml：缺 engine 键时用默认 sidecar
+    fn missing_engine_falls_back_to_inprocess() {
+        // 兼容旧版 settings.toml：缺 engine 键时用默认 inprocess（零外部依赖）
         let legacy = "output_dir = 'X'\nmax_retry = 2\nvideo_max_size_kb = 256\nimage_max_size_kb = 512\ntheme = 'light'\n";
         let parsed: Settings = toml::from_str(legacy).unwrap();
-        assert_eq!(parsed.engine, crate::transcoder::Engine::Sidecar);
+        assert_eq!(parsed.engine, crate::transcoder::Engine::Inprocess);
     }
 
     #[test]

@@ -70,31 +70,130 @@
     return total;
   };
 
+  // ---- 纯 JS 二进制头解析兜底（无 ImageDecoder 的 Safari / 旧浏览器）----
+  const toBytes = (data) => (data instanceof Uint8Array ? data : new Uint8Array(data));
+
+  // 解析 GIF 块序列，仅累加 Graphic Control Extension (0x21 0xF9) 的帧延时。
+  // 正确跳过色表、LZW 图像子块与扩展子块，避免图像载荷里的 21 F9 误触发。
+  function probeGifDurationBytes(raw) {
+    const b = toBytes(raw);
+    if (b.length < 13) return 0;
+    const sig = String.fromCharCode(b[0], b[1], b[2], b[3], b[4], b[5]);
+    if (sig !== "GIF87a" && sig !== "GIF89a") return 0;
+    let pos = 13;
+    const packed = b[10];
+    if (packed & 0x80) {
+      pos += 3 * (1 << ((packed & 0x07) + 1));
+    }
+    const skipSubBlocks = () => {
+      while (pos < b.length) {
+        const len = b[pos++];
+        if (len === 0) break;
+        pos += len;
+      }
+    };
+    let total = 0;
+    let frames = 0;
+    let pendingDelayCs = null;
+    while (pos < b.length) {
+      const intro = b[pos++];
+      if (intro === 0x3b) break; // Trailer
+      if (intro === 0x21) {
+        if (pos >= b.length) break;
+        const label = b[pos++];
+        if (label === 0xf9 && pos + 5 <= b.length && b[pos] === 4) {
+          pendingDelayCs = b[pos + 2] | (b[pos + 3] << 8);
+          pos += 5;
+          if (pos < b.length && b[pos] === 0) pos++;
+        } else {
+          skipSubBlocks();
+        }
+      } else if (intro === 0x2c) {
+        if (pos + 9 > b.length) break;
+        const lct = b[pos + 8];
+        pos += 9;
+        if (lct & 0x80) {
+          pos += 3 * (1 << ((lct & 0x07) + 1));
+        }
+        if (pos >= b.length) break;
+        pos++; // LZW minimum code size
+        skipSubBlocks();
+        frames++;
+        const cs = pendingDelayCs ?? 0;
+        total += cs > 0 ? cs / 100 : 0.1;
+        pendingDelayCs = null;
+      } else {
+        break;
+      }
+    }
+    return frames > 0 ? total : 0;
+  }
+
+  // 解析 PNG chunk：检查 acTL（num_frames > 1 判定 APNG）并累加 fcTL 帧延时。
+  function probePngApngBytes(raw) {
+    const b = toBytes(raw);
+    if (
+      b.length < 8 ||
+      b[0] !== 0x89 || b[1] !== 0x50 || b[2] !== 0x4e || b[3] !== 0x47 ||
+      b[4] !== 0x0d || b[5] !== 0x0a || b[6] !== 0x1a || b[7] !== 0x0a
+    ) {
+      return { duration: 0, apng: false };
+    }
+    const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    let pos = 8;
+    let numFrames = 0;
+    let duration = 0;
+    while (pos + 12 <= b.length) {
+      const len = view.getUint32(pos, false);
+      const type = String.fromCharCode(b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]);
+      const dataStart = pos + 8;
+      if (dataStart + len + 4 > b.length) break;
+      if (type === "acTL" && len >= 8) {
+        numFrames = view.getUint32(dataStart, false);
+      } else if (type === "fcTL" && len >= 26) {
+        const delayNum = view.getUint16(dataStart + 20, false);
+        const delayDen = view.getUint16(dataStart + 22, false) || 100;
+        duration += delayNum > 0 ? delayNum / delayDen : 0.1;
+      } else if (type === "IEND") {
+        break;
+      }
+      pos = dataStart + len + 4;
+    }
+    if (numFrames <= 1) return { duration: 0, apng: false };
+    return { duration, apng: true };
+  }
+
   // ---- 统一原生探测（GIF/APNG/MP4/图片）：不加载任何引擎、不依赖 VideoEncoder ----
   // 返回 { duration: 秒, apng: bool }。0/false 表示未知/否。
-  // GIF 用 ImageDecoder 累加帧时长；PNG 靠 frameCount>1 判 APNG；MP4/WebM 走 <video> 元数据。
+  // 优先用 ImageDecoder；Safari 等缺 ImageDecoder 的浏览器自动退回纯 JS 块解析。
   window.stickerNativeProbe = async (name, data) => {
     try {
       const ext = extOf(name);
       if (ext === "gif") {
-        const d = new ImageDecoder({ data, type: "image/gif" });
-        try {
-          await d.tracks.ready;
-          return { duration: await sumFrameDurations(d), apng: false };
-        } finally {
-          d.close?.();
+        if (typeof ImageDecoder !== "undefined") {
+          const d = new ImageDecoder({ data, type: "image/gif" });
+          try {
+            await d.tracks.ready;
+            return { duration: await sumFrameDurations(d), apng: false };
+          } finally {
+            d.close?.();
+          }
         }
+        return { duration: probeGifDurationBytes(data), apng: false };
       }
       if (ext === "png" || ext === "apng") {
-        const d = new ImageDecoder({ data, type: "image/png" });
-        try {
-          await d.tracks.ready;
-          // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
-          if (d.tracks.selectedTrack.frameCount <= 1) return { duration: 0, apng: false };
-          return { duration: await sumFrameDurations(d), apng: true };
-        } finally {
-          d.close?.();
+        if (typeof ImageDecoder !== "undefined") {
+          const d = new ImageDecoder({ data, type: "image/png" });
+          try {
+            await d.tracks.ready;
+            // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
+            if (d.tracks.selectedTrack.frameCount <= 1) return { duration: 0, apng: false };
+            return { duration: await sumFrameDurations(d), apng: true };
+          } finally {
+            d.close?.();
+          }
         }
+        return probePngApngBytes(data);
       }
       if (ext === "mp4" || ext === "webm") {
         const url = URL.createObjectURL(new Blob([data], { type: ext === "webm" ? "video/webm" : "video/mp4" }));
@@ -196,31 +295,105 @@
     };
   };
 
-  // ---- 图片 → PNG：解码首帧 → canvas 缩放 → PNG 字节（无损）----
+  // ---- 图片 → PNG：解码首帧（ImageDecoder → createImageBitmap → <img>）→ canvas 缩放 → PNG ----
+  async function decodeFirstImageFrame(data, mime) {
+    if (typeof ImageDecoder !== "undefined") {
+      const decoder = new ImageDecoder({ data, type: mime });
+      try {
+        await decoder.tracks.ready;
+        const { image } = await decoder.decode({ frameIndex: 0 });
+        return {
+          source: image,
+          width: image.displayWidth,
+          height: image.displayHeight,
+          release() {
+            image.close();
+            decoder.close?.();
+          },
+        };
+      } catch (err) {
+        decoder.close?.();
+        throw err;
+      }
+    }
+    const blob = new Blob([data], { type: mime });
+    if (typeof createImageBitmap === "function") {
+      const bmp = await createImageBitmap(blob);
+      return {
+        source: bmp,
+        width: bmp.width,
+        height: bmp.height,
+        release() { bmp.close?.(); },
+      };
+    }
+    if (typeof document !== "undefined") {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = document.createElement("img");
+        img.src = url;
+        if (typeof img.decode === "function") {
+          await img.decode();
+        } else {
+          await new Promise((res, rej) => {
+            img.onload = res;
+            img.onerror = () => rej(new Error("image decode failed"));
+          });
+        }
+        return {
+          source: img,
+          width: img.naturalWidth || img.width,
+          height: img.naturalHeight || img.height,
+          release() { URL.revokeObjectURL(url); },
+        };
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        throw err;
+      }
+    }
+    throw new Error("no image decoder available in this browser");
+  }
+
+  async function renderCanvasToPng(source, width, height, onProgress) {
+    if (
+      typeof OffscreenCanvas !== "undefined" &&
+      typeof OffscreenCanvas.prototype.convertToBlob === "function"
+    ) {
+      const c = new OffscreenCanvas(width, height);
+      const ctx = c.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(source, 0, 0, width, height);
+      onProgress(0.9);
+      const blob = await c.convertToBlob({ type: "image/png" });
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+    if (typeof document !== "undefined") {
+      const c = document.createElement("canvas");
+      c.width = width;
+      c.height = height;
+      const ctx = c.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(source, 0, 0, width, height);
+      onProgress(0.9);
+      const blob = await new Promise((res, rej) => {
+        c.toBlob((b) => (b ? res(b) : rej(new Error("canvas toBlob failed"))), "image/png");
+      });
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+    throw new Error("no canvas PNG encoder available in this browser");
+  }
+
   async function transcodeImage(data, name, maxW, maxH, onProgress) {
     const mime = MIME_BY_EXT[extOf(name)] || "image/png";
-    const decoder = new ImageDecoder({ data, type: mime });
-    let dims;
+    const decoded = await decodeFirstImageFrame(data, mime);
     try {
-      await decoder.tracks.ready;
-      const { image } = await decoder.decode({ frameIndex: 0 });
-      try {
-        dims = fitDims(image.displayWidth, image.displayHeight, maxW, maxH, false);
-        const c = new OffscreenCanvas(dims.width, dims.height);
-        const ctx = c.getContext("2d");
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "high";
-        ctx.drawImage(image, 0, 0, dims.width, dims.height);
-        onProgress(0.9);
-        const blob = await c.convertToBlob({ type: "image/png" });
-        const out = new Uint8Array(await blob.arrayBuffer());
-        onProgress(1);
-        return out;
-      } finally {
-        image.close();
-      }
+      const dims = fitDims(decoded.width, decoded.height, maxW, maxH, false);
+      const out = await renderCanvasToPng(decoded.source, dims.width, dims.height, onProgress);
+      onProgress(1);
+      return out;
     } finally {
-      decoder.close?.();
+      decoded.release();
     }
   }
 

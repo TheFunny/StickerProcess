@@ -252,3 +252,130 @@ test("native probe resolves Chrome Infinity duration webm via seek fallback", as
   const res = await global.stickerNativeProbe("stream.webm", new Uint8Array([1]).buffer);
   assert.deepEqual(res, { duration: 2.75, apng: false });
 });
+
+test("native probe falls back to binary GIF parser when ImageDecoder is unavailable", async () => {
+  const prevDecoder = global.ImageDecoder;
+  global.ImageDecoder = undefined;
+  global.window = global;
+  try {
+    // Minimal GIF89a with 2 frames: 50cs (0.5s) + 0cs (0.1s fallback), plus fake 21 F9 inside image data
+    const gif = new Uint8Array([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+      1, 0, 1, 0, 0x00, 0, 0,             // LSD (no GCT)
+      0x21, 0xf9, 4, 0, 50, 0, 0, 0,      // GCE: delay = 50cs = 0.5s
+      0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,    // Image descriptor 1
+      2, 2, 0x21, 0xf9, 0,                // LZW min=2, 1 sub-block containing 21 F9, terminator
+      0x21, 0xf9, 4, 0, 0, 0, 0, 0,       // GCE: delay = 0cs -> 0.1s fallback
+      0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,    // Image descriptor 2
+      2, 1, 0x00, 0,                      // LZW data
+      0x3b,                               // Trailer
+    ]);
+    (0, eval)(source);
+    const res = await global.stickerNativeProbe("safari.gif", gif);
+    assert.equal(res.apng, false);
+    assert.ok(Math.abs(res.duration - 0.6) < 1e-9, `expected 0.6s, got ${res.duration}`);
+  } finally {
+    global.ImageDecoder = prevDecoder;
+  }
+});
+
+test("native probe falls back to PNG chunk parser for APNG and static PNG without ImageDecoder", async () => {
+  const prevDecoder = global.ImageDecoder;
+  global.ImageDecoder = undefined;
+  global.window = global;
+  const chunk = (type, payload) => {
+    const out = new Uint8Array(12 + payload.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, payload.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, 8);
+    return out;
+  };
+  const concat = (...arrs) => {
+    const out = new Uint8Array(arrs.reduce((n, a) => n + a.length, 0));
+    let off = 0;
+    for (const a of arrs) { out.set(a, off); off += a.length; }
+    return out;
+  };
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const fctl = (num, den) => {
+    const p = new Uint8Array(26);
+    const v = new DataView(p.buffer);
+    v.setUint16(20, num, false);
+    v.setUint16(22, den, false);
+    return chunk("fcTL", p);
+  };
+  const actl = (frames) => {
+    const p = new Uint8Array(8);
+    new DataView(p.buffer).setUint32(0, frames, false);
+    return chunk("acTL", p);
+  };
+  try {
+    (0, eval)(source);
+    const apng = concat(sig, actl(2), fctl(1, 2), fctl(25, 100), chunk("IEND", new Uint8Array(0)));
+    const animRes = await global.stickerNativeProbe("anim.png", apng);
+    assert.equal(animRes.apng, true);
+    assert.ok(Math.abs(animRes.duration - 0.75) < 1e-9, `expected 0.75s, got ${animRes.duration}`);
+
+    const still = concat(sig, chunk("IHDR", new Uint8Array(13)), chunk("IEND", new Uint8Array(0)));
+    const stillRes = await global.stickerNativeProbe("still.png", still);
+    assert.deepEqual(stillRes, { duration: 0, apng: false });
+  } finally {
+    global.ImageDecoder = prevDecoder;
+  }
+});
+
+test("image transcode falls back to createImageBitmap and HTMLCanvasElement when ImageDecoder/OffscreenCanvas are missing", async () => {
+  const prevDecoder = global.ImageDecoder;
+  const prevOffscreen = global.OffscreenCanvas;
+  const prevBitmap = global.createImageBitmap;
+  const prevDoc = global.document;
+  global.ImageDecoder = undefined;
+  global.OffscreenCanvas = undefined;
+  let bitmapClosed = 0;
+  let canvasDims = null;
+  global.createImageBitmap = async () => ({
+    width: 1000,
+    height: 500,
+    close() { bitmapClosed += 1; },
+  });
+  global.document = {
+    createElement(tag) {
+      assert.equal(tag, "canvas");
+      const el = {
+        width: 0,
+        height: 0,
+        getContext() {
+          canvasDims = { w: el.width, h: el.height };
+          return { drawImage() {} };
+        },
+        toBlob(cb) {
+          cb({ async arrayBuffer() { return new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer; } });
+        },
+      };
+      return el;
+    },
+  };
+  global.window = global;
+  try {
+    (0, eval)(source);
+    const out = await global.stickerWebcodecsTranscode(
+      new Uint8Array([1, 2, 3]),
+      "photo.jpg",
+      0,
+      0,
+      "image",
+      512,
+      512,
+      () => {},
+    );
+    assert.deepEqual(canvasDims, { w: 512, h: 256 });
+    assert.equal(bitmapClosed, 1);
+    assert.equal(out.byteLength, 4);
+  } finally {
+    global.ImageDecoder = prevDecoder;
+    global.OffscreenCanvas = prevOffscreen;
+    global.createImageBitmap = prevBitmap;
+    global.document = prevDoc;
+  }
+});

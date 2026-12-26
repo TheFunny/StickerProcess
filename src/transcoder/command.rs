@@ -9,8 +9,8 @@ use crate::media::VideoType;
 #[cfg(feature = "desktop")]
 use ffmpeg_sidecar::command::FfmpegCommand;
 
-/// 视频码率基准（bps）：256 KB 贴纸换算为比特 / 时长。
-const BITRATE_BASE_BYTES: f64 = 256.0 * 1024.0;
+/// 默认视频目标体积上限（KB），也是 Telegram 动态贴纸上限。
+pub const DEFAULT_VIDEO_MAX_SIZE_KB: u32 = 256;
 
 /// VP9 恒定质量模式的目标质量（越低质量越高、体积越大）。
 #[cfg(feature = "desktop")]
@@ -43,9 +43,9 @@ pub(super) fn scale_filter(width: u32, height: u32) -> Option<String> {
 /// 时长→默认系数表（设置面板的出厂值，也是 `Transcoder::new` 的初值）。
 pub const DEFAULT_DURATION_FACTORS: [f64; 6] = [1.2, 1.1, 1.0, 0.9, 0.8, 0.7];
 
-/// 目标码率 = 贴纸比特数 / 视频时长。
-pub(super) fn target_bitrate_bps(duration: f64) -> f64 {
-    BITRATE_BASE_BYTES * 8.0 / duration
+/// 目标码率 = 目标体积比特数 / 视频时长。
+pub(super) fn target_bitrate_bps(duration: f64, max_size_kb: u32) -> f64 {
+    f64::from(max_size_kb.max(1)) * 1024.0 * 8.0 / duration
 }
 
 /// 时长→默认系数查表，区间固定：<1s, <2s, <3s, <5s, <8s, ≥8s。
@@ -129,8 +129,11 @@ impl Transcoder {
     ) -> Result<(f64, u32), TranscodeError> {
         let duration = self.effective_duration()?;
         let factor = self.resolve_factor(duration, v_type);
-        let bitrate =
-            quantized_bitrate(target_bitrate_bps(duration), factor).max(MIN_VIDEO_BITRATE_BPS);
+        let bitrate = quantized_bitrate(
+            target_bitrate_bps(duration, self.video_max_size_kb),
+            factor,
+        )
+        .max(MIN_VIDEO_BITRATE_BPS);
         Ok((duration, bitrate))
     }
 }
@@ -217,8 +220,33 @@ mod tests {
     #[test]
     fn bitrate_base_matches_sticker_budget() {
         // 256KB*8/1s = 2097152 bps
-        assert_eq!(target_bitrate_bps(1.0), 2_097_152.0);
-        assert!((target_bitrate_bps(2.0) - 1_048_576.0).abs() < f64::EPSILON);
+        assert_eq!(target_bitrate_bps(1.0, 256), 2_097_152.0);
+        assert!((target_bitrate_bps(2.0, 256) - 1_048_576.0).abs() < f64::EPSILON);
+        // 跟随自定义体积上限按比例缩放
+        assert_eq!(target_bitrate_bps(1.0, 512), 4_194_304.0);
+        assert_eq!(target_bitrate_bps(1.0, 128), 1_048_576.0);
+    }
+
+    #[test]
+    fn video_bitrate_scales_with_video_max_size_kb() {
+        use crate::media::MediaFile;
+        let mut t_default = Transcoder::new(MediaFile::from_bytes(vec![1], "a.mp4".into()));
+        t_default.media_file.set_duration(2.0);
+        let (_, bv_256) = t_default.video_bitrate(&VideoType::Mp4).unwrap();
+
+        let mut t_double = Transcoder::new(MediaFile::from_bytes(vec![1], "a.mp4".into()));
+        t_double.media_file.set_duration(2.0);
+        t_double.video_max_size_kb = 512;
+        let (_, bv_512) = t_double.video_bitrate(&VideoType::Mp4).unwrap();
+
+        let mut t_half = Transcoder::new(MediaFile::from_bytes(vec![1], "a.mp4".into()));
+        t_half.media_file.set_duration(2.0);
+        t_half.video_max_size_kb = 128;
+        let (_, bv_128) = t_half.video_bitrate(&VideoType::Mp4).unwrap();
+
+        assert_eq!(bv_256, 1_048_570);
+        assert_eq!(bv_512, 2_097_150);
+        assert_eq!(bv_128, 524_280);
     }
 
     #[test]

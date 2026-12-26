@@ -76,6 +76,7 @@ pub fn SettingsPanel() -> Element {
                             .unwrap_or_default()
                     });
                 },
+                option { value: "inprocess", "In-process (libav)" }
                 option {
                     value: "sidecar",
                     disabled: !sidecar_available,
@@ -85,7 +86,6 @@ pub fn SettingsPanel() -> Element {
                         "Sidecar (ffmpeg){unavailable_suffix}"
                     }
                 }
-                option { value: "inprocess", "In-process (libav)" }
             }
         }
     };

@@ -409,20 +409,20 @@ mod web {
             ),
             CompatRow::new(
                 "ImageDecoder",
-                flag(d.image_decoder),
+                degraded(d.image_decoder),
                 if d.image_decoder {
                     "available"
                 } else {
-                    "missing — images and GIF/APNG probing fail (Firefox < 133, Safari)"
+                    "missing — images use createImageBitmap/Canvas and GIF/APNG probe uses header parser"
                 },
             ),
             CompatRow::new(
                 "OffscreenCanvas.convertToBlob",
-                flag(d.offscreen_canvas),
+                degraded(d.offscreen_canvas),
                 if d.offscreen_canvas {
                     "available"
                 } else {
-                    "missing — the image path is unavailable"
+                    "missing — images fall back to HTMLCanvasElement.toBlob"
                 },
             ),
         ]
@@ -487,14 +487,6 @@ mod web {
                 CompatRow::new(label, CompatState::Info, detail)
             })
             .collect()
-    }
-
-    fn flag(ok: bool) -> CompatState {
-        if ok {
-            CompatState::Ok
-        } else {
-            CompatState::Fail
-        }
     }
 
     /// 长度截断（按字符，不切坏 UTF-8）。
