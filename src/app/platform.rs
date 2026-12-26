@@ -5,6 +5,7 @@ use crate::components::toast::ToastKind;
 #[cfg(target_arch = "wasm32")]
 use crate::transcoder::Status;
 use dioxus::prelude::*;
+use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
@@ -19,30 +20,28 @@ pub(super) fn sync_preview_allowlist(list: &[TaskEntry]) {
 
 /// 系统文件管理器展示名（工具栏打开目录提示用）。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn file_manager_name() -> &'static str {
+pub fn file_manager_name(locale: &str) -> Cow<'static, str> {
     if cfg!(target_os = "macos") {
-        "Finder"
+        crate::i18n::tr!(locale, "platform.finder")
     } else if cfg!(target_os = "windows") {
-        "Explorer"
+        crate::i18n::tr!(locale, "platform.explorer")
     } else {
-        "File Manager"
+        crate::i18n::tr!(locale, "platform.file_manager")
     }
 }
 
 /// 产物操作按钮文案：桌面按系统显示 "Reveal in …"，Web 显示下载文案。
-pub fn output_action_label(web_label: &'static str) -> &'static str {
+pub fn output_action_label(locale: &str, web_label: Cow<'static, str>) -> Cow<'static, str> {
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = locale;
         web_label
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = web_label;
-        match file_manager_name() {
-            "Finder" => "Reveal in Finder",
-            "Explorer" => "Reveal in Explorer",
-            _ => "Reveal in File Manager",
-        }
+        let manager = file_manager_name(locale);
+        crate::i18n::tr!(locale, "platform.reveal_in", manager = manager)
     }
 }
 

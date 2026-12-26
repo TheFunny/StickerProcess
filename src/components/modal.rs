@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn Modal(
-    aria_label: &'static str,
+    #[props(into)] aria_label: String,
     modal_class: &'static str,
     on_close: EventHandler<()>,
     #[props(default)] on_keydown: Option<EventHandler<Event<KeyboardData>>>,

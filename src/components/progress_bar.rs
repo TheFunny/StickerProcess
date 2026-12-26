@@ -1,52 +1,65 @@
 //! 总体进度条：按已完成数 / 总数推进，支持桌面端多任务并行进度汇总。
 
 use crate::app::{ActiveTask, UiState};
+use crate::i18n::{tr, use_locale};
 use dioxus::prelude::*;
 
 fn format_progress_meta(
     cancelling: bool,
     active: &[ActiveTask],
     stage: Option<&str>,
+    locale: &str,
 ) -> String {
     if cancelling {
-        return "Cancelling…".to_string();
+        return tr!(locale, "common.cancelling").into_owned();
     }
     match (active, stage) {
-        ([single], Some(st)) => format!("{} \u{00b7} {st}", single.name),
-        ([single], None) if single.retry > 0 => {
-            format!(
-                "{} \u{00b7} Retry {}/{}",
-                single.name, single.retry, single.max_retry
-            )
-        }
+        ([single], Some(st)) => tr!(
+            locale,
+            "progress.single_stage",
+            name = single.name,
+            stage = st
+        )
+        .into_owned(),
+        ([single], None) if single.retry > 0 => tr!(
+            locale,
+            "progress.single_retry",
+            name = single.name,
+            retry = single.retry,
+            max = single.max_retry
+        )
+        .into_owned(),
         ([single], None) => single.name.clone(),
-        ([first, rest @ ..], Some(st)) => {
-            format!(
-                "{} running \u{00b7} {} +{} \u{00b7} {st}",
-                1 + rest.len(),
-                first.name,
-                rest.len()
-            )
-        }
-        ([first, rest @ ..], None) => {
-            format!(
-                "{} running \u{00b7} {} +{}",
-                1 + rest.len(),
-                first.name,
-                rest.len()
-            )
-        }
+        ([first, rest @ ..], Some(st)) => tr!(
+            locale,
+            "progress.multi_stage",
+            count = 1 + rest.len(),
+            first = first.name,
+            rest = rest.len(),
+            stage = st
+        )
+        .into_owned(),
+        ([first, rest @ ..], None) => tr!(
+            locale,
+            "progress.multi",
+            count = 1 + rest.len(),
+            first = first.name,
+            rest = rest.len()
+        )
+        .into_owned(),
         ([], Some(st)) => st.to_string(),
-        ([], None) => "Processing…".to_string(),
+        ([], None) => tr!(locale, "progress.processing").into_owned(),
     }
 }
 
 #[component]
 pub fn ProgressBar() -> Element {
     let ctx = use_context::<UiState>();
+    let locale = use_locale();
     if !ctx.running.cloned() {
         return rsx! {};
     }
+    let loc = locale();
     let fraction = ctx.overall_progress.cloned().clamp(0.0, 1.0);
     let overall_pct = (fraction * 100.0).round();
     let total = ctx.tasks.read().len();
@@ -67,7 +80,7 @@ pub fn ProgressBar() -> Element {
     };
     let cancelling = ctx.cancel.cloned();
     let stage = ctx.active_stage.cloned();
-    let meta_text = format_progress_meta(cancelling, &active, stage);
+    let meta_text = format_progress_meta(cancelling, &active, stage, loc);
 
     rsx! {
         div { class: "progress-stack",
@@ -104,15 +117,29 @@ mod tests {
             max_retry: 3,
         };
         assert_eq!(
-            format_progress_meta(true, std::slice::from_ref(&active), Some("Loading FFmpeg engine…")),
+            format_progress_meta(
+                true,
+                std::slice::from_ref(&active),
+                Some("Loading FFmpeg engine…"),
+                "en"
+            ),
             "Cancelling…"
         );
         assert_eq!(
-            format_progress_meta(false, std::slice::from_ref(&active), Some("Loading FFmpeg engine…")),
+            format_progress_meta(true, std::slice::from_ref(&active), None, "zh-CN"),
+            "正在取消…"
+        );
+        assert_eq!(
+            format_progress_meta(
+                false,
+                std::slice::from_ref(&active),
+                Some("Loading FFmpeg engine…"),
+                "en"
+            ),
             "cat.gif · Loading FFmpeg engine…"
         );
         assert_eq!(
-            format_progress_meta(false, std::slice::from_ref(&active), None),
+            format_progress_meta(false, std::slice::from_ref(&active), None, "en"),
             "cat.gif"
         );
         let retrying = ActiveTask {
@@ -122,8 +149,12 @@ mod tests {
             max_retry: 3,
         };
         assert_eq!(
-            format_progress_meta(false, std::slice::from_ref(&retrying), None),
+            format_progress_meta(false, std::slice::from_ref(&retrying), None, "en"),
             "cat.gif · Retry 2/3"
+        );
+        assert_eq!(
+            format_progress_meta(false, std::slice::from_ref(&retrying), None, "zh-CN"),
+            "cat.gif · 第 2/3 次重试"
         );
         let second = ActiveTask {
             id: 3,
@@ -132,9 +163,9 @@ mod tests {
             max_retry: 3,
         };
         assert_eq!(
-            format_progress_meta(false, &[active, second], None),
+            format_progress_meta(false, &[active, second], None, "en"),
             "2 running · cat.gif +1"
         );
-        assert_eq!(format_progress_meta(false, &[], None), "Processing…");
+        assert_eq!(format_progress_meta(false, &[], None, "en"), "Processing…");
     }
 }

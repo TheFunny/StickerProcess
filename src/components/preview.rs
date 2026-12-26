@@ -12,6 +12,7 @@
 
 use crate::app::{TaskEntry, UiState};
 use crate::components::modal::Modal;
+use crate::i18n::{tr, use_locale};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::preview;
 use dioxus::prelude::*;
@@ -35,6 +36,7 @@ fn input_is_video(path: &str) -> bool {
 #[component]
 pub fn PreviewModal() -> Element {
     let mut ctx = use_context::<UiState>();
+    let locale = use_locale();
     let mut bg_mode = use_signal(|| "checker");
     // 桌面输出直接走 preview://；web 侧输出用 Blob URL，避免 base64 放大。
     #[cfg(target_arch = "wasm32")]
@@ -68,6 +70,8 @@ pub fn PreviewModal() -> Element {
     let Some(entry) = entry else {
         return rsx! {};
     };
+
+    let loc = locale();
 
     // 上限来自设置（超限判定与任务行一致）
     let (video_limit, image_limit) = {
@@ -155,14 +159,18 @@ pub fn PreviewModal() -> Element {
     let input_video = input_is_video(&entry.mirror.input_path);
 
     let input_kb = crate::app::format_bytes(entry.mirror.input_size);
+    let input_side_label = tr!(loc, "preview.input_label", size = input_kb);
     let output_side_label = entry
         .mirror
         .output_size
-        .map(|s| format!("Output ({})", crate::app::format_bytes(s)))
-        .unwrap_or_else(|| "Output".into());
-    let compare = compare_text(&entry, ratio);
+        .map(|s| {
+            let size = crate::app::format_bytes(s);
+            tr!(loc, "preview.output_label_size", size = size)
+        })
+        .unwrap_or_else(|| tr!(loc, "preview.output_label"));
+    let compare = compare_text(&entry, ratio, loc);
     // 产物动作的平台差异（桌面定位 / web 下载）
-    let output_action = crate::app::output_action_label("Download");
+    let output_action = crate::app::output_action_label(loc, tr!(loc, "preview.download"));
     // data URL 已同步生成：Done/SizeExcess 时必有值；仅剩极端竞态兜底
     let show_loading = matches!(
         entry.mirror.status,
@@ -174,9 +182,24 @@ pub fn PreviewModal() -> Element {
     };
     let bg_cls = bg_mode();
     let out_entry = entry.clone();
+
+    let preview_title = tr!(loc, "preview.title");
+    let prev_title = tr!(loc, "preview.prev_title");
+    let prev_aria = tr!(loc, "preview.prev_aria");
+    let next_title = tr!(loc, "preview.next_title");
+    let next_aria = tr!(loc, "preview.next_aria");
+    let bg_aria = tr!(loc, "preview.bg_aria");
+    let bg_options = [
+        ("checker", tr!(loc, "preview.bg_checker")),
+        ("light", tr!(loc, "preview.bg_light")),
+        ("dark", tr!(loc, "preview.bg_dark")),
+    ];
+    let close_title = tr!(loc, "common.close");
+    let close_aria = tr!(loc, "preview.close_aria");
+
     rsx! {
         Modal {
-            aria_label: "Preview",
+            aria_label: preview_title.clone().into_owned(),
             modal_class: "modal preview-modal",
             on_close: move |_| ctx.close_preview(),
             on_keydown: move |evt: Event<KeyboardData>| {
@@ -194,12 +217,12 @@ pub fn PreviewModal() -> Element {
             },
             div { class: "modal-head",
                     div { class: "preview-head-left",
-                        h2 { class: "modal-title", "Preview" }
+                        h2 { class: "modal-title", "{preview_title}" }
                         span { class: "preview-count", "{index + 1} / {total}" }
                         button {
                             class: "btn btn-mini btn-icon",
-                            title: "Previous task (\u{2190})",
-                            "aria-label": "Previous task",
+                            title: "{prev_title}",
+                            "aria-label": "{prev_aria}",
                             disabled: index == 0,
                             onclick: move |_| {
                                 if index > 0 {
@@ -210,8 +233,8 @@ pub fn PreviewModal() -> Element {
                         }
                         button {
                             class: "btn btn-mini btn-icon",
-                            title: "Next task (\u{2192})",
-                            "aria-label": "Next task",
+                            title: "{next_title}",
+                            "aria-label": "{next_aria}",
                             disabled: index + 1 >= total,
                             onclick: move |_| {
                                 if index + 1 < total {
@@ -222,8 +245,8 @@ pub fn PreviewModal() -> Element {
                         }
                     }
                     div { class: "preview-head-right",
-                        div { class: "preview-bg-toggle", role: "group", "aria-label": "Preview background",
-                            for (mode, label) in [("checker", "Checker"), ("light", "Light"), ("dark", "Dark")] {
+                        div { class: "preview-bg-toggle", role: "group", "aria-label": "{bg_aria}",
+                            for (mode, label) in bg_options {
                                 button {
                                     key: "{mode}",
                                     class: if bg_cls == mode {
@@ -238,8 +261,8 @@ pub fn PreviewModal() -> Element {
                         }
                         button {
                             class: "btn icon",
-                            title: "Close",
-                            "aria-label": "Close preview",
+                            title: "{close_title}",
+                            "aria-label": "{close_aria}",
                             onclick: move |_| ctx.close_preview(),
                             crate::components::icon::IconClose {}
                         }
@@ -253,7 +276,7 @@ pub fn PreviewModal() -> Element {
 
                 div { class: "preview-grid",
                     div { class: "preview-pane bg-{bg_cls}",
-                        span { class: "label", "Input ({input_kb})" }
+                        span { class: "label", "{input_side_label}" }
                         if input_video {
                             video {
                                 src: "{input_url}",
@@ -267,7 +290,7 @@ pub fn PreviewModal() -> Element {
                     }
                     div { class: "preview-pane bg-{bg_cls}",
                         span { class: "label", "{output_side_label}" }
-                        {render_output(output_url.as_deref(), entry.mirror.is_video, show_loading)}
+                        {render_output(output_url.as_deref(), entry.mirror.is_video, show_loading, loc)}
                     }
                 }
 
@@ -337,10 +360,10 @@ fn release_cache(cache: &RefCell<Option<((String, u64), String)>>) {
 }
 
 /// 对比行文案：未转码 / 达标 / 超限（含体积变化百分比）。
-fn compare_text(entry: &TaskEntry, ratio: Option<f64>) -> String {
+fn compare_text(entry: &TaskEntry, ratio: Option<f64>, locale: &str) -> String {
     let input = crate::app::format_bytes(entry.mirror.input_size);
     let Some(out) = entry.mirror.output_size else {
-        return format!("{input} \u{2192} not transcoded");
+        return tr!(locale, "preview.compare_not_transcoded", input = input).into_owned();
     };
     let delta = if entry.mirror.input_size > 0 {
         let pct = ((out as f64 - entry.mirror.input_size as f64)
@@ -358,15 +381,33 @@ fn compare_text(entry: &TaskEntry, ratio: Option<f64>) -> String {
     let arrow = format!("{input} \u{2192} {}{delta}", crate::app::format_bytes(out));
     match ratio {
         // 超限时不能再说 "within limit"（原先只有颜色变红，文字照旧）
-        Some(r) if r > 1.0 => format!("{arrow}  \u{2717} over limit ({r:.2}x)"),
-        Some(r) => format!("{arrow}  \u{2713} within limit ({r:.2}x)"),
+        Some(r) if r > 1.0 => {
+            let ratio_s = format!("{r:.2}");
+            tr!(
+                locale,
+                "preview.compare_over_limit",
+                arrow = arrow,
+                ratio = ratio_s
+            )
+            .into_owned()
+        }
+        Some(r) => {
+            let ratio_s = format!("{r:.2}");
+            tr!(
+                locale,
+                "preview.compare_within_limit",
+                arrow = arrow,
+                ratio = ratio_s
+            )
+            .into_owned()
+        }
         None => arrow,
     }
 }
 
 /// 输出侧内容：有 data URL 按类型渲染；已完成但还在编码 → Loading；否则占位。
 /// 收 &str：data URL 可达 ~699KB，调用方正处在渲染路径上，不为传参再拷一次。
-fn render_output(url: Option<&str>, is_video: bool, loading: bool) -> Element {
+fn render_output(url: Option<&str>, is_video: bool, loading: bool, locale: &str) -> Element {
     match url {
         Some(url) if is_video => rsx! {
             video {
@@ -379,12 +420,18 @@ fn render_output(url: Option<&str>, is_video: bool, loading: bool) -> Element {
         Some(url) => rsx! {
             img { src: "{url}" }
         },
-        None if loading => rsx! {
-            div { class: "preview-empty", "Loading…" }
-        },
-        None => rsx! {
-            div { class: "preview-empty", "Not transcoded yet" }
-        },
+        None if loading => {
+            let text = tr!(locale, "common.loading");
+            rsx! {
+                div { class: "preview-empty", "{text}" }
+            }
+        }
+        None => {
+            let text = tr!(locale, "preview.not_transcoded_yet");
+            rsx! {
+                div { class: "preview-empty", "{text}" }
+            }
+        }
     }
 }
 
@@ -399,17 +446,22 @@ mod tests {
     fn compare_text_includes_percentage_delta() {
         let mut entry = TaskEntry::new(MediaFile::new(Path::new("a.mp4")));
         entry.mirror.input_size = 100 * 1024;
-        assert_eq!(compare_text(&entry, None), "100.00 KB → not transcoded");
+        assert_eq!(compare_text(&entry, None, "en"), "100.00 KB → not transcoded");
+        assert_eq!(compare_text(&entry, None, "zh-CN"), "100.00 KB → 尚未转码");
 
         entry.mirror.output_size = Some(29 * 1024);
         assert_eq!(
-            compare_text(&entry, Some(0.5)),
+            compare_text(&entry, Some(0.5), "en"),
             "100.00 KB → 29.00 KB (-71%)  ✓ within limit (0.50x)"
+        );
+        assert_eq!(
+            compare_text(&entry, Some(0.5), "zh-CN"),
+            "100.00 KB → 29.00 KB (-71%)  ✓ 符合限制 (0.50x)"
         );
 
         entry.mirror.output_size = Some(112 * 1024);
         assert_eq!(
-            compare_text(&entry, Some(1.1)),
+            compare_text(&entry, Some(1.1), "en"),
             "100.00 KB → 112.00 KB (+12%)  ✗ over limit (1.10x)"
         );
     }

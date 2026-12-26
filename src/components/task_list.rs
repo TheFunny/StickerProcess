@@ -5,12 +5,15 @@
 
 use crate::app::{TaskEntry, UiState};
 use crate::components::number_field::NumberInput;
+use crate::i18n::{tr, use_locale};
 use crate::transcoder::Status;
 use dioxus::prelude::*;
 
 #[component]
 pub fn TaskList() -> Element {
     let ctx = use_context::<UiState>();
+    let locale = use_locale();
+    let loc = locale();
     let rows: Vec<(usize, u64)> = ctx
         .tasks
         .read()
@@ -24,15 +27,15 @@ pub fn TaskList() -> Element {
         let s = ctx.settings.read();
         let res_line = if (s.video_width, s.video_height) == (s.image_width, s.image_height) {
             if s.video_width == 0 && s.video_height == 0 {
-                "Video → webm · image → png, original resolution".to_string()
+                tr!(loc, "task.empty_res_original").into_owned()
             } else {
-                let res = crate::config::format_resolution(s.video_width, s.video_height);
-                format!("Video → webm · image → png, scaled to fit {res}")
+                let res = crate::config::format_resolution(s.video_width, s.video_height, loc);
+                tr!(loc, "task.empty_res_same", res = res).into_owned()
             }
         } else {
-            let vres = crate::config::format_resolution(s.video_width, s.video_height);
-            let ires = crate::config::format_resolution(s.image_width, s.image_height);
-            format!("Video → webm ({vres}) · image → png ({ires})")
+            let vres = crate::config::format_resolution(s.video_width, s.video_height, loc);
+            let ires = crate::config::format_resolution(s.image_width, s.image_height, loc);
+            tr!(loc, "task.empty_res_split", vres = vres, ires = ires).into_owned()
         };
         (
             (s.video_max_size_kb, s.image_max_size_kb),
@@ -42,16 +45,24 @@ pub fn TaskList() -> Element {
     };
 
     #[cfg(target_arch = "wasm32")]
-    let empty_lead = "Drop files here, or click to add";
+    let empty_lead = tr!(loc, "task.empty_lead_web");
     #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
-    let empty_lead = "Drop files here, or click to add (⌘O)";
+    let empty_lead = tr!(loc, "task.empty_lead_desktop", shortcut = "⌘O");
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-    let empty_lead = "Drop files here, or click to add (Ctrl+O)";
+    let empty_lead = tr!(loc, "task.empty_lead_desktop", shortcut = "Ctrl+O");
+
+    let target_size_line = tr!(
+        loc,
+        "task.empty_target_size",
+        video = limits.0,
+        image = limits.1
+    );
 
     #[cfg(target_arch = "wasm32")]
-    let web_limits_line = rsx! {
-        p { class: "empty-sub",
-            "Browser limits: ≤ 64 MiB/file · ≤ 128 MiB queue · animated WebP exports first frame"
+    let web_limits_line = {
+        let text = tr!(loc, "task.empty_web_limits");
+        rsx! {
+            p { class: "empty-sub", "{text}" }
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -64,9 +75,7 @@ pub fn TaskList() -> Element {
                     p { class: "empty-lead", "{empty_lead}" }
                     p { class: "empty-sub", "{resolution_line}" }
                     p { class: "empty-sub", "{formats}" }
-                    p { class: "empty-sub",
-                        "Target size: video ≤ {limits.0} KB · image ≤ {limits.1} KB"
-                    }
+                    p { class: "empty-sub", "{target_size_line}" }
                     {web_limits_line}
                 }
             }
@@ -93,6 +102,8 @@ fn TaskRow(index: usize, id: u64) -> Element {
 #[component]
 fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) -> Element {
     let mut ctx = use_context::<UiState>();
+    let locale = use_locale();
+    let loc = locale();
     // 拖选文字/数字时按下与松开位置不同——click 会落在行上，需与普通点击区分
     let mut mouse_down_at = use_signal(|| None::<(f64, f64)>);
 
@@ -123,14 +134,17 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
     // 与 iced 一致：系数仅在首次转码（自动初始化）后出现
     let factor_value = entry.mirror.factor;
     // 产物动作落在**文件名**上（size 只读）：桌面在资源管理器/Finder 定位，web 触发下载
-    let out_action = crate::app::output_action_label("Download output");
+    let out_action = crate::app::output_action_label(loc, tr!(loc, "task.download_output"));
     let out_entry = entry.clone();
     // 重试/重跑：同一动作的两种语义（失败后重来 / 已完成后重做），按钮只有图标
-    let retry_label = if entry.mirror.status == Status::Done {
-        "Re-run"
+    let (retry_label, retry_aria) = if entry.mirror.status == Status::Done {
+        (tr!(loc, "task.rerun"), tr!(loc, "task.rerun_aria"))
     } else {
-        "Retry"
+        (tr!(loc, "task.retry"), tr!(loc, "task.retry_aria"))
     };
+    let size_factor_title = tr!(loc, "task.size_factor_title");
+    let size_factor_aria = tr!(loc, "task.size_factor_aria").into_owned();
+    let remove_label = tr!(loc, "task.remove");
     // 转码耗时（成功后保留展示）
     let elapsed_text = entry.mirror.elapsed_ms.map(format_elapsed);
     // 悬停提示：优先错误详情，否则完整路径
@@ -171,7 +185,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                 ctx.show_preview.set(Some(index));
             },
             div { class: "row-main",
-                span { class: "{status_class}", "{entry.mirror.status.label()}" }
+                span { class: "{status_class}", "{entry.mirror.status.label(loc)}" }
                 span { class: "row-thumb", "aria-hidden": "true",
                     if let Some(src) = thumb_url.as_deref() {
                         img {
@@ -239,7 +253,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                 if let Some(factor) = factor_value {
                     span {
                         class: "factor-mini",
-                        title: "Size factor (higher = bigger file)",
+                        title: "{size_factor_title}",
                         onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
                         onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                         span { class: "factor-label", "×" }
@@ -248,7 +262,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                             min: crate::config::MIN_SIZE_FACTOR,
                             max: crate::config::MAX_SIZE_FACTOR,
                             disabled: running,
-                            aria_label: Some("Size factor"),
+                            aria_label: Some(size_factor_aria),
                             on_change: move |v| {
                                 ctx.set_task_factor(index, v);
                             },
@@ -260,7 +274,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                     button {
                         class: "btn btn-mini btn-icon",
                         title: "{retry_label}",
-                        "aria-label": "{retry_label} this task",
+                        "aria-label": "{retry_aria}",
                         disabled: running,
                         onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                         onclick: move |evt: Event<MouseData>| {
@@ -272,8 +286,8 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                 }
                 button {
                     class: "btn btn-mini btn-icon btn-remove",
-                    title: "Remove task",
-                    "aria-label": "Remove task",
+                    title: "{remove_label}",
+                    "aria-label": "{remove_label}",
                     disabled: running,
                     onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                     onclick: move |evt: Event<MouseData>| {

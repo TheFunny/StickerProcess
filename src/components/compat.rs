@@ -8,11 +8,13 @@
 use crate::app::UiState;
 use crate::compat::CompatReport;
 use crate::components::modal::Modal;
+use crate::i18n::{tr, use_locale};
 use dioxus::prelude::*;
 
 #[component]
 pub fn CompatModal() -> Element {
     let mut ctx = use_context::<UiState>();
+    let locale = use_locale();
     // 探测结果缓存；None = 尚未探测（仅首次打开时出现）
     let mut report = use_signal(|| None::<CompatReport>);
     // Re-check 的触发器：仅凭 report 置 None 不会重跑 effect（依赖没变）
@@ -40,19 +42,31 @@ pub fn CompatModal() -> Element {
     if !open.cloned() {
         return rsx! {};
     }
+    let loc = locale();
     let collected = report.read().clone();
+    let title = tr!(loc, "compat_modal.title");
+    let aria = tr!(loc, "compat_modal.aria").into_owned();
+    let close_title = tr!(loc, "common.close");
+    let close_aria = tr!(loc, "compat_modal.close_aria");
+    let detecting = tr!(loc, "compat_modal.detecting");
+    let footer_hint = tr!(loc, "compat_modal.footer_hint");
+    let action_label = if probing() {
+        tr!(loc, "compat_modal.rechecking")
+    } else {
+        tr!(loc, "compat_modal.recheck")
+    };
 
     rsx! {
         Modal {
-            aria_label: "Compatibility report",
+            aria_label: aria,
             modal_class: "modal modal-settings",
             on_close: move |_| ctx.close_compat(),
             div { class: "modal-head",
-                h2 { class: "modal-title", "Compatibility Report" }
+                h2 { class: "modal-title", "{title}" }
                 button {
                     class: "btn icon",
-                    title: "Close",
-                    "aria-label": "Close compatibility report",
+                    title: "{close_title}",
+                    "aria-label": "{close_aria}",
                     onclick: move |_| ctx.close_compat(),
                     crate::components::icon::IconClose {}
                 }
@@ -60,7 +74,7 @@ pub fn CompatModal() -> Element {
             div { class: "modal-body",
                 match collected {
                     None => rsx! {
-                        span { class: "hint", "Detecting…" }
+                        span { class: "hint", "{detecting}" }
                     },
                     Some(report) => rsx! {
                         for section in report.sections.iter() {
@@ -77,7 +91,7 @@ pub fn CompatModal() -> Element {
                 }
             }
             div { class: "row modal-actions",
-                span { class: "hint", "Read-only probe — nothing is transcoded or uploaded" }
+                span { class: "hint", "{footer_hint}" }
                 button {
                     class: "btn",
                     // 探测期间禁用：连点会让两批探测并发（结果顺序不定）
@@ -87,7 +101,7 @@ pub fn CompatModal() -> Element {
                             nonce += 1;
                         }
                     },
-                    if probing() { "Re-checking…" } else { "Re-check" }
+                    "{action_label}"
                 }
             }
         }

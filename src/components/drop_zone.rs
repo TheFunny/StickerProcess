@@ -8,6 +8,7 @@
 use wasm_bindgen::JsCast;
 
 use crate::app::UiState;
+use crate::i18n::{tr, use_locale};
 #[cfg(not(target_arch = "wasm32"))]
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
@@ -22,13 +23,19 @@ use std::path::PathBuf;
 #[cfg(target_arch = "wasm32")]
 mod drop_bridge {
     use super::*;
+
+    pub enum DropError {
+        TooLarge { name: String },
+        ReadFailed { name: String, error: String },
+    }
+
     // wasm32 单线程：thread_local RefCell 足够（push 来自 JS 回调、drain 在 dioxus
     // 任务，均主线程）
     thread_local! {
         pub static PENDING: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
         // 读取失败同样走队列：JS 闭包/spawn_local 上下文直接写信号会死锁
         // （AGENTS wasm 坑 #2），与成功路径同一唤醒机制。
-        pub static ERRORS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        pub static ERRORS: RefCell<Vec<DropError>> = const { RefCell::new(Vec::new()) };
     }
 
     fn wake() {
@@ -46,8 +53,8 @@ mod drop_bridge {
         wake();
     }
 
-    pub fn push_error(msg: String) {
-        ERRORS.with(|q| q.borrow_mut().push(msg));
+    pub fn push_error(err: DropError) {
+        ERRORS.with(|q| q.borrow_mut().push(err));
         wake();
     }
 }
@@ -259,9 +266,7 @@ async fn flatten_web_entries(initial: Vec<wasm_bindgen::JsValue>) -> Vec<web_sys
 fn enqueue_web_file(file: web_sys::File) {
     let name = file.name();
     if file.size() > crate::media::MAX_WEB_INPUT_BYTES as f64 {
-        drop_bridge::push_error(format!(
-            "{name} exceeds the 64 MiB browser input limit"
-        ));
+        drop_bridge::push_error(drop_bridge::DropError::TooLarge { name });
         return;
     }
     wasm_bindgen_futures::spawn_local(async move {
@@ -272,9 +277,7 @@ fn enqueue_web_file(file: web_sys::File) {
             }
             Err(e) => {
                 log::warn!("[drop] read failed: {name}: {e}");
-                drop_bridge::push_error(format!(
-                    "Failed to read dropped file {name}: {e}"
-                ));
+                drop_bridge::push_error(drop_bridge::DropError::ReadFailed { name, error: e });
             }
         }
     });
@@ -287,6 +290,7 @@ use drop_bridge::{ERRORS, PENDING};
 pub fn DropZone(children: Element) -> Element {
     let mut dragging = use_signal(|| false);
     let ctx = use_context::<UiState>();
+    let locale = use_locale();
 
     #[cfg(target_arch = "wasm32")]
     use_effect(move || {
@@ -318,9 +322,26 @@ pub fn DropZone(children: Element) -> Element {
                     log::info!("[drop] queue drain: {name}");
                     ctx.add_file_bytes(name, data);
                 }
-                let errors: Vec<String> = ERRORS.with(|q| std::mem::take(&mut *q.borrow_mut()));
-                for msg in errors {
-                    ctx.push_toast(crate::components::toast::ToastKind::Error, msg);
+                let errors: Vec<drop_bridge::DropError> =
+                    ERRORS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+                if !errors.is_empty() {
+                    let loc = ctx.settings.peek().language.resolve();
+                    for err in errors {
+                        let msg = match err {
+                            drop_bridge::DropError::TooLarge { name } => {
+                                tr!(loc, "drop_zone.web_file_too_large", name = name)
+                            }
+                            drop_bridge::DropError::ReadFailed { name, error } => {
+                                tr!(
+                                    loc,
+                                    "drop_zone.web_read_failed",
+                                    name = name,
+                                    error = error
+                                )
+                            }
+                        };
+                        ctx.push_toast(crate::components::toast::ToastKind::Error, msg);
+                    }
                 }
             }
         });
@@ -438,8 +459,13 @@ pub fn DropZone(children: Element) -> Element {
             },
             {children}
             if dragging() {
-                div { class: "drop-overlay",
-                    span { class: "drop-overlay-card", "Release to add files" }
+                {
+                    let release_text = tr!(locale(), "drop_zone.release_to_add");
+                    rsx! {
+                        div { class: "drop-overlay",
+                            span { class: "drop-overlay-card", "{release_text}" }
+                        }
+                    }
                 }
             }
         }

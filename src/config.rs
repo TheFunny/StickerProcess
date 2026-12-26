@@ -5,6 +5,7 @@
 //! 读取失败/文件缺失一律回退默认值并记录日志。
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,11 +37,11 @@ pub enum Theme {
 impl Theme {
     pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, locale: &str) -> Cow<'static, str> {
         match self {
-            Self::System => "System (follow OS)",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::System => crate::i18n::tr!(locale, "theme.system"),
+            Self::Light => crate::i18n::tr!(locale, "theme.light"),
+            Self::Dark => crate::i18n::tr!(locale, "theme.dark"),
         }
     }
 }
@@ -73,8 +74,33 @@ pub enum Language {
 }
 
 impl Language {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Self; 3] = [Self::System, Self::En, Self::ZhCn];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "system" => Some(Self::System),
+            "en" => Some(Self::En),
+            "zh-CN" => Some(Self::ZhCn),
+            _ => None,
+        }
+    }
+
+    /// 展示名：具体语言固定母语自称，避免切错语言后认不出来；`System` 随当前语言翻译。
+    pub fn native_label(self, locale: &str) -> Cow<'static, str> {
+        match self {
+            Self::System => crate::i18n::tr!(locale, "language.system"),
+            Self::En => Cow::Borrowed("English"),
+            Self::ZhCn => Cow::Borrowed("简体中文"),
+        }
+    }
 
     /// 解析为 `rust-i18n` 实际查表使用的 locale 代码。
     pub fn resolve(self) -> &'static str {
@@ -186,12 +212,12 @@ pub fn clamp_resolution(v: u32) -> u32 {
     }
 }
 
-/// 分辨率展示串（空状态提示共用）："512×512" / "512×auto" / "auto×512" / "original"。
-pub fn format_resolution(width: u32, height: u32) -> String {
+/// 分辨率展示串（空状态提示共用）："512×512" / "512×auto" / "auto×512" / "original"（按 locale 本地化）。
+pub fn format_resolution(width: u32, height: u32, locale: &str) -> String {
     match (width, height) {
-        (0, 0) => "original".into(),
-        (w, 0) => format!("{w}\u{00d7}auto"),
-        (0, h) => format!("auto\u{00d7}{h}"),
+        (0, 0) => crate::i18n::tr!(locale, "common.original").into_owned(),
+        (w, 0) => format!("{w}\u{00d7}{}", crate::i18n::tr!(locale, "common.auto")),
+        (0, h) => format!("{}\u{00d7}{h}", crate::i18n::tr!(locale, "common.auto")),
         (w, h) => format!("{w}\u{00d7}{h}"),
     }
 }
@@ -244,12 +270,10 @@ impl Default for Settings {
 #[cfg(not(target_arch = "wasm32"))]
 static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 一键参数预设：快速切换 Telegram 常见贴纸规范，不改动输出目录、主题与引擎。
+/// 一键参数预设：快速切换 Telegram 常见贴纸规范，不改动输出目录、主题、语言与引擎。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Preset {
     pub id: &'static str,
-    pub label: &'static str,
-    pub hint: &'static str,
     pub video_width: u32,
     pub video_height: u32,
     pub image_width: u32,
@@ -260,11 +284,27 @@ pub struct Preset {
     pub webm_duration_patch: bool,
 }
 
+impl Preset {
+    pub fn label(&self, locale: &str) -> Cow<'static, str> {
+        match self.id {
+            "sticker" => crate::i18n::tr!(locale, "preset.sticker.label"),
+            "emoji" => crate::i18n::tr!(locale, "preset.emoji.label"),
+            _ => crate::i18n::tr!(locale, "preset.pack_icon.label"),
+        }
+    }
+
+    pub fn hint(&self, locale: &str) -> Cow<'static, str> {
+        match self.id {
+            "sticker" => crate::i18n::tr!(locale, "preset.sticker.hint"),
+            "emoji" => crate::i18n::tr!(locale, "preset.emoji.hint"),
+            _ => crate::i18n::tr!(locale, "preset.pack_icon.hint"),
+        }
+    }
+}
+
 pub const PRESETS: [Preset; 3] = [
     Preset {
         id: "sticker",
-        label: "Telegram Sticker",
-        hint: "512×512 · video ≤256 KB · image ≤512 KB · 30 fps",
         video_width: 512,
         video_height: 512,
         image_width: 512,
@@ -276,8 +316,6 @@ pub const PRESETS: [Preset; 3] = [
     },
     Preset {
         id: "emoji",
-        label: "Custom Emoji",
-        hint: "100×100 · video ≤256 KB · image ≤512 KB · 30 fps",
         video_width: 100,
         video_height: 100,
         image_width: 100,
@@ -289,8 +327,6 @@ pub const PRESETS: [Preset; 3] = [
     },
     Preset {
         id: "pack-icon",
-        label: "Pack Icon",
-        hint: "100×100 · video ≤32 KB · image ≤512 KB · 30 fps",
         video_width: 100,
         video_height: 100,
         image_width: 100,
@@ -801,10 +837,12 @@ mod tests {
 
     #[test]
     fn format_resolution_covers_all_modes() {
-        assert_eq!(format_resolution(512, 512), "512\u{00d7}512");
-        assert_eq!(format_resolution(1280, 0), "1280\u{00d7}auto");
-        assert_eq!(format_resolution(0, 720), "auto\u{00d7}720");
-        assert_eq!(format_resolution(0, 0), "original");
+        assert_eq!(format_resolution(512, 512, "en"), "512\u{00d7}512");
+        assert_eq!(format_resolution(1280, 0, "en"), "1280\u{00d7}auto");
+        assert_eq!(format_resolution(0, 720, "en"), "auto\u{00d7}720");
+        assert_eq!(format_resolution(0, 0, "en"), "original");
+        assert_eq!(format_resolution(1280, 0, "zh-CN"), "1280\u{00d7}自动");
+        assert_eq!(format_resolution(0, 0, "zh-CN"), "原始尺寸");
     }
 
     #[test]

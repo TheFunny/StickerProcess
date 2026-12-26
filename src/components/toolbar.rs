@@ -14,6 +14,7 @@ use crate::components::output_dir_field::{OutputDirField, output_dir_view};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::config::OutputDirState;
 use crate::config::Theme;
+use crate::i18n::{tr, use_locale};
 use crate::transcoder::Status;
 use dioxus::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +41,8 @@ fn is_macos_runtime() -> bool {
 #[component]
 pub fn Toolbar() -> Element {
     let mut ctx = use_context::<UiState>();
+    let locale = use_locale();
+    let loc = locale();
     let running = ctx.running.cloned();
     let cancelling = ctx.cancel.cloned();
     let theme = ctx.settings.read().theme;
@@ -60,31 +63,35 @@ pub fn Toolbar() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let add_file_title = {
         let open_shortcut = if macos { "⌘O" } else { "Ctrl+O" };
-        format!("Add files ({open_shortcut})")
+        tr!(loc, "toolbar.add_file_title", shortcut = open_shortcut)
     };
     #[cfg(target_arch = "wasm32")]
-    let add_file_title = "Add files".to_string();
+    let add_file_title = tr!(loc, "toolbar.add_file_title_web");
     let run_title = if empty {
-        "Add files first".to_string()
+        tr!(loc, "toolbar.run_title_empty")
     } else if !runnable {
-        "Every task is done — use a row's Re-run to transcode it again".to_string()
+        tr!(loc, "toolbar.run_title_all_done")
     } else {
-        format!("Transcode every task that is not done yet ({run_shortcut})")
+        tr!(loc, "toolbar.run_title", shortcut = run_shortcut)
     };
 
     // web：产物驻内存，一键打包全部 Done 为单个 ZIP 下载
     #[cfg(target_arch = "wasm32")]
-    let extra_btn = rsx! {
-        button {
-            class: "menu-item",
-            role: "menuitem",
-            title: "Download all finished stickers as a ZIP archive",
-            disabled: running || !has_done,
-            onclick: move |_| {
-                ctx.menu_open.set(false);
-                ctx.download_all();
-            },
-            "Download All"
+    let extra_btn = {
+        let download_all_title = tr!(loc, "toolbar.download_all_title");
+        let download_all_label = tr!(loc, "toolbar.download_all");
+        rsx! {
+            button {
+                class: "menu-item",
+                role: "menuitem",
+                title: "{download_all_title}",
+                disabled: running || !has_done,
+                onclick: move |_| {
+                    ctx.menu_open.set(false);
+                    ctx.download_all();
+                },
+                "{download_all_label}"
+            }
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -95,26 +102,30 @@ pub fn Toolbar() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let dir_editing = use_signal(|| false);
     #[cfg(not(target_arch = "wasm32"))]
-    let dir_view = output_dir_view(&ctx, dir_editing());
+    let dir_view = output_dir_view(&ctx, dir_editing(), loc);
 
     // 输出目录仅桌面有意义（web 无文件系统），整行 let 双分支。
     #[cfg(not(target_arch = "wasm32"))]
     let output_row = {
-        let open_dir_title = format!("Open output folder in {}", crate::app::file_manager_name());
+        let manager = crate::app::file_manager_name(loc);
+        let open_dir_title = tr!(loc, "toolbar.open_output_dir_title", manager = manager);
+        let open_dir_aria = tr!(loc, "toolbar.open_output_dir_aria");
+        let save_to_label = tr!(loc, "toolbar.save_to");
+        let output_placeholder = tr!(loc, "toolbar.output_placeholder").into_owned();
         rsx! {
             div { class: "row",
-                span { class: "label", "Save to" }
+                span { class: "label", "{save_to_label}" }
                 // 选择按钮做成输入框内的后缀图标；"打开目录"放在本行最右
                 OutputDirField {
                     disabled: running,
                     dir_bad: dir_view.bad,
                     editing: dir_editing,
-                    placeholder: Some("Type output directory here"),
+                    placeholder: Some(output_placeholder),
                 }
                 button {
                     class: "btn icon",
                     title: "{open_dir_title}",
-                    "aria-label": "Open output folder",
+                    "aria-label": "{open_dir_aria}",
                     // 目录还不存在时不可点（Explorer 会报错），与"将自动创建"区分开
                     disabled: dir_view.state != OutputDirState::Ok,
                     onclick: move |_| {
@@ -133,6 +144,22 @@ pub fn Toolbar() -> Element {
     #[cfg(target_arch = "wasm32")]
     let output_row = rsx! {};
 
+    let add_file_label = tr!(loc, "toolbar.add_file");
+    let settings_label = tr!(loc, "toolbar.settings");
+    let cancelling_label = tr!(loc, "common.cancelling");
+    let cancel_label = tr!(loc, "common.cancel");
+    let cancel_title = if cancelling {
+        cancelling_label.clone()
+    } else {
+        tr!(loc, "toolbar.cancel_title", shortcut = run_shortcut)
+    };
+    let run_label = tr!(loc, "toolbar.run");
+    let more_actions_label = tr!(loc, "toolbar.more_actions");
+    let retry_failed_label = tr!(loc, "toolbar.retry_failed");
+    let clear_done_label = tr!(loc, "toolbar.clear_done");
+    let clear_all_label = tr!(loc, "toolbar.clear_all");
+    let compat_report_label = tr!(loc, "toolbar.compat_report");
+
     rsx! {
         div { class: "row",
             // label 包住 input：点击由浏览器在同一次用户手势内原生转给 input。
@@ -142,7 +169,7 @@ pub fn Toolbar() -> Element {
             label {
                 class: "btn file-pick",
                 title: "{add_file_title}",
-                "Add File"
+                "{add_file_label}"
             input {
                 id: "add-file-input",
                 class: "file-input",
@@ -160,12 +187,13 @@ pub fn Toolbar() -> Element {
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
+                        let loc = ctx.settings.peek().language.resolve();
                         for f in evt.data.files() {
                             let name = f.name();
                             if f.size() > crate::media::MAX_WEB_INPUT_BYTES as u64 {
                                 ctx.push_toast(
                                     crate::components::toast::ToastKind::Warn,
-                                    format!("{name} exceeds the 64 MiB browser input limit"),
+                                    tr!(loc, "drop_zone.web_file_too_large", name = name),
                                 );
                                 continue;
                             }
@@ -189,8 +217,8 @@ pub fn Toolbar() -> Element {
             button {
                 id: "settings-btn",
                 class: "btn icon",
-                title: "Settings",
-                "aria-label": "Settings",
+                title: "{settings_label}",
+                "aria-label": "{settings_label}",
                 onclick: move |_| ctx.show_settings.set(true),
                 crate::components::icon::IconSettings {}
             }
@@ -199,13 +227,9 @@ pub fn Toolbar() -> Element {
                 button {
                     class: "btn btn-danger run-slot",
                     disabled: cancelling,
-                    title: if cancelling {
-                        "Cancelling…".to_string()
-                    } else {
-                        format!("Cancel the running job ({run_shortcut})")
-                    },
+                    title: "{cancel_title}",
                     onclick: move |_| ctx.cancel.set(true),
-                    if cancelling { "Cancelling…" } else { "Cancel" }
+                    if cancelling { "{cancelling_label}" } else { "{cancel_label}" }
                 }
             } else {
                 button {
@@ -213,15 +237,15 @@ pub fn Toolbar() -> Element {
                     title: "{run_title}",
                     disabled: !runnable,
                     onclick: move |_| ctx.start_run(),
-                    "Run"
+                    "{run_label}"
                 }
             }
             div { class: "menu-wrap",
                 button {
                     id: "more-btn",
                     class: "btn icon",
-                    title: "More actions",
-                    "aria-label": "More actions",
+                    title: "{more_actions_label}",
+                    "aria-label": "{more_actions_label}",
                     "aria-expanded": if (ctx.menu_open)() { "true" } else { "false" },
                     "aria-haspopup": "menu",
                     onclick: move |_| {
@@ -236,7 +260,7 @@ pub fn Toolbar() -> Element {
                     div {
                         class: "menu",
                         role: "menu",
-                        "aria-label": "More actions",
+                        "aria-label": "{more_actions_label}",
                         tabindex: -1,
                         // 打开即把焦点移入菜单；Esc / Tab 关闭并把焦点还给 ⋯ 按钮
                         onmounted: move |evt: Event<MountedData>| {
@@ -270,7 +294,7 @@ pub fn Toolbar() -> Element {
                                 ctx.menu_open.set(false);
                                 ctx.retry_failed();
                             },
-                            "Retry Failed"
+                            "{retry_failed_label}"
                         }
                         button {
                             class: "menu-item",
@@ -280,7 +304,7 @@ pub fn Toolbar() -> Element {
                                 ctx.menu_open.set(false);
                                 ctx.clear_done();
                             },
-                            "Clear Done"
+                            "{clear_done_label}"
                         }
                         button {
                             class: "menu-item",
@@ -290,7 +314,7 @@ pub fn Toolbar() -> Element {
                                 ctx.menu_open.set(false);
                                 ctx.clear_all();
                             },
-                            "Clear All"
+                            "{clear_all_label}"
                         }
                         {extra_btn}
                         button {
@@ -300,7 +324,7 @@ pub fn Toolbar() -> Element {
                                 ctx.menu_open.set(false);
                                 ctx.show_compat.set(true);
                             },
-                            "Compatibility Report"
+                            "{compat_report_label}"
                         }
                         div { class: "menu-sep", role: "separator" }
                         // 主题：三选一（原先是一个看不出档位的循环按钮）
@@ -313,7 +337,7 @@ pub fn Toolbar() -> Element {
                                     ctx.menu_open.set(false);
                                     ctx.update_settings(move |s| s.theme = item);
                                 },
-                                span { "{item.label()}" }
+                                span { "{item.label(loc)}" }
                                 if theme == item {
                                     span { class: "menu-check", crate::components::icon::IconCheck {} }
                                 }

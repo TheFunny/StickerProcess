@@ -67,7 +67,7 @@ pub fn NumberInput<T: NumEdit + 'static>(
     max: T,
     disabled: bool,
     on_change: EventHandler<T>,
-    #[props(default)] aria_label: Option<&'static str>,
+    #[props(default)] aria_label: Option<String>,
 ) -> Element {
     let mut draft = use_signal(String::new);
     let mut editing = use_signal(|| false);

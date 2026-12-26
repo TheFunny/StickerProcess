@@ -71,14 +71,14 @@ pub enum Status {
 
 impl Status {
     /// 行内徽标文案：不把 Rust 变体名（`SizeExcess` 等）直接抛给用户。
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, locale: &str) -> std::borrow::Cow<'static, str> {
         match self {
-            Status::Probing => "Probing",
-            Status::Pending => "Pending",
-            Status::Processing => "Transcoding",
-            Status::Done => "Done",
-            Status::Alert => "Failed",
-            Status::SizeExcess => "Over limit",
+            Status::Probing => crate::i18n::tr!(locale, "status.probing"),
+            Status::Pending => crate::i18n::tr!(locale, "status.pending"),
+            Status::Processing => crate::i18n::tr!(locale, "status.processing"),
+            Status::Done => crate::i18n::tr!(locale, "status.done"),
+            Status::Alert => crate::i18n::tr!(locale, "status.failed"),
+            Status::SizeExcess => crate::i18n::tr!(locale, "status.over_limit"),
         }
     }
 }
