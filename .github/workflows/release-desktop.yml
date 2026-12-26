@@ -72,24 +72,47 @@ jobs:
         run: |
           dx bundle --platform windows --package-types nsis --release
           mkdir -p dist
-          f=$(ls target/dx/StickerProcess/bundle/windows/nsis/StickerProcess_*-setup.exe)
-          b=$(basename "$f")
+          shopt -s nullglob
+          matches=(target/dx/StickerProcess/bundle/windows/nsis/StickerProcess_*-setup.exe)
+          if [ "${#matches[@]}" -ne 1 ]; then
+            echo "expected exactly 1 NSIS installer, found ${#matches[@]}: ${matches[*]}" >&2
+            exit 1
+          fi
+          f="${matches[0]}"
+          b="$(basename "$f")"
           cp "$f" "dist/${b%-setup.exe}-setup-webview.exe"
 
       - name: Bundle NSIS installer (skip webview)
         shell: bash
         run: |
           sed -i 's/webview_install_mode = { OfflineInstaller = { silent = true } }/webview_install_mode = { Skip = { } }/' Dioxus.toml
+          if ! grep -Fq 'webview_install_mode = { Skip = { } }' Dioxus.toml; then
+            echo "Dioxus.toml webview_install_mode substitution failed" >&2
+            exit 1
+          fi
           dx bundle --platform windows --package-types nsis --release
-          f=$(ls target/dx/StickerProcess/bundle/windows/nsis/StickerProcess_*-setup.exe)
-          b=$(basename "$f")
-          cp "$f" "dist/${b%-setup.exe}-setup-no-webview.exe"
+          shopt -s nullglob
+          matches=(target/dx/StickerProcess/bundle/windows/nsis/StickerProcess_*-setup.exe)
+          if [ "${#matches[@]}" -ne 1 ]; then
+            echo "expected exactly 1 NSIS installer, found ${#matches[@]}: ${matches[*]}" >&2
+            exit 1
+          fi
+          f="${matches[0]}"
+          b="$(basename "$f")"
+          out="dist/${b%-setup.exe}-setup-no-webview.exe"
+          cp "$f" "$out"
+          if cmp -s "dist/${b%-setup.exe}-setup-webview.exe" "$out"; then
+            echo "no-webview installer is byte-identical to webview installer" >&2
+            exit 1
+          fi
 
       # 便携版：直接复用 dx bundle (desktop-release profile) 已构建并剥离符号的
       # 静态 StickerProcess.exe（含应用图标，零 DLL 依赖），避免再做一次 ~3 分钟的
       # cargo build --release 全量 LTO 链接。
       - name: Package portable exe
         shell: bash
+        env:
+          PKG_VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
           exe=""
           for candidate in \
@@ -108,17 +131,17 @@ jobs:
             find target/dx/StickerProcess -maxdepth 4 >&2 || true
             exit 1
           fi
-          v="${{ needs.verify-version.outputs.version }}"
-          cp "$exe" "dist/StickerProcess_${v}_x64-portable.exe"
-          ls -lh "dist/StickerProcess_${v}_x64-portable.exe"
+          cp "$exe" "dist/StickerProcess_${PKG_VERSION}_x64-portable.exe"
+          ls -lh "dist/StickerProcess_${PKG_VERSION}_x64-portable.exe"
 
       # 镜像 macOS 的 otool -L 门禁：确保静态构建的 Windows exe 仅依赖系统 DLL
       # （api-ms-win-*/ext-ms-win-* 或 System32 下自带库），无泄露的 ffmpeg/vpx/WebView2Loader DLL。
       - name: Verify zero non-system DLL dependencies
         shell: bash
+        env:
+          PKG_VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
-          v="${{ needs.verify-version.outputs.version }}"
-          exe="dist/StickerProcess_${v}_x64-portable.exe"
+          exe="dist/StickerProcess_${PKG_VERSION}_x64-portable.exe"
           vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
           vs_root="$("$vswhere" -latest -property installationPath | tr -d '\r')"
           vs_posix="$(cygpath -u "$vs_root")"
