@@ -20,6 +20,7 @@ use ffmpeg_the_third::codec::threading;
 use ffmpeg_the_third::format::Pixel;
 use ffmpeg_the_third::frame::video::Video as VideoFrame;
 use ffmpeg_the_third::util::mathematics::Rescale;
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -531,120 +532,21 @@ impl Transcoder {
         pipeline.finish(on_progress)
     }
 
-    /// 图片管道：解码首帧 → 滤镜(RGBA) → png 编码进内存 → oxipng → 写盘。
+    /// 图片管道：解码首帧 → 滤镜(RGBA) → 纯 Rust PNG 编码进内存 → oxipng → 写盘。
     fn encode_image_rgba(&mut self) -> Result<Vec<u8>, TranscodeError> {
         let input_path = self
             .media_file
             .path()
             .ok_or(TranscodeError::InvalidInputPath)?
             .to_path_buf();
-        let mut input = open_video_input(&input_path, None, false, 1)?;
-
-        let mut iframe = VideoFrame::empty();
-        let mut oframe = VideoFrame::empty();
-        // 先解码首帧再建滤镜图：EXIF / 容器旋转与实际像素格式可能在首帧才确定
-        let mut got = false;
-        let stream_index = input.stream_index;
-        for res in input.ictx.packets() {
-            let (stream, ipacket) = res.map_err(|e| TranscodeError::Decoder(e.to_string()))?;
-            if stream.index() != stream_index {
-                continue;
-            }
-            if self.cancel_flag.load(Ordering::Relaxed) {
-                return Err(TranscodeError::Cancelled);
-            }
-            input
-                .decoder
-                .send_packet(&ipacket)
-                .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
-            match input.decoder.receive_frame(&mut iframe) {
-                Ok(()) => {
-                    got = true;
-                    break;
-                }
-                Err(ffmpeg::Error::Eof) => break,
-                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
-                Err(e) => return Err(TranscodeError::Decoder(e.to_string())),
-            }
-        }
-        if !got {
-            input
-                .decoder
-                .send_eof()
-                .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
-            match input.decoder.receive_frame(&mut iframe) {
-                Ok(()) => got = true,
-                Err(ffmpeg::Error::Eof) => {}
-                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
-                Err(e) => return Err(TranscodeError::Decoder(e.to_string())),
-            }
-        }
-        if !got {
-            return Err(TranscodeError::Decoder("no frame decoded".into()));
-        }
-
-        let mut filter = build_filter_for_frame(
-            &iframe,
-            &input,
+        let frame = decode_first_frame_rgba(
+            &input_path,
             self.target_width,
             self.target_height,
-            0.0,
-            Pixel::RGBA,
+            Some(&self.cancel_flag),
         )?;
-        push_frame(&mut filter.graph, &iframe)
-            .map_err(|e| TranscodeError::Filter(e.to_string()))?;
-
-        // 滤镜 flush 后取输出帧（静态图单帧）
-        push_flush(&mut filter.graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
-        let mut out_frame = None;
-        loop {
-            match sink_frame(&mut filter.graph, &mut oframe) {
-                Ok(()) => out_frame = Some(oframe.clone()),
-                Err(ffmpeg::Error::Eof) => break,
-                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
-                Err(e) => return Err(TranscodeError::Filter(e.to_string())),
-            }
-        }
-        let out_frame = out_frame.ok_or(TranscodeError::Filter("no filtered frame".into()))?;
-        let out_frame = if filter.orient.is_identity() {
-            out_frame
-        } else {
-            transform_video_frame(&out_frame, filter.orient)
-        };
-        // png 编码进内存（PNG 裸流即文件格式，无需 muxer；alpha 对不透明源无害）
-        let codec = ffmpeg::codec::encoder::find_by_name("png")
-            .ok_or(TranscodeError::EncoderNotFound("png"))?;
-        let enc_ctx = ffmpeg::codec::Context::new_with_codec(codec);
-        let mut enc = enc_ctx.encoder().video()?;
-        enc.set_width(out_frame.width());
-        enc.set_height(out_frame.height());
-        enc.set_format(Pixel::RGBA);
-        enc.set_time_base(OUT_TB);
-        let mut encoder = enc
-            .open()
-            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
-        encoder
-            .send_frame(&out_frame)
-            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
-        encoder
-            .send_eof()
-            .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
-        let mut pkt = ffmpeg::Packet::empty();
-        let mut png = Vec::new();
-        loop {
-            match encoder.receive_packet(&mut pkt) {
-                Ok(()) => {
-                    if let Some(data) = pkt.data() {
-                        png.extend_from_slice(data);
-                    }
-                }
-                Err(ffmpeg::Error::Eof) => break,
-                // drain 阶段 EAGAIN 不能 continue（原地自旋，无帧可喂）
-                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
-                Err(e) => return Err(TranscodeError::Encoder(e.to_string())),
-            }
-        }
-        Ok(png)
+        // 后续由 write_optimized_png 走 oxipng 重压，此处 Fast 压缩即可，同时免去对 libav png 编码器的依赖
+        encode_rgba_frame_to_png(&frame, png::Compression::Fast)
     }
 
     /// oxipng 无损优化（preset 4）→ 若仍超图片体积上限，自动调色板量化并再优化 → 写盘。
@@ -669,20 +571,26 @@ impl Transcoder {
     }
 }
 
-/// 解码输入文件首帧并缩放到 `max_dim×max_dim` 内，返回轻量 RGBA PNG 字节（供桌面任务行缩略图使用）。
-pub fn render_video_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>, TranscodeError> {
-    LazyLock::force(&LIBAV_INIT);
-    let dim = max_dim.clamp(16, 256);
+/// 解码输入首帧、按目标尺寸缩放并转为 RGBA，应用 EXIF/容器旋转方向（静态图转码与视频缩略图共用）。
+fn decode_first_frame_rgba(
+    path: &Path,
+    target_w: u32,
+    target_h: u32,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<VideoFrame, TranscodeError> {
     let mut input = open_video_input(path, None, false, 1)?;
     let mut iframe = VideoFrame::empty();
     let mut oframe = VideoFrame::empty();
-    let stream_index = input.stream_index;
+    // 先解码首帧再建滤镜图：EXIF / 容器旋转与实际像素格式可能在首帧才确定
     let mut got = false;
-
+    let stream_index = input.stream_index;
     for res in input.ictx.packets() {
         let (stream, ipacket) = res.map_err(|e| TranscodeError::Decoder(e.to_string()))?;
         if stream.index() != stream_index {
             continue;
+        }
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(TranscodeError::Cancelled);
         }
         input
             .decoder
@@ -703,15 +611,18 @@ pub fn render_video_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>, Tran
             .decoder
             .send_eof()
             .map_err(|e| TranscodeError::Decoder(e.to_string()))?;
-        if input.decoder.receive_frame(&mut iframe).is_ok() {
-            got = true;
+        match input.decoder.receive_frame(&mut iframe) {
+            Ok(()) => got = true,
+            Err(ffmpeg::Error::Eof) => {}
+            Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
+            Err(e) => return Err(TranscodeError::Decoder(e.to_string())),
         }
     }
     if !got {
         return Err(TranscodeError::Decoder("no frame decoded".into()));
     }
 
-    let mut filter = build_filter_for_frame(&iframe, &input, dim, dim, 0.0, Pixel::RGBA)?;
+    let mut filter = build_filter_for_frame(&iframe, &input, target_w, target_h, 0.0, Pixel::RGBA)?;
     push_frame(&mut filter.graph, &iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
     push_flush(&mut filter.graph).map_err(|e| TranscodeError::Filter(e.to_string()))?;
 
@@ -725,37 +636,74 @@ pub fn render_video_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>, Tran
         }
     }
     let out_frame = out_frame.ok_or(TranscodeError::Filter("no filtered frame".into()))?;
-    let out_frame = if filter.orient.is_identity() {
+    Ok(if filter.orient.is_identity() {
         out_frame
     } else {
         transform_video_frame(&out_frame, filter.orient)
-    };
+    })
+}
 
-    let w = out_frame.width();
-    let h = out_frame.height();
-    let stride = out_frame.stride(0);
-    let data = out_frame.data(0);
-    let row_bytes = (w as usize) * 4;
-    let mut packed = Vec::with_capacity(row_bytes * (h as usize));
-    for y in 0..h as usize {
-        let start = y * stride;
-        packed.extend_from_slice(&data[start..start + row_bytes]);
+/// 将 `Pixel::RGBA` 帧编码为 8-bit RGBA PNG（行步长紧凑时零拷贝）。
+fn encode_rgba_frame_to_png(
+    frame: &VideoFrame,
+    compression: png::Compression,
+) -> Result<Vec<u8>, TranscodeError> {
+    let w = frame.width();
+    let h = frame.height();
+    if w == 0 || h == 0 {
+        return Err(TranscodeError::Encoder("empty RGBA frame".into()));
     }
+    let stride = frame.stride(0);
+    let data = frame.data(0);
+    let row_bytes = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| TranscodeError::Encoder("RGBA frame row overflow".into()))?;
+    let total_bytes = row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| TranscodeError::Encoder("RGBA frame size overflow".into()))?;
+    let last_row_end = (h as usize - 1)
+        .checked_mul(stride)
+        .and_then(|off| off.checked_add(row_bytes))
+        .ok_or_else(|| TranscodeError::Encoder("RGBA frame stride overflow".into()))?;
+    if stride < row_bytes || data.len() < last_row_end {
+        return Err(TranscodeError::Encoder(
+            "invalid RGBA frame buffer layout".into(),
+        ));
+    }
+
+    let pixels: Cow<'_, [u8]> = if stride == row_bytes {
+        Cow::Borrowed(&data[..total_bytes])
+    } else {
+        let mut packed = Vec::with_capacity(total_bytes);
+        for y in 0..h as usize {
+            let start = y * stride;
+            packed.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        Cow::Owned(packed)
+    };
 
     let mut png_bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
+        encoder.set_compression(compression);
         let mut writer = encoder
             .write_header()
             .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
         writer
-            .write_image_data(&packed)
+            .write_image_data(&pixels)
             .map_err(|e| TranscodeError::Encoder(e.to_string()))?;
     }
     Ok(png_bytes)
+}
+
+/// 解码输入文件首帧并缩放到 `max_dim×max_dim` 内，返回轻量 RGBA PNG 字节（供桌面任务行缩略图使用）。
+pub fn render_video_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>, TranscodeError> {
+    LazyLock::force(&LIBAV_INIT);
+    let dim = max_dim.clamp(16, 256);
+    let frame = decode_first_frame_rgba(path, dim, dim, None)?;
+    encode_rgba_frame_to_png(&frame, png::Compression::Fast)
 }
 
 /// 共享 pix_fmt 字符串 → libav 像素格式枚举。`VideoType::pix_fmt` 返回字符串是
@@ -813,7 +761,10 @@ fn build_graph(
         .add(&buffersink, "out", "")
         .map_err(|e| TranscodeError::Filter(e.to_string()))?;
     // buffersink 的 pix_fmts 选项限定输出像素格式
-    graph.get("out").unwrap().set_pixel_format(out_pix);
+    graph
+        .get("out")
+        .ok_or_else(|| TranscodeError::Filter("filter 'out' not found".into()))?
+        .set_pixel_format(out_pix);
     // spec 挂到 "in" 的输出 pad 与 "out" 的输入 pad 之间；无 spec 时只做格式转换
     let out_pix_name = out_pix.descriptor().map_or("none", |d| d.name());
     let filter_desc = match spec {
@@ -833,12 +784,20 @@ fn build_graph(
 
 /// 送一帧进滤镜 source（每次重新 get，借用模型不允许长期持有 Source）。
 fn push_frame(graph: &mut ffmpeg::filter::Graph, frame: &VideoFrame) -> Result<(), ffmpeg::Error> {
-    graph.get("in").unwrap().source().add(frame)
+    graph
+        .get("in")
+        .ok_or(ffmpeg::Error::FilterNotFound)?
+        .source()
+        .add(frame)
 }
 
 /// 结束滤镜输入（av_buffersrc_add_frame(null)）。
 fn push_flush(graph: &mut ffmpeg::filter::Graph) -> Result<(), ffmpeg::Error> {
-    graph.get("in").unwrap().source().flush()
+    graph
+        .get("in")
+        .ok_or(ffmpeg::Error::FilterNotFound)?
+        .source()
+        .flush()
 }
 
 /// 从滤镜图拉一帧（每次重新 get）。
@@ -846,7 +805,11 @@ fn sink_frame(
     graph: &mut ffmpeg::filter::Graph,
     frame: &mut VideoFrame,
 ) -> Result<(), ffmpeg::Error> {
-    graph.get("out").unwrap().sink().frame(frame)
+    graph
+        .get("out")
+        .ok_or(ffmpeg::Error::FilterNotFound)?
+        .sink()
+        .frame(frame)
 }
 
 /// 取滤镜图输出端（buffersink）的实际时间基：
@@ -1078,6 +1041,55 @@ mod tests {
             (1.5..=2.5).contains(&max_pts_sec),
             "expected max packet pts ~1.9s, got {max_pts_sec}s"
         );
+    }
+
+    #[test]
+    fn inprocess_image_synthetic_roundtrip() {
+        let input = crate::test_support::TempPath::file("img_in", "png");
+        let output = crate::test_support::TempPath::file("img_out", "png");
+
+        // 64x32 RGBA PNG: left half transparent, right half opaque red
+        let (w, h) = (64u32, 32u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                if x < w / 2 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.extend_from_slice(&[220, 40, 60, 255]);
+                }
+            }
+        }
+        let mut src_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut src_png, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        std::fs::write(&input, &src_png).unwrap();
+
+        let mut t = Transcoder::new(crate::media::MediaFile::new(input.path()));
+        t.media_file.probe().unwrap();
+        t.target_width = 32;
+        t.target_height = 32;
+        t.set_output(output.path());
+        t.run_inprocess(|_| {}).unwrap();
+        t.check_size().unwrap();
+
+        assert!(t.size_factor.is_none());
+        let out_bytes = std::fs::read(output.path()).unwrap();
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(&out_bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (32, 16));
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        // Far-left stays transparent, far-right stays opaque
+        assert_eq!(buf[3], 0);
+        assert_eq!(buf[(31 * 4) + 3], 255);
     }
 
     /// Force FPS 双引擎帧数对齐：sidecar `-r` 与 inprocess `fps` 滤镜应产出
