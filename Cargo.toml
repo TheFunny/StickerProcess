@@ -32,7 +32,7 @@ percent-encoding = "2"
 # 日志后端（wasm32 无 stderr，env_logger 的 regex 全家桶白进产物）
 # 与 chrono（wasm 端时间戳走 js_sys::Date）
 chrono = "0.4.45"
-pretty_env_logger = "0.5.0"
+pretty_env_logger = "0.6.0"
 # 桌面系统语言探测（macOS/Windows GUI 进程拿不到 LANG 环境变量；wasm 走 navigator.language）
 sys-locale = "0.3"
 # 引擎双轨 / 文件对话框 / 资源管理器定位 / png 优化（feature = "desktop" 消费）
