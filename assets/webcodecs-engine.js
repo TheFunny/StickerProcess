@@ -683,7 +683,14 @@
       });
       encoder.configure(encConfig);
 
-      const canvas = new OffscreenCanvas(dims.width, dims.height);
+      let canvas;
+      if (typeof OffscreenCanvas !== "undefined") {
+        canvas = new OffscreenCanvas(dims.width, dims.height);
+      } else {
+        canvas = document.createElement("canvas");
+        canvas.width = dims.width;
+        canvas.height = dims.height;
+      }
       const ctx = canvas.getContext("2d");
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
