@@ -442,8 +442,7 @@ impl BatchRun {
         let err = crate::i18n::tr!(loc, "runner.probe_timeout", secs = PROBE_TIMEOUT.as_secs())
             .into_owned();
         for (id, name) in expired {
-            self.ctx
-                .touch_entry(id, |e| e.error = Some(err.clone()));
+            self.ctx.touch_entry(id, |e| e.error = Some(err.clone()));
             self.ctx.with_task(id, |t| t.status = Status::Alert);
             self.summary.record(&name, TaskOutcome::Failed(err.clone()));
         }
@@ -461,8 +460,7 @@ impl BatchRun {
         ) {
             self.ctx
                 .touch_entry(entry.id, |e| e.error = Some(msg.clone()));
-            self.ctx
-                .with_task(entry.id, |t| t.status = Status::Alert);
+            self.ctx.with_task(entry.id, |t| t.status = Status::Alert);
             if !self.output_toasted {
                 self.output_toasted = true;
                 self.ctx.push_toast(ToastKind::Error, msg.clone());
@@ -567,13 +565,10 @@ pub async fn run_tasks(
         }
         #[cfg(not(target_arch = "wasm32"))]
         RunScope::All => {
-            let concurrency = usize::from(
-                run.ctx
-                    .settings
-                    .peek()
-                    .concurrency
-                    .clamp(crate::config::MIN_CONCURRENCY, crate::config::MAX_CONCURRENCY),
-            );
+            let concurrency = usize::from(run.ctx.settings.peek().concurrency.clamp(
+                crate::config::MIN_CONCURRENCY,
+                crate::config::MAX_CONCURRENCY,
+            ));
             let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
             let (done_tx, mut done_rx) =
                 tokio::sync::mpsc::unbounded_channel::<(String, TaskOutcome)>();
@@ -672,7 +667,13 @@ pub async fn run_tasks(
             }
         }
         RunScope::Single(target) => {
-            let entry = run.ctx.tasks.peek().iter().find(|e| e.id == target).cloned();
+            let entry = run
+                .ctx
+                .tasks
+                .peek()
+                .iter()
+                .find(|e| e.id == target)
+                .cloned();
             if let Some(entry) = entry {
                 let cancelled = run.run_entry(&entry, false, 1).await;
                 if !cancelled && !run.output_toasted {
@@ -758,12 +759,8 @@ async fn exec_attempt(
         // 穷尽匹配：Engine 类型一路保留，未知引擎串已不可能出现
         let out = match engine {
             crate::transcoder::Engine::Webcodecs => {
-                crate::transcoder::web::exec_webcodecs(
-                    job,
-                    Arc::clone(cancel_flag),
-                    on_progress,
-                )
-                .await?
+                crate::transcoder::web::exec_webcodecs(job, Arc::clone(cancel_flag), on_progress)
+                    .await?
             }
             crate::transcoder::Engine::FfmpegWasm => {
                 let mut stage_sig = ctx.active_stage;
@@ -934,12 +931,7 @@ async fn run_single_task(
                 continue 'attempt;
             }
             Decision::Advance => {
-                let done = ctx
-                    .tasks
-                    .peek()
-                    .iter()
-                    .find(|e| e.id == task_id)
-                    .cloned();
+                let done = ctx.tasks.peek().iter().find(|e| e.id == task_id).cloned();
                 if let Some(done) = done {
                     let kb = done
                         .mirror

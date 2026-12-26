@@ -21,10 +21,8 @@ pub struct TempPath {
 impl TempPath {
     pub fn file(prefix: &str, ext: &str) -> Self {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "stp_{prefix}_{}_{seq}.{ext}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("stp_{prefix}_{}_{seq}.{ext}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         Self {
             path,

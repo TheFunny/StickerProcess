@@ -73,12 +73,7 @@ pub fn DropZone(children: Element) -> Element {
                         let loc = ctx.locale();
                         ctx.push_toast(
                             crate::components::toast::ToastKind::Error,
-                            tr!(
-                                loc,
-                                "drop_zone.web_read_failed",
-                                name = name,
-                                error = error
-                            ),
+                            tr!(loc, "drop_zone.web_read_failed", name = name, error = error),
                         );
                     }
                 }

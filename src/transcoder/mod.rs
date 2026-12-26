@@ -613,7 +613,8 @@ mod tests {
 
         let emojis = format!("input/{}.png", "😀".repeat(40));
         let mut te = Transcoder::new(MediaFile::new(std::path::Path::new(&emojis)));
-        te.set_output_dir(std::path::Path::new("out"), true).unwrap();
+        te.set_output_dir(std::path::Path::new("out"), true)
+            .unwrap();
         let ename = te
             .get_output()
             .unwrap()
@@ -622,7 +623,11 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let stem_part = ename.split('-').next().unwrap();
-        assert!(stem_part.len() <= 64, "stem exceeded 64 bytes: {}", stem_part.len());
+        assert!(
+            stem_part.len() <= 64,
+            "stem exceeded 64 bytes: {}",
+            stem_part.len()
+        );
         assert_eq!(stem_part.chars().count(), 16);
     }
 
@@ -635,10 +640,7 @@ mod tests {
             super::shrunk_factor(0.06, 100.0, 0.96),
             super::MIN_SIZE_FACTOR
         );
-        assert_eq!(
-            super::shrunk_factor(1.0, 0.0, 0.96),
-            super::MIN_SIZE_FACTOR
-        );
+        assert_eq!(super::shrunk_factor(1.0, 0.0, 0.96), super::MIN_SIZE_FACTOR);
         assert_eq!(
             super::shrunk_factor(f64::NAN, 1.5, 0.96),
             super::MIN_SIZE_FACTOR
@@ -738,7 +740,10 @@ mod tests {
             Some(&MediaType::Video(VideoType::Mp4)),
             3,
         );
-        assert_eq!((video_opts.target_width, video_opts.target_height), (100, 200));
+        assert_eq!(
+            (video_opts.target_width, video_opts.target_height),
+            (100, 200)
+        );
         assert_eq!(video_opts.video_max_size_kb, 128);
         assert_eq!(video_opts.image_max_size_kb, 256);
         assert_eq!(video_opts.target_fps, 24.0);
@@ -750,10 +755,16 @@ mod tests {
             Some(&MediaType::Image(ImageType::Png)),
             0,
         );
-        assert_eq!((image_opts.target_width, image_opts.target_height), (300, 400));
+        assert_eq!(
+            (image_opts.target_width, image_opts.target_height),
+            (300, 400)
+        );
 
         let none_opts = super::TranscodeOptions::from_settings(&settings, None, 0);
-        assert_eq!((none_opts.target_width, none_opts.target_height), (300, 400));
+        assert_eq!(
+            (none_opts.target_width, none_opts.target_height),
+            (300, 400)
+        );
     }
 
     #[test]

@@ -133,10 +133,7 @@ fn expand_input_paths_with_limit(paths: Vec<PathBuf>, max_files: usize) -> (Vec<
                 .filter_map(|e| e.ok())
                 .filter(|e| {
                     // 跳过隐藏文件/目录与符号链接（防目录环）
-                    let hidden = e
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| n.starts_with('.'));
+                    let hidden = e.file_name().to_str().is_some_and(|n| n.starts_with('.'));
                     let is_symlink = e.file_type().map(|t| t.is_symlink()).unwrap_or(true);
                     !hidden && !is_symlink
                 })
@@ -667,7 +664,12 @@ impl UiState {
         self.running.set(true);
 
         let progress_tx = crate::runner::spawn_progress_pump(self.tasks, self.progress);
-        spawn(crate::runner::run_tasks(*self, progress_tx, scope, cancel_flag));
+        spawn(crate::runner::run_tasks(
+            *self,
+            progress_tx,
+            scope,
+            cancel_flag,
+        ));
     }
 }
 

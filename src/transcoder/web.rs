@@ -203,16 +203,7 @@ pub(crate) async fn exec_ffmpeg_wasm(
     let decoder = job.decoder;
     let vf = super::command::scale_filter(job.width, job.height).unwrap_or_default();
     let promise = sticker_ffmpeg_transcode(
-        data,
-        name,
-        bitrate,
-        crf,
-        bufsize,
-        fps,
-        pix_fmt,
-        decoder,
-        &vf,
-        &closure,
+        data, name, bitrate, crf, bufsize, fps, pix_fmt, decoder, &vf, &closure,
     )
     .map_err(|e| js_error(e, &cancel_flag))?;
     let out = promise.await.map_err(|e| js_error(e, &cancel_flag))?;
@@ -343,7 +334,9 @@ pub(crate) async fn native_probe(name: &str, data: &[u8]) -> NativeProbe {
         return unknown();
     };
     NativeProbe {
-        duration: js_prop(&v, "duration").and_then(|d| d.as_f64()).unwrap_or(0.0),
+        duration: js_prop(&v, "duration")
+            .and_then(|d| d.as_f64())
+            .unwrap_or(0.0),
         apng: js_bool(&v, "apng"),
         thumb: js_prop(&v, "thumb")
             .and_then(|s| s.as_string())

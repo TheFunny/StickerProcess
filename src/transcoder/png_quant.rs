@@ -236,12 +236,7 @@ fn average_color(samples: &[ColorSample]) -> [u8; 4] {
 
 /// 像素到调色板的最近邻映射 + 限幅 Floyd-Steinberg 抖动。
 /// 全透明像素固定落到索引 0 且不向邻域传播误差。
-fn map_pixels_dithered(
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    palette: &[[u8; 4]],
-) -> Vec<u8> {
+fn map_pixels_dithered(rgba: &[u8], width: usize, height: usize, palette: &[[u8; 4]]) -> Vec<u8> {
     let mut indices = vec![0u8; width * height];
     let has_zero_alpha = palette.first().is_some_and(|p| p[3] == 0);
     let opaque_start = usize::from(has_zero_alpha && palette.len() > 1);
@@ -430,7 +425,13 @@ mod tests {
         let semi_idx = map_pixels_dithered(&semi, 16, 16, &semi_pal);
         let semi_png = encode_indexed_png(16, 16, &semi_pal, &semi_idx).unwrap();
         let (_, _, decoded_semi) = decode_rgba8(&semi_png).unwrap();
-        assert!(decoded_semi.as_chunks::<4>().0.iter().any(|px| px[3] == 128));
+        assert!(
+            decoded_semi
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] == 128)
+        );
 
         // 纯 RGB 源图（无透明）：encode_indexed_png 不应写入 tRNS chunk 且可被完整解码
         let mut rgb = Vec::with_capacity(64 * 64 * 3);

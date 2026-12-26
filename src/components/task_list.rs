@@ -344,7 +344,11 @@ mod tests {
     #[test]
     fn adjacent_row_id_handles_bounds() {
         use crate::app::TaskId;
-        let ids = [TaskId::from_raw(10), TaskId::from_raw(20), TaskId::from_raw(30)];
+        let ids = [
+            TaskId::from_raw(10),
+            TaskId::from_raw(20),
+            TaskId::from_raw(30),
+        ];
         assert_eq!(adjacent_row_id(&ids, ids[0], -1), None);
         assert_eq!(adjacent_row_id(&ids, ids[0], 1), Some(ids[1]));
         assert_eq!(adjacent_row_id(&ids, ids[1], -1), Some(ids[0]));

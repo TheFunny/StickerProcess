@@ -340,7 +340,10 @@ mod web {
                     tr!(loc, "compat.section_platform"),
                     platform_rows(&settings, loc),
                 ),
-                CompatSection::new(tr!(loc, "compat.section_engines"), engine_rows(details, loc)),
+                CompatSection::new(
+                    tr!(loc, "compat.section_engines"),
+                    engine_rows(details, loc),
+                ),
                 CompatSection::new(
                     tr!(loc, "compat.section_assets"),
                     asset_rows(compat_assets().await, loc),

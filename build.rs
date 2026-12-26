@@ -22,8 +22,8 @@ fn configure_macos() {
 
     // 本地开发（动态链接）：不设置 FFMPEG_STATIC 时交由 ffmpeg-sys-the-third
     // 通过 pkg-config（或 FFMPEG_DIR 下的 dylib）自动链接 Homebrew ffmpeg。
-    let is_static = std::env::var("FFMPEG_STATIC")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let is_static =
+        std::env::var("FFMPEG_STATIC").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if !is_static {
         return;
     }

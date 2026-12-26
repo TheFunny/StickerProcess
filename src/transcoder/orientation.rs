@@ -156,7 +156,10 @@ mod tests {
         assert!(id.is_identity());
 
         // 零/退化矩阵回退 IDENTITY；字节不足 36 返回 None
-        assert_eq!(Orientation::from_display_matrix(&[0; 9]), Orientation::IDENTITY);
+        assert_eq!(
+            Orientation::from_display_matrix(&[0; 9]),
+            Orientation::IDENTITY
+        );
         assert!(decode_display_matrix(&[0u8; 35]).is_none());
         let raw_bytes: Vec<u8> = m.iter().flat_map(|v| v.to_ne_bytes()).collect();
         assert_eq!(decode_display_matrix(&raw_bytes), Some(m));

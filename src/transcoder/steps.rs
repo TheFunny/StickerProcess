@@ -411,7 +411,10 @@ mod tests {
             (8usize, 500f64.to_be_bytes().to_vec()),
             (4usize, 500f32.to_be_bytes().to_vec()),
         ] {
-            let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &ebml_elem(&[0x44, 0x89], &payload));
+            let info = ebml_elem(
+                &[0x15, 0x49, 0xA9, 0x66],
+                &ebml_elem(&[0x44, 0x89], &payload),
+            );
             let mut seg = info;
             seg.extend_from_slice(&ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &[7u8; 32]));
             let data = make_webm(&seg, false);
@@ -467,7 +470,10 @@ mod tests {
         );
 
         // 非 4/8 字节的 Duration 元素应明确报 unsupported duration element size
-        let info2 = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &ebml_elem(&[0x44, 0x89], &[1, 2]));
+        let info2 = ebml_elem(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &ebml_elem(&[0x44, 0x89], &[1, 2]),
+        );
         let err = patch_webm_bytes(make_webm(&info2, false)).unwrap_err();
         assert!(matches!(
             err,

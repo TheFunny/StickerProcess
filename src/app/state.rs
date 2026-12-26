@@ -219,11 +219,7 @@ impl UiState {
     }
 
     /// 按稳定 `TaskId` 锁定任务执行 `f`，随后刷新显示镜像并通知订阅者。
-    pub fn with_task<R>(
-        &mut self,
-        id: TaskId,
-        f: impl FnOnce(&mut Transcoder) -> R,
-    ) -> Option<R> {
+    pub fn with_task<R>(&mut self, id: TaskId, f: impl FnOnce(&mut Transcoder) -> R) -> Option<R> {
         self.tasks.with_mut(|list| {
             let entry = list.iter_mut().find(|e| e.id == id)?;
             let mut task = entry.transcoder.lock().ok()?;
@@ -276,7 +272,8 @@ impl UiState {
 
     /// 移除已结束的活动任务，并同步清掉其行内进度条目。
     pub fn clear_active_task(&mut self, id: TaskId) {
-        self.active_task.with_mut(|list| list.retain(|a| a.id != id));
+        self.active_task
+            .with_mut(|list| list.retain(|a| a.id != id));
         self.progress.with_mut(|map| {
             map.remove(&id);
         });

@@ -73,10 +73,7 @@ impl AllowList {
                 if raw_path.as_os_str().is_empty() {
                     continue;
                 }
-                if let Some(canon) = guard
-                    .as_ref()
-                    .and_then(|g| g.resolved_cache.get(raw_path))
-                {
+                if let Some(canon) = guard.as_ref().and_then(|g| g.resolved_cache.get(raw_path)) {
                     next_allowed.insert(canon.clone());
                     next_cache.insert(raw_path.to_path_buf(), canon.clone());
                 } else {
@@ -104,7 +101,9 @@ impl AllowList {
         let (norm, resolved) = normalize_path_checked(path);
         if let Ok(mut guard) = self.0.write() {
             if resolved {
-                guard.resolved_cache.insert(path.to_path_buf(), norm.clone());
+                guard
+                    .resolved_cache
+                    .insert(path.to_path_buf(), norm.clone());
             }
             guard.allowed.insert(norm);
         }
@@ -263,7 +262,10 @@ fn handle_with(
 
     // 图片（<img>）一律整文件：即便携带 Range 也不截段，否则 8 MiB 窗口会切出
     // 残缺 PNG/APNG（破图）。视频（<video>）才用 Range 分段，窗口上限照旧。
-    let range = request.headers().get("range").filter(|_| !mime.starts_with("image/"));
+    let range = request
+        .headers()
+        .get("range")
+        .filter(|_| !mime.starts_with("image/"));
     if let Some(value) = range {
         let range = value
             .to_str()
@@ -524,7 +526,10 @@ mod tests {
             .uri(format!("{URL_PREFIX}media"))
             .body(Vec::new())
             .unwrap();
-        assert_eq!(handle_test(no_param, &allow).status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            handle_test(no_param, &allow).status(),
+            StatusCode::NOT_FOUND
+        );
 
         // 白名单内但不支持的扩展名 → 404
         let txt = crate::test_support::TempPath::file("preview_txt", "txt");
@@ -576,7 +581,10 @@ mod tests {
         std::fs::write(&path, vec![0u8; (MAX_WINDOW + 1) as usize]).unwrap();
         let allow = AllowList::new();
         allow.insert(&path);
-        let req = HttpRequest::builder().uri(media_url(&path)).body(Vec::new()).unwrap();
+        let req = HttpRequest::builder()
+            .uri(media_url(&path))
+            .body(Vec::new())
+            .unwrap();
         let resp = handle_test(req, &allow);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().len(), (MAX_WINDOW + 1) as usize);
@@ -638,8 +646,14 @@ mod tests {
         let allow = AllowList::new();
         allow.sync([&a, &b]);
         assert_eq!(allow.0.read().unwrap().resolved_cache.len(), 2);
-        assert_eq!(handle_test(request(&a, None), &allow).status(), StatusCode::OK);
-        assert_eq!(handle_test(request(&b, None), &allow).status(), StatusCode::OK);
+        assert_eq!(
+            handle_test(request(&a, None), &allow).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            handle_test(request(&b, None), &allow).status(),
+            StatusCode::OK
+        );
 
         allow.sync([&b]);
         {
@@ -652,7 +666,10 @@ mod tests {
             handle_test(request(&a, None), &allow).status(),
             StatusCode::FORBIDDEN
         );
-        assert_eq!(handle_test(request(&b, None), &allow).status(), StatusCode::OK);
+        assert_eq!(
+            handle_test(request(&b, None), &allow).status(),
+            StatusCode::OK
+        );
     }
 
     #[test]
@@ -745,6 +762,4 @@ mod tests {
         assert_eq!(cache.get(&a), None);
         assert_eq!(cache.get(&c), Some(vec![3]));
     }
-
-
 }

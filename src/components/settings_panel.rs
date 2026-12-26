@@ -9,13 +9,13 @@ use crate::components::modal::Modal;
 use crate::components::number_field::NumberInput;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::components::output_dir_field::{OutputDirField, output_dir_view};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::config::{MAX_CONCURRENCY, MIN_CONCURRENCY};
 use crate::config::{
     Language, MAX_MAX_SIZE_KB, MAX_RESOLUTION, MAX_RETRY_LIMIT, MAX_SHRINK_FACTOR, MAX_SIZE_FACTOR,
     MAX_TARGET_FPS, MIN_MAX_SIZE_KB, MIN_SHRINK_FACTOR, MIN_SIZE_FACTOR, PRESETS, Settings,
     clamp_resolution,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::config::{MAX_CONCURRENCY, MIN_CONCURRENCY};
 use crate::i18n::{tr, use_locale};
 use dioxus::prelude::*;
 

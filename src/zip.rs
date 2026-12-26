@@ -132,7 +132,8 @@ impl ZipBuilder {
             .ok_or("zip size overflow")?;
         u32::try_from(entry_end).map_err(|_| "zip archive exceeds 4 GiB limit")?;
 
-        self.buf.extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
+        self.buf
+            .extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
         self.buf.extend_from_slice(&VERSION_NEEDED.to_le_bytes());
         self.buf.extend_from_slice(&FLAG_UTF8.to_le_bytes());
         self.buf.extend_from_slice(&METHOD_STORE.to_le_bytes());
@@ -290,7 +291,10 @@ mod tests {
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        assert_eq!(names, ["a.png", "a (2).png", "A (3).PNG", ".._dir_b.webm", "..."]);
+        assert_eq!(
+            names,
+            ["a.png", "a (2).png", "A (3).PNG", ".._dir_b.webm", "..."]
+        );
         assert!(names.iter().all(|n| !n.contains('/') && !n.contains('\\')));
     }
 

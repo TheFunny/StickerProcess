@@ -68,7 +68,10 @@ pub fn PreviewModal() -> Element {
         let Some(index) = tasks.iter().position(|e| e.id == current_id) else {
             return rsx! {};
         };
-        let prev_id = index.checked_sub(1).and_then(|i| tasks.get(i)).map(|e| e.id);
+        let prev_id = index
+            .checked_sub(1)
+            .and_then(|i| tasks.get(i))
+            .map(|e| e.id);
         let next_id = tasks.get(index + 1).map(|e| e.id);
         (index, tasks.len(), prev_id, next_id, tasks[index].clone())
     };
@@ -372,8 +375,7 @@ fn compare_text(entry: &TaskEntry, ratio: Option<f64>, locale: &str) -> String {
         return tr!(locale, "preview.compare_not_transcoded", input = input).into_owned();
     };
     let delta = if entry.mirror.input_size > 0 {
-        let pct = ((out as f64 - entry.mirror.input_size as f64)
-            / entry.mirror.input_size as f64
+        let pct = ((out as f64 - entry.mirror.input_size as f64) / entry.mirror.input_size as f64
             * 100.0)
             .round() as i64;
         if pct > 0 {
@@ -452,7 +454,10 @@ mod tests {
     fn compare_text_includes_percentage_delta() {
         let mut entry = TaskEntry::new(MediaFile::new(Path::new("a.mp4")));
         entry.mirror.input_size = 100 * 1024;
-        assert_eq!(compare_text(&entry, None, "en"), "100.00 KB → not transcoded");
+        assert_eq!(
+            compare_text(&entry, None, "en"),
+            "100.00 KB → not transcoded"
+        );
         assert_eq!(compare_text(&entry, None, "zh-CN"), "100.00 KB → 尚未转码");
 
         entry.mirror.output_size = Some(29 * 1024);

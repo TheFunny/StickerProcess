@@ -37,7 +37,7 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
+          components: clippy, rustfmt
 
       # 使用 Swatinem/rust-cache：自动将 rustc -Vv 纳入 key（避免 stable 升版后
       # 命中旧 key 无法覆写的缓存死锁），并自动裁剪本 crate 产物与 incremental/。
@@ -45,6 +45,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: clippy-web
+
+      - name: Format check (rustfmt)
+        run: cargo fmt --all -- --check
 
       - name: Clippy (wasm32)
         run: |

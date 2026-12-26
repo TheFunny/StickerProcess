@@ -311,7 +311,10 @@ mod tests {
                     }
                 }
             }
-            assert!(!referenced.is_empty(), "expected at least one tr!() call in src/");
+            assert!(
+                !referenced.is_empty(),
+                "expected at least one tr!() call in src/"
+            );
             assert!(
                 missing.is_empty(),
                 "tr!() referenced keys missing from locales/{FALLBACK_LOCALE}.toml:\n{}",

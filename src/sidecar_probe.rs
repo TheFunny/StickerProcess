@@ -125,11 +125,7 @@ impl SidecarProbe {
         }
     }
 
-    fn has_vp9_in_output(
-        status: std::process::ExitStatus,
-        stdout: &[u8],
-        stderr: &[u8],
-    ) -> bool {
+    fn has_vp9_in_output(status: std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> bool {
         status.success()
             && [stdout, stderr]
                 .iter()

@@ -11,7 +11,9 @@
 //! 1/1000，编码器/输出流/滤镜 buffer 参数均以此为基准，mux 前无需再缩放。
 
 use super::command::{VP9_CRF, scale_filter, vp9_bufsize};
-use super::orientation::{Orientation, frame_orientation, stream_orientation, transform_video_frame};
+use super::orientation::{
+    Orientation, frame_orientation, stream_orientation, transform_video_frame,
+};
 use super::{TranscodeError, Transcoder};
 use crate::media::{MediaType, VideoType};
 use ffmpeg_the_third as ffmpeg;
@@ -306,8 +308,8 @@ impl<'a> VideoPipeline<'a> {
                     let pts = next_pts(self.last_pts, self.oframe.pts(), filter_out_tb, OUT_TB);
                     self.last_pts = Some(pts);
                     if self.duration > 0.0 {
-                        let seconds = pts as f64 * OUT_TB.numerator() as f64
-                            / OUT_TB.denominator() as f64;
+                        let seconds =
+                            pts as f64 * OUT_TB.numerator() as f64 / OUT_TB.denominator() as f64;
                         on_progress((seconds / self.duration).clamp(0.0, 1.0) as f32);
                     }
 
@@ -356,7 +358,9 @@ impl<'a> VideoPipeline<'a> {
             )?);
         }
         let Some(filter) = self.filter.as_mut() else {
-            return Err(TranscodeError::Filter("filter graph not initialized".into()));
+            return Err(TranscodeError::Filter(
+                "filter graph not initialized".into(),
+            ));
         };
         push_frame(&mut filter.graph, iframe).map_err(|e| TranscodeError::Filter(e.to_string()))?;
         self.drain_filter(on_progress)
@@ -1125,7 +1129,10 @@ mod tests {
         let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!((info.width, info.height), (128, 128));
-        assert_eq!(buf[3], 0, "top-left transparent region must stay transparent");
+        assert_eq!(
+            buf[3], 0,
+            "top-left transparent region must stay transparent"
+        );
     }
 
     /// Force FPS 双引擎帧数对齐：sidecar `-r` 与 inprocess `fps` 滤镜应产出

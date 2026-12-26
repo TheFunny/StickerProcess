@@ -187,14 +187,12 @@ impl Transcoder {
             if self.options.max_threads > 0 {
                 command.args(["-threads", &self.options.max_threads.to_string()]);
             }
-            command
-                .format("webm")
-                .output(
-                    self.media_file
-                        .output()
-                        .and_then(|p| p.to_str())
-                        .ok_or(TranscodeError::InvalidOutputPath)?,
-                );
+            command.format("webm").output(
+                self.media_file
+                    .output()
+                    .and_then(|p| p.to_str())
+                    .ok_or(TranscodeError::InvalidOutputPath)?,
+            );
         } else {
             command.codec_video("png").format("image2").pipe_stdout();
         };
@@ -265,10 +263,7 @@ mod tests {
         assert_eq!(quantized_bitrate(1.0, 1.0), MIN_QUANTIZED_BITRATE_BPS);
         assert_eq!(quantized_bitrate(0.0, 1.0), MIN_QUANTIZED_BITRATE_BPS);
         assert_eq!(quantized_bitrate(f64::NAN, 1.0), MIN_QUANTIZED_BITRATE_BPS);
-        assert_eq!(
-            quantized_bitrate(1e20, 1.0),
-            u32::MAX / 10 * 10
-        );
+        assert_eq!(quantized_bitrate(1e20, 1.0), u32::MAX / 10 * 10);
     }
 
     #[test]
