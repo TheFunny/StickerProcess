@@ -28,6 +28,10 @@ function isCacheableResponse(request, response) {
   if (!response || !response.ok || response.type === "opaque") {
     return false;
   }
+  // Cache API rejects 206 Partial Content (and only 200 full responses should be cached).
+  if (response.status != null && response.status !== 200) {
+    return false;
+  }
   const contentType = (response.headers?.get?.("content-type") || "").toLowerCase();
   const isNav = request?.mode === "navigate" || (request?.url || "").endsWith(".html");
   // Pages serves 200 text/html SPA fallback (`404.html`) on missing asset paths — never poison JS/WASM cache.
@@ -35,6 +39,15 @@ function isCacheableResponse(request, response) {
     return false;
   }
   return true;
+}
+
+async function safeCachePut(cache, request, response) {
+  try {
+    await cache.put(request, response.clone());
+  } catch {
+    // QuotaExceededError (mobile/private mode with 29.5MB core) or transient storage error
+    // must never fail or discard the live network response.
+  }
 }
 
 function createFetchHandler({ cachesApi, fetchFn, selfOrigin }) {
@@ -52,7 +65,7 @@ function createFetchHandler({ cachesApi, fetchFn, selfOrigin }) {
           if (cached) return cached;
           const response = await fetchFn(request);
           if (isCacheableResponse(request, response)) {
-            await cache.put(request, response.clone());
+            await safeCachePut(cache, request, response);
           }
           return response;
         })()
@@ -66,7 +79,7 @@ function createFetchHandler({ cachesApi, fetchFn, selfOrigin }) {
         try {
           const response = await fetchFn(request);
           if (isCacheableResponse(request, response)) {
-            await cache.put(request, response.clone());
+            await safeCachePut(cache, request, response);
           }
           return response;
         } catch (err) {

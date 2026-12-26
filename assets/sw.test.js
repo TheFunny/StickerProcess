@@ -65,6 +65,13 @@ test("isCacheableResponse rejects errors, opaque, and HTML SPA fallback for non-
   assert.equal(
     isCacheableResponse(
       { mode: "cors", url: "https://example.com/ffmpeg-core-st.wasm" },
+      { ...mkRes(), status: 206 }
+    ),
+    false
+  );
+  assert.equal(
+    isCacheableResponse(
+      { mode: "cors", url: "https://example.com/ffmpeg-core-st.wasm" },
       mkRes({ contentType: "text/html; charset=utf-8" })
     ),
     false
@@ -203,4 +210,49 @@ test("createFetchHandler ignores non-GET/cross-origin requests and rejects uncac
     respondWith(p) { navPromise = p; },
   });
   assert.equal((await navPromise).body, "cached-shell");
+});
+
+test("createFetchHandler still returns live responses when cache.put throws QuotaExceededError", async () => {
+  const cachesApi = {
+    async open() {
+      return {
+        async match() { return undefined; },
+        async put() { throw new Error("QuotaExceededError"); },
+      };
+    },
+  };
+  const fetchFn = async (req) => ({
+    ok: true,
+    status: 200,
+    type: "basic",
+    body: `live:${req.url}`,
+    headers: { get: () => (req.mode === "navigate" ? "text/html" : "application/wasm") },
+    clone() { return { ...this }; },
+  });
+  const handler = createFetchHandler({
+    cachesApi,
+    fetchFn,
+    selfOrigin: "https://app.test",
+  });
+  const runEvent = async (request) => {
+    let promise;
+    handler({ request, respondWith(p) { promise = p; } });
+    return promise;
+  };
+
+  // Cache-first path must not fail when cache.put throws
+  const coreRes = await runEvent({
+    method: "GET",
+    mode: "cors",
+    url: "https://app.test/StickerProcess/ffmpeg-core-st.wasm",
+  });
+  assert.equal(coreRes.body, "live:https://app.test/StickerProcess/ffmpeg-core-st.wasm");
+
+  // Network-first path must return the live response instead of falling into catch
+  const navRes = await runEvent({
+    method: "GET",
+    mode: "navigate",
+    url: "https://app.test/StickerProcess/",
+  });
+  assert.equal(navRes.body, "live:https://app.test/StickerProcess/");
 });
