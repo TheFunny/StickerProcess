@@ -36,7 +36,9 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
 |---|---|
 | `src/main.rs` | Binary entry: desktop-only logger init (`pretty_env_logger`; wasm has no log backend) + Dioxus launch with window config (Windows/Linux disables default menu; macOS keeps default menu for `Cmd+C/V/X/A/Q`) |
 | `src/app/` | Modular app root: `mod.rs` (`App` component + `native_bridge_js` key/focus bridge), `state.rs` (`UiState` global signals, `TaskEntry { transcoder, mirror: TaskMirror }`, settings debounce/flush), `queue.rs` (enqueue/dedup, async probing, undo, run launch), `toast.rs` (toast stack & fade scheduler), `platform.rs` (file manager, native dialogs, `preview://` allowlist sync, `open_or_download_output`, web ZIP `download_all`) |
-| `src/config.rs` | `Settings` model (serde+toml on desktop, serde_json in wasm `localStorage`), typed `Theme` enum (`System`/`Light`/`Dark`, unknown values fall back to `System`), shared numeric bound constants (`MIN_MAX_SIZE_KB`, `MIN_SIZE_FACTOR`, `MAX_RETRY_LIMIT`, etc.), `load`/`save`（原子写）+ `sanitize` 数值钳制 + roundtrip tests |
+| `src/config.rs` | `Settings` model (serde+toml on desktop, serde_json in wasm `localStorage`), typed `Theme` enum (`System`/`Light`/`Dark`) and `Language` enum (`System`/`En`/`ZhCn`, unknown values fall back to `System`), shared numeric bound constants (`MIN_MAX_SIZE_KB`, `MIN_SIZE_FACTOR`, `MAX_RETRY_LIMIT`, etc.), `load`/`save`（原子写）+ `sanitize` 数值钳制 + roundtrip tests |
+| `src/i18n.rs` | Internationalization layer (`rust-i18n` compile-time `locales/*.toml`, fallback `"en"`): `normalize_locale` / `detect_system_locale` (desktop `sys-locale`, wasm `navigator.language`), `use_locale()` reactive memo, explicit-locale `tr!` macro (never mutates global `set_locale`), plus 3 locale guard unit tests (key parity, `%{var}` placeholder parity, `src/` `tr!` key scan) |
+| `locales/` | Compile-time embedded translation files (`en.toml`, `zh-CN.toml`); watched via `cargo:rerun-if-changed=locales` at the top of `build.rs` and included in `deploy-web.yml` `paths:` |
 | `src/runner.rs` | Async transcode loop: `run_tasks` + `BatchRun` (`RunScope::All` skips `Done` tasks; `RunScope::Single(index)` runs one task immediately for Retry/Re-run) → `run_single_task` / `exec_attempt` (size-based retry, RAII `TaskCancelGuard` watcher, `TranscodeError` handling, retry/factor logging), `spawn_progress_pump` (~10Hz progress receiver), `BatchSummary` toast |
 | `src/components/` | UI widgets: `toolbar`, `task_list`, `number_field`, `drop_zone`, `progress_bar`, `summary`, `toast`, `settings_panel`, `preview`, `compat`, `icon`, plus shared `modal` (backdrop/ARIA/focus/Esc wrapper) and desktop-only `output_dir_field` |
 | `src/app.css` | Stylesheet embedded via `include_str!("../app.css")`; theme variables (`[data-theme="dark"]`), row/modal/toast polish |
@@ -97,7 +99,7 @@ supported — see `docs/E6_INPROCESS_RESEARCH.md` §7.
   and `UiState::dir_write_ok` / `check_output_dir_writable()` (checked on blur and
   `pick_output_dir`; in settings the hint stacks below `.settings-row` and hides
   while editing — desktop only, on web both rows are not rendered at all).
-  `Reset Defaults` preserves both `output_dir` and `theme`.
+  `Reset Defaults` preserves `output_dir`, `theme`, and `language`.
   Missing/corrupt file falls back to defaults at load; `sanitize` also **clamps
   the numeric fields** using the shared constants exported by `config.rs`
   (`MIN_MAX_SIZE_KB..=MAX_MAX_SIZE_KB`, `MIN_SHRINK_FACTOR..=MAX_SHRINK_FACTOR`,
@@ -332,7 +334,7 @@ i.e. `0.05..=10.0`) and only appears after the first run lazily initializes it.
 ```bash
 cargo run            # debug
 cargo build --release
-cargo test           # 101 unit tests + 6 #[ignore] (5 libav smoke + 1 env probe)
+cargo test           # 113 unit tests + 6 #[ignore] (5 libav smoke + 1 env probe)
 cargo test -- --ignored   # needs ffmpeg static libs (see "ffmpeg environment")
 node --test assets/*.test.js  # 16 web-engine & service-worker tests
 
@@ -342,7 +344,7 @@ cargo check --target wasm32-unknown-unknown --no-default-features --features web
 dx serve --platform web
 ```
 
-Test count: 101 unit tests across media/config/command/preview/app/steps/
+Test count: 113 unit tests across media/config/i18n/command/preview/app/steps/
 inprocess/orientation/runner/number_field/task_list/progress_bar/compat/zip/sidecar_probe,
 plus 6 ignored tests: 5 integration
 smoke tests (`inprocess_video_smoke`,

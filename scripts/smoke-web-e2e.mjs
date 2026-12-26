@@ -16,6 +16,7 @@
 //      when core is present, ffmpeg.wasm VP9+alpha + EBML duration patch).
 //   5. Opening PreviewModal renders output media and "within limit" comparison.
 //   6. Clicking Download All produces a valid non-empty ZIP archive (PK\x03\x04).
+//   7. Switching Language in Settings updates <html lang> and UI copy live (zh-CN ↔ en).
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -389,6 +390,11 @@ async function main() {
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("DOM.enable");
+    // macOS Chrome 会忽略 --lang=en-US 启动参数；通过 CDP 固定 navigator.language，
+    // 确保非英语宿主本机跑 E2E 时首屏默认命中英文，随后第 7 步再专门测 zh-CN ↔ en 切换。
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `Object.defineProperty(navigator, 'language', { get: () => 'en-US', configurable: true });`,
+    });
     await cdp.send("Browser.setDownloadBehavior", {
       behavior: "allow",
       downloadPath: downloadDir,
@@ -414,7 +420,7 @@ async function main() {
       `Boolean(document.querySelector('.app') && document.body.innerText.includes('Drop files here'))`,
       20000
     );
-    console.log("[e2e] 1/6 app mounted");
+    console.log("[e2e] 1/7 app mounted");
 
     // 2. Compatibility Report: verify asset reachability
     await cdp.eval(`document.getElementById('more-btn').click()`);
@@ -442,7 +448,7 @@ async function main() {
       assert.ok(assetSummary.ff.includes("OK"), `ffmpeg.wasm assets not OK: ${assetSummary.ff}`);
     }
     await cdp.eval(`document.querySelector('[aria-label="Close compatibility report"]')?.click()`);
-    console.log("[e2e] 2/6 compatibility report verified");
+    console.log("[e2e] 2/7 compatibility report verified");
 
     // 3. Upload fixtures via #add-file-input
     const filesToUpload = hasFfmpegCore ? [pngPath, gifPath] : [pngPath];
@@ -471,7 +477,7 @@ async function main() {
       })()`,
       20000
     );
-    console.log(`[e2e] 3/6 uploaded & probed ${filesToUpload.length} task(s) with thumbnails`);
+    console.log(`[e2e] 3/7 uploaded & probed ${filesToUpload.length} task(s) with thumbnails`);
 
     // 4. Click Run and wait for all tasks to become Done
     await cdp.eval(`document.querySelector('.run-slot').click()`);
@@ -489,7 +495,7 @@ async function main() {
       hasFfmpegCore ? 90000 : 30000
     );
     assert.equal(badges.length, filesToUpload.length);
-    console.log(`[e2e] 4/6 transcoded ${badges.length} task(s) to Done`);
+    console.log(`[e2e] 4/7 transcoded ${badges.length} task(s) to Done`);
 
     // 5. Open PreviewModal and verify output renders within limit
     await cdp.eval(`document.querySelector('.task-row .row-open').click()`);
@@ -506,7 +512,7 @@ async function main() {
     );
     assert.ok(compareText.includes("within limit"));
     await cdp.eval(`document.querySelector('[aria-label="Close preview"]')?.click()`);
-    console.log("[e2e] 5/6 preview modal verified");
+    console.log("[e2e] 5/7 preview modal verified");
 
     // 6. Click Download All and verify valid ZIP file is written
     await cdp.eval(`document.querySelector('.summary-download').click()`);
@@ -534,7 +540,37 @@ async function main() {
     if (hasFfmpegCore) {
       assert.ok(zipText.includes(".webm"), "ZIP archive must contain transcoded .webm");
     }
-    console.log(`[e2e] 6/6 Download All ZIP verified (${zipBytes.length} bytes)`);
+    console.log(`[e2e] 6/7 Download All ZIP verified (${zipBytes.length} bytes)`);
+
+    // 7. Language switching in Settings: en -> zh-CN -> en
+    await cdp.eval(`document.getElementById('settings-btn').click()`);
+    await cdp.waitFor(
+      "Settings language selector",
+      `Boolean(document.querySelector('select[aria-label="Interface language"]'))`,
+      5000
+    );
+    await cdp.eval(`(() => {
+      const sel = document.querySelector('select[aria-label="Interface language"]');
+      sel.value = 'zh-CN';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await cdp.waitFor(
+      "UI switched to zh-CN",
+      `document.documentElement.lang === 'zh-CN' && document.querySelector('.modal-title')?.textContent?.trim() === '设置' && document.querySelector('.run-slot')?.textContent?.trim() === '开始转换'`,
+      5000
+    );
+    await cdp.eval(`(() => {
+      const sel = document.querySelector('select[aria-label="界面语言"]');
+      sel.value = 'en';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await cdp.waitFor(
+      "UI switched back to en",
+      `document.documentElement.lang === 'en' && document.querySelector('.modal-title')?.textContent?.trim() === 'Settings' && document.querySelector('.run-slot')?.textContent?.trim() === 'Run'`,
+      5000
+    );
+    await cdp.eval(`document.querySelector('[aria-label="Close settings"]')?.click()`);
+    console.log("[e2e] 7/7 language switching verified (en -> zh-CN -> en)");
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${JSON.stringify(pageErrors)}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${JSON.stringify(consoleErrors)}`);
