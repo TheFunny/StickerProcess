@@ -242,3 +242,75 @@ jobs:
 
       - name: Test (macOS)
         run: cargo test --locked
+
+  # Web 真实浏览器 E2E 冒烟：覆盖 WASM 挂载、Compatibility Report 资产校验、
+  # PNG（WebCodecs/Canvas）+ GIF（ffmpeg.wasm VP9+alpha）端到端转码、预览与 ZIP 打包下载。
+  e2e-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo registry (shared)
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Cache build output
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: target
+          key: web-${{ runner.os }}-dx0.7.10-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            web-${{ runner.os }}-dx0.7.10-
+
+      - name: Cache ffmpeg core wasm
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            assets/ffmpeg-core-st.js
+            assets/ffmpeg-core-st.wasm
+          key: ffmpeg-core-st-${{ hashFiles('scripts/fetch-ffmpeg-core.sh') }}
+
+      - name: Install dx CLI
+        run: |
+          curl -sSL -o dx.tgz \
+            https://github.com/dioxuslabs/dioxus/releases/download/v0.7.10/dx-x86_64-unknown-linux-gnu.tar.gz
+          echo "4363e4ed2a3f1eb7f4d38d2d59aed59ce43271c44c16b425e92c89a64761fbe7  dx.tgz" | sha256sum -c -
+          tar xzf dx.tgz -C ~/.cargo/bin
+          dx --version | grep -Fx "dioxus 0.7.10 (57d6794)"
+
+      - name: Fetch ffmpeg core wasm
+        run: |
+          if [ ! -f assets/ffmpeg-core-st.wasm ]; then
+            bash scripts/fetch-ffmpeg-core.sh
+          fi
+
+      - name: Verify lockfile
+        run: cargo fetch --locked
+
+      - name: Build web bundle (release)
+        run: dx build --platform web --release --base-path /StickerProcess/
+
+      - name: Assemble web artifact
+        run: |
+          out=web-dist
+          mkdir -p "$out"
+          cp -r target/dx/StickerProcess/release/web/public/. "$out/"
+          cp assets/ffmpeg.js assets/814.ffmpeg.js assets/ffmpeg-core-st.js \
+             assets/ffmpeg-core-st.wasm assets/ffmpeg-engine.js \
+             assets/webcodecs-engine.js assets/webm-muxer.js assets/favicon.png \
+             assets/og-image.png assets/manifest.webmanifest assets/sw.js "$out/"
+          cp "$out/index.html" "$out/404.html"
+
+      - name: Run headless Chrome E2E smoke test
+        run: bash scripts/smoke-web.sh web-dist
