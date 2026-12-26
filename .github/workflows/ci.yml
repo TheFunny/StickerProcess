@@ -59,7 +59,14 @@ jobs:
       - name: Compile tests (wasm32)
         run: cargo test --locked --target wasm32-unknown-unknown --no-default-features --features web --no-run
 
-      - name: Test web engines (Node)
+  # Web 引擎与 Service Worker 单测（Node）：独立成快速正确性门禁并接入 deploy-pages，
+  # 避免放在 clippy-web 里被 deploy-pages 绕过。
+  test-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test web engines and Service Worker (Node)
         run: node --test assets/*.test.js
 
   # 两个 target 看到的 cfg 不同（对方的平台专属项会被报成 never used），所以两个都要跑
@@ -186,11 +193,11 @@ jobs:
           if-no-files-found: error
 
   # Pages 源 = workflow（build_type: workflow）。
-  # 仅依赖 test-desktop 与 e2e-web，不依赖 clippy-*（lint 不挡部署，正确性挡），
+  # 依赖 test-desktop、test-web 与 e2e-web，不依赖 clippy-*（lint 不挡部署，正确性挡），
   # 且直接复用 e2e-web 验过的 web-dist，避免 push master 时重复跑测试与构建。
   deploy-pages:
     name: Deploy web to GitHub Pages
-    needs: [test-desktop, e2e-web]
+    needs: [test-desktop, test-web, e2e-web]
     if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
