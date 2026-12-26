@@ -8,6 +8,8 @@
 //! `runner::run_blocking` 落到线程池；`collect` 两平台同名同签名，组件侧无分支。
 
 use crate::config::Settings;
+use crate::i18n::tr;
+use std::borrow::Cow;
 
 /// 单行结论。颜色类名见 `components/compat.rs` 的 `.compat-state.<css>`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,12 +22,12 @@ pub enum CompatState {
 }
 
 impl CompatState {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, locale: &str) -> Cow<'static, str> {
         match self {
-            Self::Ok => "OK",
-            Self::Warn => "WARN",
-            Self::Fail => "FAIL",
-            Self::Info => "INFO",
+            Self::Ok => tr!(locale, "compat.state_ok"),
+            Self::Warn => tr!(locale, "compat.state_warn"),
+            Self::Fail => tr!(locale, "compat.state_fail"),
+            Self::Info => tr!(locale, "compat.state_info"),
         }
     }
 
@@ -58,13 +60,16 @@ impl CompatRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompatSection {
-    pub title: &'static str,
+    pub title: String,
     pub rows: Vec<CompatRow>,
 }
 
 impl CompatSection {
-    pub fn new(title: &'static str, rows: Vec<CompatRow>) -> Self {
-        Self { title, rows }
+    pub fn new(title: impl Into<String>, rows: Vec<CompatRow>) -> Self {
+        Self {
+            title: title.into(),
+            rows,
+        }
     }
 }
 
@@ -76,12 +81,12 @@ pub struct CompatReport {
 /// 探测整体失败（线程池 join 失败等）时的兜底报告——不能给用户一个空白弹窗。
 /// 桌面专属：web 侧的失败各自降级成 Fail 行，没有"整份报告拿不到"的路径。
 #[cfg(not(target_arch = "wasm32"))]
-fn failed(detail: impl Into<String>) -> CompatReport {
+fn failed(locale: &str, detail: impl Into<String>) -> CompatReport {
     CompatReport {
         sections: vec![CompatSection::new(
-            "Probe",
+            tr!(locale, "compat.section_probe"),
             vec![CompatRow::new(
-                "Compatibility probe",
+                tr!(locale, "compat.row_compat_probe"),
                 CompatState::Fail,
                 detail,
             )],
@@ -92,9 +97,10 @@ fn failed(detail: impl Into<String>) -> CompatReport {
 /// 采集兼容性报告（两平台同名同签名：组件 `spawn` 后直接 await）。
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn collect(settings: Settings) -> CompatReport {
+    let loc = settings.language.resolve();
     match crate::runner::run_blocking(move || desktop::collect_blocking(&settings)).await {
         Ok(report) => report,
-        Err(e) => failed(format!("probe thread failed: {e}")),
+        Err(e) => failed(loc, tr!(loc, "compat.probe_thread_failed", error = e)),
     }
 }
 
@@ -107,22 +113,34 @@ pub async fn collect(settings: Settings) -> CompatReport {
 mod desktop {
     use super::{CompatReport, CompatRow, CompatSection, CompatState};
     use crate::config::{OutputDirState, Settings};
+    use crate::i18n::tr;
     use ffmpeg_the_third as ffmpeg;
     use std::path::Path;
 
     pub fn collect_blocking(settings: &Settings) -> CompatReport {
+        let loc = settings.language.resolve();
         let resolved = crate::runner::resolve_engine(settings.engine);
         CompatReport {
             sections: vec![
-                CompatSection::new("Platform", platform_rows(settings, resolved)),
-                CompatSection::new("Engines", engine_rows()),
-                CompatSection::new("Output", vec![output_row(settings)]),
                 CompatSection::new(
-                    "Routing (policy)",
+                    tr!(loc, "compat.section_platform"),
+                    platform_rows(settings, resolved, loc),
+                ),
+                CompatSection::new(tr!(loc, "compat.section_engines"), engine_rows(loc)),
+                CompatSection::new(
+                    tr!(loc, "compat.section_output"),
+                    vec![output_row(settings, loc)],
+                ),
+                CompatSection::new(
+                    tr!(loc, "compat.section_routing"),
                     vec![CompatRow::new(
-                        "All media types",
+                        tr!(loc, "compat.row_all_media"),
                         CompatState::Info,
-                        format!("{} (from the engine setting)", resolved.as_str()),
+                        tr!(
+                            loc,
+                            "compat.routing_desktop_detail",
+                            engine = resolved.as_str()
+                        ),
                     )],
                 ),
             ],
@@ -131,22 +149,28 @@ mod desktop {
 
     /// 设置值 vs 实际解析结果：保存了 sidecar 但机器上没有 ffmpeg 时，
     /// 这里能立刻说清"为什么实际跑的是 inprocess"。
-    fn platform_rows(settings: &Settings, resolved: crate::transcoder::Engine) -> Vec<CompatRow> {
+    fn platform_rows(
+        settings: &Settings,
+        resolved: crate::transcoder::Engine,
+        loc: &str,
+    ) -> Vec<CompatRow> {
         let (state, detail) = if resolved == settings.engine {
             (CompatState::Info, format!("'{}'", settings.engine.as_str()))
         } else {
             (
                 CompatState::Warn,
-                format!(
-                    "'{}' unavailable → falls back to '{}'",
-                    settings.engine.as_str(),
-                    resolved.as_str()
-                ),
+                tr!(
+                    loc,
+                    "compat.engine_setting_fallback",
+                    want = settings.engine.as_str(),
+                    actual = resolved.as_str()
+                )
+                .into_owned(),
             )
         };
         vec![
             CompatRow::new(
-                "Build",
+                tr!(loc, "compat.row_build"),
                 CompatState::Info,
                 format!(
                     "{} · {}/{}",
@@ -155,18 +179,18 @@ mod desktop {
                     std::env::consts::ARCH
                 ),
             ),
-            CompatRow::new("Engine setting", state, detail),
+            CompatRow::new(tr!(loc, "compat.row_engine_setting"), state, detail),
         ]
     }
 
-    fn engine_rows() -> Vec<CompatRow> {
+    fn engine_rows(loc: &str) -> Vec<CompatRow> {
         let mut rows = Vec::new();
         let ffmpeg_name = if cfg!(target_os = "windows") {
             "ffmpeg.exe"
         } else {
             "ffmpeg"
         };
-        let sidecar_label = format!("{ffmpeg_name} (sidecar)");
+        let sidecar_label = tr!(loc, "compat.row_sidecar_bin", exe = ffmpeg_name);
         match crate::sidecar_probe::SidecarProbe::reprobe() {
             Some(probe) => {
                 rows.push(CompatRow::new(
@@ -175,98 +199,102 @@ mod desktop {
                     probe.exe.display().to_string(),
                 ));
                 rows.push(CompatRow::new(
-                    "libvpx-vp9 (sidecar)",
+                    tr!(loc, "compat.row_sidecar_vp9"),
                     if probe.has_vp9 {
                         CompatState::Ok
                     } else {
                         CompatState::Fail
                     },
                     if probe.has_vp9 {
-                        "encoder found"
+                        tr!(loc, "compat.sidecar_vp9_found")
                     } else {
-                        "encoder missing — sidecar cannot transcode VP9"
+                        tr!(loc, "compat.sidecar_vp9_missing")
                     },
                 ));
                 let (state, detail) = match ffmpeg_version(&probe.exe) {
                     Some(v) => (CompatState::Info, v),
-                    None => (CompatState::Warn, "`ffmpeg -version` gave no output".into()),
+                    None => (
+                        CompatState::Warn,
+                        tr!(loc, "compat.sidecar_version_empty").into_owned(),
+                    ),
                 };
-                rows.push(CompatRow::new("ffmpeg version (sidecar)", state, detail));
+                rows.push(CompatRow::new(
+                    tr!(loc, "compat.row_sidecar_version"),
+                    state,
+                    detail,
+                ));
             }
             None => {
                 rows.push(CompatRow::new(
                     sidecar_label,
                     CompatState::Fail,
-                    "not found (app folder or PATH)",
+                    tr!(loc, "compat.sidecar_not_found"),
                 ));
                 rows.push(CompatRow::new(
-                    "libvpx-vp9 (sidecar)",
+                    tr!(loc, "compat.row_sidecar_vp9"),
                     CompatState::Info,
-                    format!("n/a — no {ffmpeg_name}"),
+                    tr!(loc, "compat.sidecar_vp9_na", exe = ffmpeg_name),
                 ));
             }
         }
         // 与 inprocess.rs 同一初始化入口（LazyLock 只跑一次）
         let _ = ffmpeg::init();
         rows.push(CompatRow::new(
-            "libav (inprocess)",
+            tr!(loc, "compat.row_inprocess_libav"),
             CompatState::Ok,
             format!("avutil {}", version_string(ffmpeg::util::version())),
         ));
         let vp9 = ffmpeg::codec::encoder::find_by_name("libvpx-vp9").is_some();
         rows.push(CompatRow::new(
-            "libvpx-vp9 (inprocess)",
+            tr!(loc, "compat.row_inprocess_vp9"),
             if vp9 {
                 CompatState::Ok
             } else {
                 CompatState::Fail
             },
             if vp9 {
-                "encoder compiled in"
+                tr!(loc, "compat.inprocess_vp9_compiled")
             } else {
-                "encoder not compiled in"
+                tr!(loc, "compat.inprocess_vp9_missing")
             },
         ));
         rows
     }
 
-    fn output_row(settings: &Settings) -> CompatRow {
+    fn output_row(settings: &Settings, loc: &str) -> CompatRow {
+        let label = tr!(loc, "compat.row_output_folder");
         let path = settings.output_dir.clone();
         // 空串是可达状态（工具条的 output_dir_state 也为它画红框）：按"未设置"报，
         // 别报成父目录缺失——那是两回事。
         if path.trim().is_empty() {
-            return CompatRow::new(
-                "Output folder",
-                CompatState::Fail,
-                "not set — pick a folder in the toolbar or settings",
-            );
+            return CompatRow::new(label, CompatState::Fail, tr!(loc, "compat.output_not_set"));
         }
         match settings.output_dir_state() {
             OutputDirState::Ok => {
                 let writable = settings.output_dir_writable();
                 CompatRow::new(
-                    "Output folder",
+                    label,
                     if writable {
                         CompatState::Ok
                     } else {
                         CompatState::Fail
                     },
                     if writable {
-                        format!("{path} · writable")
+                        tr!(loc, "compat.output_writable", path = path)
                     } else {
-                        format!("{path} · not writable")
+                        tr!(loc, "compat.output_not_writable", path = path)
                     },
                 )
             }
             OutputDirState::WillCreate => CompatRow::new(
-                "Output folder",
+                label,
                 CompatState::Warn,
-                format!("{path} · will be created on Run"),
+                tr!(loc, "compat.output_will_create", path = path),
             ),
             OutputDirState::Missing => CompatRow::new(
-                "Output folder",
+                label,
                 CompatState::Fail,
-                format!("{path} · parent folder missing"),
+                tr!(loc, "compat.output_parent_missing", path = path),
             ),
         }
     }
@@ -297,24 +325,35 @@ mod desktop {
 mod web {
     use super::{CompatReport, CompatRow, CompatSection, CompatState};
     use crate::config::Settings;
+    use crate::i18n::tr;
     use crate::media::{ImageType, MediaType, VideoType};
     use crate::transcoder::Engine;
     use crate::transcoder::web::{ProbeDetails, compat_assets, probe_details};
 
     pub async fn collect(settings: Settings) -> CompatReport {
+        let loc = settings.language.resolve();
         let details = probe_details().await;
         let webcodecs_ok = details.is_some_and(|d| d.supported());
         CompatReport {
             sections: vec![
-                CompatSection::new("Platform", platform_rows(&settings)),
-                CompatSection::new("Engines", engine_rows(details)),
-                CompatSection::new("Assets", asset_rows(compat_assets().await)),
-                CompatSection::new("Routing (policy)", routing_rows(webcodecs_ok)),
+                CompatSection::new(
+                    tr!(loc, "compat.section_platform"),
+                    platform_rows(&settings, loc),
+                ),
+                CompatSection::new(tr!(loc, "compat.section_engines"), engine_rows(details, loc)),
+                CompatSection::new(
+                    tr!(loc, "compat.section_assets"),
+                    asset_rows(compat_assets().await, loc),
+                ),
+                CompatSection::new(
+                    tr!(loc, "compat.section_routing"),
+                    routing_rows(webcodecs_ok, loc),
+                ),
             ],
         }
     }
 
-    fn platform_rows(settings: &Settings) -> Vec<CompatRow> {
+    fn platform_rows(settings: &Settings, loc: &str) -> Vec<CompatRow> {
         let window = web_sys::window();
         let secure = window.as_ref().is_some_and(|w| w.is_secure_context());
         let user_agent = window
@@ -323,44 +362,49 @@ mod web {
             .unwrap_or_default();
         vec![
             CompatRow::new(
-                "Build",
+                tr!(loc, "compat.row_build"),
                 CompatState::Info,
                 format!("{} · wasm32", env!("CARGO_PKG_VERSION")),
             ),
             CompatRow::new(
-                "Engine setting",
+                tr!(loc, "compat.row_engine_setting"),
                 CompatState::Info,
-                format!(
-                    "'{}' (ignored on web — the media type picks the engine)",
-                    settings.engine.as_str()
+                tr!(
+                    loc,
+                    "compat.engine_setting_web_ignored",
+                    engine = settings.engine.as_str()
                 ),
             ),
             CompatRow::new(
-                "Secure context",
+                tr!(loc, "compat.row_secure_context"),
                 if secure {
                     CompatState::Ok
                 } else {
                     CompatState::Fail
                 },
                 if secure {
-                    "yes (WebCodecs requires it)".to_string()
+                    tr!(loc, "compat.secure_yes")
                 } else {
-                    "no — WebCodecs is unavailable outside https/localhost".to_string()
+                    tr!(loc, "compat.secure_no")
                 },
             ),
-            CompatRow::new("Browser", CompatState::Info, truncate(&user_agent, 120)),
+            CompatRow::new(
+                tr!(loc, "compat.row_browser"),
+                CompatState::Info,
+                truncate(&user_agent, 120),
+            ),
         ]
     }
 
     /// MP4 的 WebCodecs 快路径任一条件缺失都只是**降级**（兜底 ffmpeg.wasm 仍能出
     /// 贴纸，代价是 29.5MB core 下载 + 慢得多），故标 Warn 而不是 Fail；图片路径
     /// 没有兜底，缺 ImageDecoder/OffscreenCanvas 就是 Fail。
-    fn engine_rows(details: Option<ProbeDetails>) -> Vec<CompatRow> {
+    fn engine_rows(details: Option<ProbeDetails>, loc: &str) -> Vec<CompatRow> {
         let Some(d) = details else {
             return vec![CompatRow::new(
-                "WebCodecs glue",
+                tr!(loc, "compat.row_webcodecs_glue"),
                 CompatState::Fail,
-                "webcodecs-engine.js did not load or did not answer",
+                tr!(loc, "compat.webcodecs_glue_missing"),
             )];
         };
         let degraded = |ok: bool| {
@@ -375,113 +419,113 @@ mod web {
                 "WebCodecs VideoEncoder",
                 degraded(d.video_encoder),
                 if d.video_encoder {
-                    "available"
+                    tr!(loc, "compat.available")
                 } else {
-                    "missing — MP4 falls back to ffmpeg.wasm (29.5 MB core)"
+                    tr!(loc, "compat.video_encoder_missing")
                 },
             ),
             CompatRow::new(
                 "requestVideoFrameCallback",
                 degraded(d.rvfc),
                 if d.rvfc {
-                    "available"
+                    tr!(loc, "compat.available")
                 } else {
-                    "missing — MP4 falls back to ffmpeg.wasm (Firefox < 132)"
+                    tr!(loc, "compat.rvfc_missing")
                 },
             ),
             CompatRow::new(
-                "WebM muxer",
+                tr!(loc, "compat.row_webm_muxer"),
                 degraded(d.muxer),
                 if d.muxer {
-                    "WebMMuxer loaded"
+                    tr!(loc, "compat.webm_muxer_loaded")
                 } else {
-                    "missing — webm-muxer.js did not load, MP4 falls back to ffmpeg.wasm"
+                    tr!(loc, "compat.webm_muxer_missing")
                 },
             ),
             CompatRow::new(
-                "VP9 8-bit encode",
+                tr!(loc, "compat.row_vp9_8bit"),
                 degraded(d.vp9_8bit),
                 if d.vp9_8bit {
-                    "vp09.00.10.08 supported"
+                    tr!(loc, "compat.vp9_8bit_supported")
                 } else {
-                    "unsupported — MP4 falls back to ffmpeg.wasm"
+                    tr!(loc, "compat.vp9_8bit_unsupported")
                 },
             ),
             CompatRow::new(
                 "ImageDecoder",
                 degraded(d.image_decoder),
                 if d.image_decoder {
-                    "available"
+                    tr!(loc, "compat.available")
                 } else {
-                    "missing — images use createImageBitmap/Canvas and GIF/APNG probe uses header parser"
+                    tr!(loc, "compat.image_decoder_missing")
                 },
             ),
             CompatRow::new(
                 "OffscreenCanvas.convertToBlob",
                 degraded(d.offscreen_canvas),
                 if d.offscreen_canvas {
-                    "available"
+                    tr!(loc, "compat.available")
                 } else {
-                    "missing — images fall back to HTMLCanvasElement.toBlob"
+                    tr!(loc, "compat.offscreen_canvas_missing")
                 },
             ),
         ]
     }
 
-    fn asset_rows(assets: Option<(Vec<String>, Vec<String>)>) -> Vec<CompatRow> {
+    fn asset_rows(assets: Option<(Vec<String>, Vec<String>)>, loc: &str) -> Vec<CompatRow> {
         let Some((webcodecs_missing, ffmpeg_missing)) = assets else {
             return vec![CompatRow::new(
-                "Engine assets",
+                tr!(loc, "compat.row_engine_assets"),
                 CompatState::Fail,
-                "asset check failed (glue not loaded)",
+                tr!(loc, "compat.engine_assets_failed"),
             )];
         };
         vec![
             missing_row(
-                "WebCodecs assets (webm-muxer.js, webcodecs-engine.js)",
+                tr!(loc, "compat.row_webcodecs_assets"),
                 &webcodecs_missing,
+                loc,
             ),
-            missing_row("ffmpeg.wasm assets (glue + 29.5 MB core)", &ffmpeg_missing),
+            missing_row(tr!(loc, "compat.row_ffmpeg_assets"), &ffmpeg_missing, loc),
         ]
     }
 
     /// 资产缺失：最可能的成因就是"忘了把 assets/ 拷到 web 根"（dx 不会拷，
     /// 见 AGENTS 的 Gotchas），故提示直接写出来。
-    fn missing_row(label: &str, missing: &[String]) -> CompatRow {
+    fn missing_row(label: impl Into<String>, missing: &[String], loc: &str) -> CompatRow {
         if missing.is_empty() {
-            CompatRow::new(label, CompatState::Ok, "reachable")
+            CompatRow::new(label, CompatState::Ok, tr!(loc, "compat.assets_reachable"))
         } else {
+            let items = missing.join(", ");
             CompatRow::new(
                 label,
                 CompatState::Fail,
-                format!(
-                    "missing: {} — copy assets/ to the web root (scripts/fetch-ffmpeg-core.sh fetches the core)",
-                    missing.join(", ")
-                ),
+                tr!(loc, "compat.assets_missing", items = items),
             )
         }
     }
 
     /// 路由矩阵：直接问 `Engine::for_web`（唯一出处），报告只负责展示。
-    fn routing_rows(webcodecs_ok: bool) -> Vec<CompatRow> {
-        let cases: [(&str, MediaType); 5] = [
-            ("mp4", MediaType::Video(VideoType::Mp4)),
-            ("gif", MediaType::Video(VideoType::Gif)),
-            ("apng", MediaType::Video(VideoType::Apng)),
-            ("webm", MediaType::Video(VideoType::Webm)),
-            ("images (jpg/png/webp)", MediaType::Image(ImageType::Jpg)),
+    fn routing_rows(webcodecs_ok: bool, loc: &str) -> Vec<CompatRow> {
+        let images_label = tr!(loc, "compat.row_routing_images");
+        let cases: [(String, MediaType); 5] = [
+            ("mp4".to_string(), MediaType::Video(VideoType::Mp4)),
+            ("gif".to_string(), MediaType::Video(VideoType::Gif)),
+            ("apng".to_string(), MediaType::Video(VideoType::Apng)),
+            ("webm".to_string(), MediaType::Video(VideoType::Webm)),
+            (images_label.into_owned(), MediaType::Image(ImageType::Jpg)),
         ];
         cases
             .into_iter()
             .map(|(label, media_type)| {
                 let (engine, _kind, pix_fmt) = Engine::for_web(&media_type, webcodecs_ok);
                 let detail = match media_type {
-                    MediaType::Image(_) => {
-                        format!(
-                            "{} · PNG (animated webp: first frame only)",
-                            engine.as_str()
-                        )
-                    }
+                    MediaType::Image(_) => tr!(
+                        loc,
+                        "compat.routing_images_detail",
+                        engine = engine.as_str()
+                    )
+                    .into_owned(),
                     MediaType::Video(_) => format!("{} · {pix_fmt}", engine.as_str()),
                 };
                 CompatRow::new(label, CompatState::Info, detail)
@@ -520,7 +564,11 @@ mod tests {
     // 单测覆盖，此处只验证"报告跟随探测"的映射。
     #[ignore = "spawns a real ffmpeg; run with --ignored"]
     fn sidecar_row_follows_probe() {
-        let report = desktop::collect_blocking(&Settings::default());
+        let settings = Settings {
+            language: crate::config::Language::En,
+            ..Settings::default()
+        };
+        let report = desktop::collect_blocking(&settings);
         let expected_label = if cfg!(target_os = "windows") {
             "ffmpeg.exe (sidecar)"
         } else {
@@ -544,7 +592,7 @@ mod tests {
             assert!(!section.rows.is_empty(), "empty section {}", section.title);
             println!("[{}]", section.title);
             for r in &section.rows {
-                println!("  {} {} — {}", r.state.label(), r.label, r.detail);
+                println!("  {} {} — {}", r.state.label("en"), r.label, r.detail);
             }
         }
     }

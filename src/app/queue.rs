@@ -4,6 +4,7 @@
 use super::platform::sync_preview_allowlist;
 use super::state::{TaskEntry, UiState, UndoSlot};
 use crate::components::toast::ToastKind;
+use crate::i18n::tr;
 use crate::media::MediaFile;
 use crate::transcoder::{Status, Transcoder};
 use dioxus::prelude::*;
@@ -200,9 +201,10 @@ impl UiState {
             sync_preview_allowlist(list);
         });
         if truncated {
+            let loc = self.locale();
             self.push_toast(
                 ToastKind::Warn,
-                format!("Folder scan stopped at {MAX_EXPANDED_FILES} files"),
+                tr!(loc, "queue.folder_scan_limit", limit = MAX_EXPANDED_FILES),
             );
         }
         self.report_skipped(skipped);
@@ -226,17 +228,19 @@ impl UiState {
             return;
         }
         if data.len() > crate::media::MAX_WEB_INPUT_BYTES {
+            let loc = self.locale();
             self.push_toast(
                 ToastKind::Warn,
-                format!("{name} exceeds the 64 MiB browser input limit"),
+                tr!(loc, "drop_zone.web_file_too_large", name = name),
             );
             return;
         }
         let queued = queue_memory_bytes(&self.tasks.read());
         if queued.saturating_add(data.len() as u64) > crate::media::MAX_WEB_QUEUE_BYTES as u64 {
+            let loc = self.locale();
             self.push_toast(
                 ToastKind::Warn,
-                format!("{name} exceeds the 128 MiB browser queue limit"),
+                tr!(loc, "queue.web_queue_too_large", name = name),
             );
             return;
         }
@@ -249,18 +253,23 @@ impl UiState {
 
     /// 被静默丢弃的文件必须让用户看见；多个时只报数量 + 首例，避免刷屏。
     fn report_skipped(&mut self, skipped: Vec<String>) {
+        let loc = self.locale();
         match skipped.as_slice() {
             [] => {}
             [one] => {
-                self.push_toast(ToastKind::Warn, format!("Skipped unsupported file: {one}"));
+                self.push_toast(
+                    ToastKind::Warn,
+                    tr!(loc, "queue.skipped_unsupported_one", name = one),
+                );
             }
             many => {
                 self.push_toast(
                     ToastKind::Warn,
-                    format!(
-                        "Skipped {} unsupported files (e.g. {})",
-                        many.len(),
-                        many[0]
+                    tr!(
+                        loc,
+                        "queue.skipped_unsupported_other",
+                        count = many.len(),
+                        first = many[0]
                     ),
                 );
             }
@@ -268,6 +277,7 @@ impl UiState {
     }
 
     fn report_duplicates(&mut self, duplicates: Vec<String>) {
+        let loc = self.locale();
         match duplicates.as_slice() {
             [] => {}
             [one] => {
@@ -275,12 +285,15 @@ impl UiState {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(one);
-                self.push_toast(ToastKind::Info, format!("Skipped duplicate file: {name}"));
+                self.push_toast(
+                    ToastKind::Info,
+                    tr!(loc, "queue.skipped_duplicate_one", name = name),
+                );
             }
             many => {
                 self.push_toast(
                     ToastKind::Info,
-                    format!("Skipped {} duplicate files", many.len()),
+                    tr!(loc, "queue.skipped_duplicate_other", count = many.len()),
                 );
             }
         }
@@ -458,7 +471,12 @@ impl UiState {
             self.show_preview.set(None);
         }
         let name = entry.mirror.input_path.clone();
-        let id = self.push_toast_inner(ToastKind::Info, format!("Removed {name}"), true);
+        let loc = self.locale();
+        let id = self.push_toast_inner(
+            ToastKind::Info,
+            tr!(loc, "queue.removed_one", name = name),
+            true,
+        );
         self.undo.set(Some(UndoSlot {
             toast_id: id,
             removed: vec![(index, entry)],
@@ -503,11 +521,13 @@ impl UiState {
             return;
         }
         self.show_preview.set(None);
-        let id = self.push_toast_inner(
-            ToastKind::Info,
-            format!("Removed {} task(s)", removed.len()),
-            true,
-        );
+        let loc = self.locale();
+        let msg = if removed.len() == 1 {
+            tr!(loc, "queue.removed_tasks_one")
+        } else {
+            tr!(loc, "queue.removed_tasks_other", count = removed.len())
+        };
+        let id = self.push_toast_inner(ToastKind::Info, msg, true);
         self.undo.set(Some(UndoSlot {
             toast_id: id,
             removed,
@@ -530,11 +550,13 @@ impl UiState {
         if self.show_preview.peek().is_some() {
             self.show_preview.set(None);
         }
-        let id = self.push_toast_inner(
-            ToastKind::Info,
-            format!("Removed {} finished task(s)", removed.len()),
-            true,
-        );
+        let loc = self.locale();
+        let msg = if removed.len() == 1 {
+            tr!(loc, "queue.removed_done_one")
+        } else {
+            tr!(loc, "queue.removed_done_other", count = removed.len())
+        };
+        let id = self.push_toast_inner(ToastKind::Info, msg, true);
         self.undo.set(Some(UndoSlot {
             toast_id: id,
             removed,
@@ -593,10 +615,8 @@ impl UiState {
             .iter()
             .any(|task| task.mirror.status != Status::Done)
         {
-            self.push_toast(
-                ToastKind::Info,
-                "Nothing to run — every task is done (use Re-run to redo one)",
-            );
+            let loc = self.locale();
+            self.push_toast(ToastKind::Info, tr!(loc, "queue.nothing_to_run"));
             return;
         }
         if self
@@ -605,7 +625,8 @@ impl UiState {
             .iter()
             .any(|task| matches!(task.mirror.status, Status::Probing | Status::Processing))
         {
-            self.push_toast(ToastKind::Info, "Waiting for probing to finish");
+            let loc = self.locale();
+            self.push_toast(ToastKind::Info, tr!(loc, "queue.waiting_for_probe"));
             return;
         }
         self.launch_run(crate::runner::RunScope::All);
@@ -616,8 +637,9 @@ impl UiState {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let settings = self.settings.peek().clone();
+            let loc = settings.language.resolve();
             if settings.output_dir.trim().is_empty() {
-                self.push_toast(ToastKind::Error, "Output folder is not set");
+                self.push_toast(ToastKind::Error, tr!(loc, "queue.output_dir_not_set"));
                 return;
             }
             let output_dir = PathBuf::from(settings.output_dir.trim());
@@ -627,14 +649,18 @@ impl UiState {
                 log::error!("Failed to create output directory: {:?}", e);
                 self.push_toast(
                     ToastKind::Error,
-                    format!("Failed to create output directory: {e}"),
+                    tr!(loc, "queue.output_dir_create_failed", error = e),
                 );
                 return;
             }
             if !settings.output_dir_writable() {
                 self.push_toast(
                     ToastKind::Error,
-                    format!("Output folder is not writable: {}", settings.output_dir),
+                    tr!(
+                        loc,
+                        "queue.output_dir_not_writable",
+                        dir = settings.output_dir
+                    ),
                 );
                 return;
             }

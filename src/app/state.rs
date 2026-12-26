@@ -108,6 +108,21 @@ pub struct UndoSlot {
     pub removed: Vec<(usize, TaskEntry)>,
 }
 
+/// 当前阶段说明（例如首次加载 ffmpeg.wasm 核心）；用枚举存储以便切换语言时即时刷新。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveStage {
+    #[cfg_attr(all(not(target_arch = "wasm32"), not(test)), allow(dead_code))]
+    LoadingFfmpeg,
+}
+
+impl ActiveStage {
+    pub fn label(self, locale: &str) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::LoadingFfmpeg => crate::i18n::tr!(locale, "progress.loading_ffmpeg"),
+        }
+    }
+}
+
 /// 当前正在运行的任务上下文（供进度条显示文件名与重试轮次；桌面并行时可同时有多个）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveTask {
@@ -166,7 +181,7 @@ pub struct UiState {
     /// 当前正在执行的任务列表（单并发时长度 ≤1，桌面并行时反映全部在途任务）。
     pub active_task: Signal<Vec<ActiveTask>>,
     /// 当前阶段说明（例如首次加载 ffmpeg.wasm 核心）。
-    pub active_stage: Signal<Option<&'static str>>,
+    pub active_stage: Signal<Option<ActiveStage>>,
     /// 取消标记：runner 在每次尝试前检查；运行中的任务经 cancel_flag 中断 ffmpeg。
     pub cancel: Signal<bool>,
     pub toasts: Signal<Vec<Toast>>,
@@ -175,6 +190,11 @@ pub struct UiState {
 }
 
 impl UiState {
+    /// 读取当前生效的 locale 代码（无订阅副作用，适合事件处理器与后台任务调用）。
+    pub fn locale(&self) -> &'static str {
+        self.settings.peek().language.resolve()
+    }
+
     /// 锁定第 index 个任务执行 `f`，随后刷新显示镜像并通知订阅者。
     pub fn with_task<R>(
         &mut self,
@@ -293,7 +313,8 @@ impl UiState {
         }
         if let Err(e) = saved {
             log::error!("Failed to save settings: {e}");
-            let text = format!("Failed to save settings: {e}");
+            let loc = self.locale();
+            let text = crate::i18n::tr!(loc, "settings.save_failed", error = e).into_owned();
             if !self.toasts.cloned().iter().any(|t| t.text == text) {
                 self.push_toast(ToastKind::Error, text);
             }

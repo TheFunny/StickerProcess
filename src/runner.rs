@@ -214,22 +214,28 @@ impl BatchSummary {
     }
 }
 
-fn format_batch_summary(summary: &BatchSummary) -> Option<(ToastKind, String)> {
+fn format_batch_summary(summary: &BatchSummary, locale: &str) -> Option<(ToastKind, String)> {
     let mut parts = Vec::new();
     if summary.done > 0 {
-        parts.push(format!("{} done", summary.done));
+        parts.push(crate::i18n::tr!(locale, "runner.part_done", count = summary.done).into_owned());
     }
     if summary.over > 0 {
-        parts.push(format!("{} over limit", summary.over));
+        parts.push(
+            crate::i18n::tr!(locale, "runner.part_over_limit", count = summary.over).into_owned(),
+        );
     }
     if summary.failed > 0 {
-        parts.push(format!("{} failed", summary.failed));
+        parts.push(
+            crate::i18n::tr!(locale, "runner.part_failed", count = summary.failed).into_owned(),
+        );
     }
+    let sep = crate::i18n::tr!(locale, "runner.part_sep");
     if summary.cancelled {
         let msg = if parts.is_empty() {
-            "Run cancelled".to_string()
+            crate::i18n::tr!(locale, "runner.cancelled").into_owned()
         } else {
-            format!("Run cancelled ({})", parts.join(", "))
+            let joined = parts.join(sep.as_ref());
+            crate::i18n::tr!(locale, "runner.cancelled_parts", parts = joined).into_owned()
         };
         return Some((ToastKind::Info, msg));
     }
@@ -250,7 +256,11 @@ fn format_batch_summary(summary: &BatchSummary) -> Option<(ToastKind, String)> {
     } else {
         ToastKind::Success
     };
-    Some((kind, format!("Finished: {}", parts.join(", "))))
+    let joined = parts.join(sep.as_ref());
+    Some((
+        kind,
+        crate::i18n::tr!(locale, "runner.finished", parts = joined).into_owned(),
+    ))
 }
 
 fn display_file_name(input_path: &str) -> &str {
@@ -405,7 +415,13 @@ pub async fn run_tasks(
                         waited += PROBE_POLL;
                     }
                     if is_probing(&run.ctx, index) && !*run.ctx.cancel.peek() {
-                        let err = format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
+                        let loc = run.ctx.locale();
+                        let err = crate::i18n::tr!(
+                            loc,
+                            "runner.probe_timeout",
+                            secs = PROBE_TIMEOUT.as_secs()
+                        )
+                        .into_owned();
                         run.ctx
                             .touch_entry_by_id(entry.id, |e| e.error = Some(err.clone()));
                         run.ctx
@@ -567,8 +583,13 @@ pub async fn run_tasks(
                                 .or_insert(std::time::Duration::ZERO);
                             *waited += PROBE_POLL;
                             if *waited >= PROBE_TIMEOUT {
-                                let err =
-                                    format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
+                                let loc = run.ctx.locale();
+                                let err = crate::i18n::tr!(
+                                    loc,
+                                    "runner.probe_timeout",
+                                    secs = PROBE_TIMEOUT.as_secs()
+                                )
+                                .into_owned();
                                 run.ctx
                                     .touch_entry_by_id(id, |e| e.error = Some(err.clone()));
                                 run.ctx.with_task_by_id(id, |t| t.status = Status::Alert);
@@ -623,8 +644,9 @@ pub async fn run_tasks(
         }
     }
 
+    let loc = run.ctx.locale();
     if !run.output_toasted
-        && let Some((kind, msg)) = format_batch_summary(&run.summary)
+        && let Some((kind, msg)) = format_batch_summary(&run.summary, loc)
     {
         run.ctx.push_toast(kind, msg);
     }
@@ -1054,15 +1076,19 @@ mod tests {
         use super::{BatchSummary, ToastKind, format_batch_summary};
 
         let empty = BatchSummary::default();
-        assert_eq!(format_batch_summary(&empty), None);
+        assert_eq!(format_batch_summary(&empty, "en"), None);
 
         let all_done = BatchSummary {
             done: 5,
             ..Default::default()
         };
         assert_eq!(
-            format_batch_summary(&all_done),
+            format_batch_summary(&all_done, "en"),
             Some((ToastKind::Success, "Finished: 5 done".to_string()))
+        );
+        assert_eq!(
+            format_batch_summary(&all_done, "zh-CN"),
+            Some((ToastKind::Success, "已完成：5 个完成".to_string()))
         );
 
         let mixed = BatchSummary {
@@ -1072,10 +1098,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_batch_summary(&mixed),
+            format_batch_summary(&mixed, "en"),
             Some((
                 ToastKind::Error,
                 "Finished: 3 done, 1 over limit, 2 failed".to_string()
+            ))
+        );
+        assert_eq!(
+            format_batch_summary(&mixed, "zh-CN"),
+            Some((
+                ToastKind::Error,
+                "已完成：3 个完成、1 个超限、2 个失败".to_string()
             ))
         );
 
@@ -1085,7 +1118,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_batch_summary(&single_fail),
+            format_batch_summary(&single_fail, "en"),
             Some((ToastKind::Error, "clip.mp4: invalid data".to_string()))
         );
 
@@ -1095,8 +1128,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_batch_summary(&cancelled_partial),
+            format_batch_summary(&cancelled_partial, "en"),
             Some((ToastKind::Info, "Run cancelled (2 done)".to_string()))
+        );
+        assert_eq!(
+            format_batch_summary(&cancelled_partial, "zh-CN"),
+            Some((ToastKind::Info, "已取消运行（2 个完成）".to_string()))
         );
 
         let cancelled_empty = BatchSummary {
@@ -1104,7 +1141,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_batch_summary(&cancelled_empty),
+            format_batch_summary(&cancelled_empty, "en"),
             Some((ToastKind::Info, "Run cancelled".to_string()))
         );
     }

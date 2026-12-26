@@ -1,19 +1,20 @@
 //! 总体进度条：按已完成数 / 总数推进，支持桌面端多任务并行进度汇总。
 
-use crate::app::{ActiveTask, UiState};
+use crate::app::{ActiveStage, ActiveTask, UiState};
 use crate::i18n::{tr, use_locale};
 use dioxus::prelude::*;
 
 fn format_progress_meta(
     cancelling: bool,
     active: &[ActiveTask],
-    stage: Option<&str>,
+    stage: Option<ActiveStage>,
     locale: &str,
 ) -> String {
     if cancelling {
         return tr!(locale, "common.cancelling").into_owned();
     }
-    match (active, stage) {
+    let stage_text = stage.map(|st| st.label(locale));
+    match (active, stage_text.as_deref()) {
         ([single], Some(st)) => tr!(
             locale,
             "progress.single_stage",
@@ -106,7 +107,7 @@ pub fn ProgressBar() -> Element {
 #[cfg(test)]
 mod tests {
     use super::format_progress_meta;
-    use crate::app::ActiveTask;
+    use crate::app::{ActiveStage, ActiveTask};
 
     #[test]
     fn format_progress_meta_covers_states() {
@@ -120,7 +121,7 @@ mod tests {
             format_progress_meta(
                 true,
                 std::slice::from_ref(&active),
-                Some("Loading FFmpeg engine…"),
+                Some(ActiveStage::LoadingFfmpeg),
                 "en"
             ),
             "Cancelling…"
@@ -133,10 +134,19 @@ mod tests {
             format_progress_meta(
                 false,
                 std::slice::from_ref(&active),
-                Some("Loading FFmpeg engine…"),
+                Some(ActiveStage::LoadingFfmpeg),
                 "en"
             ),
             "cat.gif · Loading FFmpeg engine…"
+        );
+        assert_eq!(
+            format_progress_meta(
+                false,
+                std::slice::from_ref(&active),
+                Some(ActiveStage::LoadingFfmpeg),
+                "zh-CN"
+            ),
+            "cat.gif · 正在加载 FFmpeg 引擎…"
         );
         assert_eq!(
             format_progress_meta(false, std::slice::from_ref(&active), None, "en"),

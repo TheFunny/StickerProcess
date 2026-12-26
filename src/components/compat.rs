@@ -19,13 +19,13 @@ pub fn CompatModal() -> Element {
     let mut report = use_signal(|| None::<CompatReport>);
     // Re-check 的触发器：仅凭 report 置 None 不会重跑 effect（依赖没变）
     let mut nonce = use_signal(|| 0u32);
-    // 已完成的批次号：首次打开是 0，每次 Re-check 递增
-    let mut probed = use_signal(|| None::<u32>);
+    // 已完成的批次号与语言：同语言重开走缓存，切换语言或 Re-check 时自动重采
+    let mut probed = use_signal(|| None::<(u32, &'static str)>);
     let mut probing = use_signal(|| false);
     let open = ctx.show_compat;
 
     use_effect(move || {
-        let want = nonce(); // 依赖：每次 Re-check 递增
+        let want = (nonce(), locale()); // 依赖：每次 Re-check 或语言切换
         if !open.cloned() || *probed.peek() == Some(want) {
             return;
         }
@@ -82,7 +82,7 @@ pub fn CompatModal() -> Element {
                             for row in section.rows.iter() {
                                 div { class: "compat-row",
                                     span { class: "label", "{row.label}" }
-                                    span { class: "compat-state {row.state.css()}", "{row.state.label()}" }
+                                    span { class: "compat-state {row.state.css()}", "{row.state.label(loc)}" }
                                     span { class: "compat-detail", "{row.detail}" }
                                 }
                             }

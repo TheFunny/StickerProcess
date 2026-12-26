@@ -104,17 +104,18 @@ impl UiState {
                 }
             }
         }
+        let loc = self.locale();
         if let Some(e) = bundle_err {
             self.push_toast(
                 ToastKind::Error,
-                format!("Failed to bundle ZIP archive: {e}"),
+                crate::i18n::tr!(loc, "platform.zip_bundle_failed", error = e),
             );
             return;
         }
         if builder.is_empty() {
             self.push_toast(
                 ToastKind::Error,
-                "No finished files available to download",
+                crate::i18n::tr!(loc, "platform.zip_no_files"),
             );
             return;
         }
@@ -123,7 +124,7 @@ impl UiState {
             Err(e) => {
                 self.push_toast(
                     ToastKind::Error,
-                    format!("Failed to finalize ZIP archive: {e}"),
+                    crate::i18n::tr!(loc, "platform.zip_finalize_failed", error = e),
                 );
                 return;
             }
@@ -139,12 +140,17 @@ impl UiState {
             d.get_seconds()
         );
         if crate::transcoder::web::sticker_download(&zip_bytes, &zip_name).is_err() {
-            self.push_toast(ToastKind::Error, "Failed to download ZIP archive");
-        } else if missing > 0 {
             self.push_toast(
-                ToastKind::Warn,
-                format!("Skipped {missing} file(s) with missing output"),
+                ToastKind::Error,
+                crate::i18n::tr!(loc, "platform.zip_download_failed"),
             );
+        } else if missing > 0 {
+            let msg = if missing == 1 {
+                crate::i18n::tr!(loc, "platform.zip_skipped_one")
+            } else {
+                crate::i18n::tr!(loc, "platform.zip_skipped_other", count = missing)
+            };
+            self.push_toast(ToastKind::Warn, msg);
         }
     }
 
@@ -152,10 +158,11 @@ impl UiState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn pick_input_files(&mut self) {
         let mut ctx = *self;
+        let filter_name = crate::i18n::tr!(self.locale(), "platform.supported_media").into_owned();
         spawn(async move {
             let exts: Vec<&str> = crate::media::exts().collect();
             let picked = rfd::AsyncFileDialog::new()
-                .add_filter("Supported media", &exts)
+                .add_filter(&filter_name, &exts)
                 .pick_files()
                 .await;
             if let Some(files) = picked {
@@ -172,9 +179,10 @@ impl UiState {
         let dir = self.settings.peek().output_dir.clone();
         if let Err(e) = open_folder(&dir) {
             log::error!("failed to open output dir '{dir}': {e}");
+            let loc = self.locale();
             self.push_toast(
                 ToastKind::Error,
-                format!("Failed to open output folder: {e}"),
+                crate::i18n::tr!(loc, "platform.open_folder_failed", error = e),
             );
         }
     }
@@ -184,9 +192,10 @@ impl UiState {
     pub fn reveal_output_file(&mut self, path: &std::path::Path) {
         if let Err(e) = reveal_file(path) {
             log::error!("failed to reveal output file '{}': {e}", path.display());
+            let loc = self.locale();
             self.push_toast(
                 ToastKind::Error,
-                format!("Failed to reveal output file: {e}"),
+                crate::i18n::tr!(loc, "platform.reveal_file_failed", error = e),
             );
         }
     }
@@ -215,7 +224,11 @@ impl UiState {
                 })
                 .unwrap_or(false);
             if !downloaded {
-                self.push_toast(ToastKind::Error, "Download failed");
+                let loc = self.locale();
+                self.push_toast(
+                    ToastKind::Error,
+                    crate::i18n::tr!(loc, "platform.download_failed"),
+                );
             }
         }
     }
