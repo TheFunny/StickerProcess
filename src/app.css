@@ -1253,6 +1253,32 @@ body {
 }
 
 @media (max-width: 600px) {
+  .row-main {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 4px 0;
+  }
+
+  .task-row .path {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+
+  .row.summary {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+
+  .modal-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .preview-head-left,
+  .preview-head-right {
+    flex-wrap: wrap;
+  }
+
   .preview-grid {
     grid-template-columns: 1fr;
   }
