@@ -149,6 +149,17 @@ impl Transcoder {
 }
 
 #[cfg(feature = "desktop")]
+/// 给本地文件路径加 `file:` 协议前缀，防止：
+/// 1. 以 `-` 开头的相对输出路径被 ffmpeg 当作 CLI 选项解析；
+/// 2. 含 `:` 的相对文件名（如 `12:30.mp4`、`concat:a|b.mp4`）被 AVIO 误判为协议；
+/// 3. 同时保持 `OsString` 透传，避免 Unix 非 UTF-8 路径无谓失败。
+fn ffmpeg_local_path(path: &std::path::Path) -> std::ffi::OsString {
+    let mut out = std::ffi::OsString::from("file:");
+    out.push(path.as_os_str());
+    out
+}
+
+#[cfg(feature = "desktop")]
 impl Transcoder {
     pub(super) fn gen_command(&mut self) -> Result<FfmpegCommand, TranscodeError> {
         let mut command = match crate::sidecar_probe::SidecarProbe::probe() {
@@ -159,11 +170,11 @@ impl Transcoder {
         if let Some(decoder) = self.media_file.webm_decoder() {
             command.args(["-c:v", decoder]);
         }
-        command.input(
-            self.media_file
-                .path()
-                .ok_or(TranscodeError::InvalidInputPath)?,
-        );
+        let input_path = self
+            .media_file
+            .path()
+            .ok_or(TranscodeError::InvalidInputPath)?;
+        command.input(ffmpeg_local_path(input_path));
         if let Some(vf) = scale_filter(self.options.target_width, self.options.target_height) {
             command.filter(vf.as_str());
         }
@@ -188,12 +199,13 @@ impl Transcoder {
             if self.options.max_threads > 0 {
                 command.args(["-threads", &self.options.max_threads.to_string()]);
             }
-            command.format("webm").output(
-                self.media_file
-                    .output()
-                    .and_then(|p| p.to_str())
-                    .ok_or(TranscodeError::InvalidOutputPath)?,
-            );
+            let output_path = self
+                .media_file
+                .output()
+                .ok_or(TranscodeError::InvalidOutputPath)?;
+            command
+                .format("webm")
+                .output(ffmpeg_local_path(output_path));
         } else {
             command.codec_video("png").format("image2").pipe_stdout();
         };
@@ -552,5 +564,25 @@ mod tests {
             "image path must pipe PNG to stdout: {iargs:?}"
         );
         assert!(!iargs.iter().any(|a| a == "-b:v" || a == "-an"));
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn gen_command_prefixes_local_paths_with_file_protocol() {
+        use crate::media::MediaFile;
+        use std::path::Path;
+
+        let mut t = Transcoder::new(MediaFile::new(Path::new("-12:30.mp4")));
+        t.media_file.set_duration(1.0);
+        t.set_output("-out/concat:a.webm");
+        let args: Vec<String> = t
+            .gen_command()
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let in_pos = args.iter().position(|a| a == "-i").expect("-i present");
+        assert_eq!(args[in_pos + 1], "file:-12:30.mp4");
+        assert_eq!(args.last().map(String::as_str), Some("file:-out/concat:a.webm"));
     }
 }
