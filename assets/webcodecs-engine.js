@@ -550,22 +550,29 @@
                 nextDueUs = Math.max(nextDueUs + stepUs, tsUs + 1);
               }
               await waitForEncoderQueue();
-              if (settled || cancelRequested || getEncodeError()) return;
+              if (settled || cancelRequested || getEncodeError() || encoder.state === "closed") return;
               const bmp = await createImageBitmap(v);
               try {
+                if (settled || cancelRequested || getEncodeError() || encoder.state === "closed") return;
                 ctx.clearRect(0, 0, dims.width, dims.height);
                 ctx.drawImage(bmp, 0, 0, dims.width, dims.height);
               } finally {
                 bmp.close();
               }
+              if (settled || cancelRequested || getEncodeError() || encoder.state === "closed") return;
               const vf = new VideoFrame(canvas, {
                 timestamp: tsUs,
                 duration: Math.round(1e6 / frameRate),
               });
-              encoder.encode(vf, { keyFrame: frameNo % gop === 0 });
-              vf.close();
+              try {
+                encoder.encode(vf, { keyFrame: frameNo % gop === 0 });
+              } finally {
+                vf.close();
+              }
               frameNo++;
-              if (durUs > 0) onProgress(Math.min(tsUs / durUs, 0.99));
+              if (durUs > 0 && !settled && !cancelRequested) {
+                onProgress(Math.min(tsUs / durUs, 0.99));
+              }
             } else if (tsUs > lastUs) {
               lastUs = tsUs;
             }

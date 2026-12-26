@@ -522,3 +522,132 @@ test("native probe attaches 64x64 thumbnail data URL when canvas is available", 
   assert.equal(res.duration, 0);
   assert.equal(res.apng, false);
 });
+
+test("video cancel during createImageBitmap skips closed encoder and encode error still closes VideoFrame", async () => {
+  // Case 1: cancel while createImageBitmap is pending must not touch closed encoder or onProgress
+  let resolveBmp;
+  let encodeCalls = 0;
+  let progressCalls = 0;
+  const rvfcs = [];
+  const w1 = createSandbox({
+    document: {
+      createElement: () => {
+        const el = {
+          videoWidth: 100,
+          videoHeight: 100,
+          duration: 2,
+          set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+          removeAttribute() {},
+          load() {},
+          play: async () => {},
+          requestVideoFrameCallback: (cb) => rvfcs.push(cb),
+        };
+        return el;
+      },
+    },
+    createImageBitmap: () => new Promise((res) => {
+      resolveBmp = () => res({ close() {} });
+    }),
+    OffscreenCanvas: class {
+      getContext() { return { clearRect() {}, drawImage() {} }; }
+    },
+    VideoFrame: class {
+      close() {}
+    },
+    VideoEncoder: class {
+      constructor() { this.state = "configured"; }
+      static async isConfigSupported() { return { supported: true }; }
+      configure() {}
+      encode() { encodeCalls += 1; }
+      async flush() {}
+      close() { this.state = "closed"; }
+    },
+    WebMMuxer: {
+      ArrayBufferTarget: class { constructor() { this.buffer = new Uint8Array(0).buffer; } },
+      Muxer: class {
+        constructor(opts) { this.target = opts.target; }
+        addVideoChunk() {}
+        finalize() {}
+      },
+    },
+  });
+
+  const pending1 = w1.stickerWebcodecsTranscode(
+    new Uint8Array([1]).buffer,
+    "race.mp4",
+    500000,
+    30,
+    "video",
+    512,
+    512,
+    () => { progressCalls += 1; },
+  );
+  while (rvfcs.length === 0) await new Promise((r) => setTimeout(r, 2));
+  rvfcs.shift()(0, { mediaTime: 0.1 });
+  while (!resolveBmp) await new Promise((r) => setTimeout(r, 2));
+  w1.stickerWebcodecsCancel();
+  await assert.rejects(() => pending1, /cancelled/);
+  resolveBmp();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(encodeCalls, 0, "must not encode after cancel");
+  assert.equal(progressCalls, 0, "must not invoke onProgress after cancel");
+
+  // Case 2: encoder.encode() throwing must still close VideoFrame
+  let vfClosed = 0;
+  const rvfcs2 = [];
+  const w2 = createSandbox({
+    document: {
+      createElement: () => {
+        const el = {
+          videoWidth: 100,
+          videoHeight: 100,
+          duration: 2,
+          set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+          removeAttribute() {},
+          load() {},
+          play: async () => {},
+          requestVideoFrameCallback: (cb) => rvfcs2.push(cb),
+        };
+        return el;
+      },
+    },
+    createImageBitmap: async () => ({ close() {} }),
+    OffscreenCanvas: class {
+      getContext() { return { clearRect() {}, drawImage() {} }; }
+    },
+    VideoFrame: class {
+      close() { vfClosed += 1; }
+    },
+    VideoEncoder: class {
+      constructor() { this.state = "configured"; }
+      static async isConfigSupported() { return { supported: true }; }
+      configure() {}
+      encode() { throw new Error("encode boom"); }
+      async flush() {}
+      close() { this.state = "closed"; }
+    },
+    WebMMuxer: {
+      ArrayBufferTarget: class { constructor() { this.buffer = new Uint8Array(0).buffer; } },
+      Muxer: class {
+        constructor(opts) { this.target = opts.target; }
+        addVideoChunk() {}
+        finalize() {}
+      },
+    },
+  });
+
+  const pending2 = w2.stickerWebcodecsTranscode(
+    new Uint8Array([1]).buffer,
+    "boom.mp4",
+    500000,
+    30,
+    "video",
+    512,
+    512,
+    () => {},
+  );
+  while (rvfcs2.length === 0) await new Promise((r) => setTimeout(r, 2));
+  rvfcs2.shift()(0, { mediaTime: 0.1 });
+  await assert.rejects(() => pending2, /encode boom/);
+  assert.equal(vfClosed, 1, "VideoFrame must be closed even if encoder.encode throws");
+});
