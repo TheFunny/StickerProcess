@@ -243,32 +243,60 @@ impl Transcoder {
         use std::sync::mpsc::RecvTimeoutError;
 
         const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+        /// 防止异常编码输出无限撑爆内存（64 MiB 足够容纳 4096×4096 RGBA PNG）。
+        const MAX_IMAGE_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+
         let std_out = process
             .take_stdout()
             .ok_or(TranscodeError::ImagePipe("stdout not piped"))?;
+        // 必须在读 stdout 之前并发排干 stderr：Windows 管道缓冲仅 4 KiB，
+        // 大 EXIF/ICC 元数据或解码告警写满 stderr 会让 ffmpeg 阻塞在写端，
+        // 与等 stdout EOF 的主线程形成死锁。
+        let stderr_handle = process.take_stderr().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            })
+        });
         // stdout 读到 EOF 可能要等 ffmpeg 退出：放独立线程读，主线程按拍轮询
         // cancel_flag（否则卡住的解码让 Cancel 同样失效）。
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(std_out);
+        let stdout_handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(std_out).take((MAX_IMAGE_STDOUT_BYTES + 1) as u64);
             let mut buffer = Vec::new();
             let ok = reader.read_to_end(&mut buffer).is_ok();
             tx.send((buffer, ok)).ok();
         });
+        let join_pipes = |stdout_h: std::thread::JoinHandle<()>,
+                          stderr_h: Option<std::thread::JoinHandle<()>>| {
+            let _ = stdout_h.join();
+            if let Some(h) = stderr_h {
+                let _ = h.join();
+            }
+        };
         let buffer = loop {
             match rx.recv_timeout(POLL) {
-                Ok((buffer, true)) => break buffer,
+                Ok((buffer, true)) => {
+                    if buffer.len() > MAX_IMAGE_STDOUT_BYTES {
+                        let _ = process.kill();
+                        let _ = process.wait();
+                        join_pipes(stdout_handle, stderr_handle);
+                        return Err(TranscodeError::ImagePipe("stdout exceeded size limit"));
+                    }
+                    break buffer;
+                }
                 Ok((_, false)) | Err(RecvTimeoutError::Disconnected) => {
                     // 与取消分支同法回收：FfmpegChild 无 Drop（见下方 wait 注释），
                     // 漏 kill+wait 会在 Windows 上留下阻塞在管道写端的孤儿 ffmpeg
                     let _ = process.kill();
                     let _ = process.wait();
+                    join_pipes(stdout_handle, stderr_handle);
                     return Err(TranscodeError::ImagePipe("read stdout failed"));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if self.cancel_flag.load(Ordering::Relaxed) {
                         let _ = process.kill();
                         let _ = process.wait(); // 回收子进程（crate 无 Drop）
+                        join_pipes(stdout_handle, stderr_handle);
                         return Err(TranscodeError::Cancelled);
                     }
                 }
@@ -276,7 +304,9 @@ impl Transcoder {
         };
         // 与视频路径同一不变量：退出码才代表成功。解码失败时 stdout 可能只有
         // 半个 PNG，直接交给 oxipng 会把真因报成 "optimize failed"。
-        let status = self.wait_cancellable(process)?;
+        let status_res = self.wait_cancellable(process);
+        join_pipes(stdout_handle, stderr_handle);
+        let status = status_res?;
         if !status.success() {
             return Err(TranscodeError::FfmpegFailed(status.to_string()));
         }
