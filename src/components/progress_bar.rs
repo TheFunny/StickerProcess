@@ -107,12 +107,12 @@ pub fn ProgressBar() -> Element {
 #[cfg(test)]
 mod tests {
     use super::format_progress_meta;
-    use crate::app::{ActiveStage, ActiveTask};
+    use crate::app::{ActiveStage, ActiveTask, TaskId};
 
     #[test]
     fn format_progress_meta_covers_states() {
         let active = ActiveTask {
-            id: 1,
+            id: TaskId::from_raw(1),
             name: "cat.gif".to_string(),
             retry: 0,
             max_retry: 3,
@@ -153,7 +153,7 @@ mod tests {
             "cat.gif"
         );
         let retrying = ActiveTask {
-            id: 2,
+            id: TaskId::from_raw(2),
             name: "cat.gif".to_string(),
             retry: 2,
             max_retry: 3,
@@ -167,7 +167,7 @@ mod tests {
             "cat.gif · 第 2/3 次重试"
         );
         let second = ActiveTask {
-            id: 3,
+            id: TaskId::from_raw(3),
             name: "dog.mp4".to_string(),
             retry: 0,
             max_retry: 3,

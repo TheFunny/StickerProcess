@@ -9,7 +9,7 @@
 //!   `UiState::start_run` 中按 ~10Hz 节流合并）
 //! - 错误为 `TranscodeError` 枚举；日志覆盖重试/系数调整/取消/完成
 
-use crate::app::{TaskEntry, UiState};
+use crate::app::{TaskEntry, TaskId, UiState};
 use crate::components::toast::ToastKind;
 use crate::media::MediaType;
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,21 +24,21 @@ use std::sync::{Arc, Mutex};
 
 /// 单个任务的实时进度更新（进度接收循环消费）。
 pub struct ProgressUpdate {
-    pub task_id: u64,
+    pub task_id: TaskId,
     pub pct: f32,
 }
 
 /// 启动实时进度接收循环（~10Hz 节流合并后写独立 `progress` 信号），返回发送端。
 pub(crate) fn spawn_progress_pump(
     tasks: Signal<Vec<TaskEntry>>,
-    mut progress: Signal<HashMap<u64, f32>>,
+    mut progress: Signal<HashMap<TaskId, f32>>,
 ) -> tokio::sync::mpsc::UnboundedSender<ProgressUpdate> {
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<ProgressUpdate>();
     spawn(async move {
         const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-        let mut pending: HashMap<u64, f32> = HashMap::new();
-        let mut flush = |pending: &mut HashMap<u64, f32>| {
+        let mut pending: HashMap<TaskId, f32> = HashMap::new();
+        let mut flush = |pending: &mut HashMap<TaskId, f32>| {
             if pending.is_empty() {
                 return;
             }
@@ -181,7 +181,7 @@ enum Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunScope {
     All,
-    Single(usize),
+    Single(TaskId),
 }
 
 enum TaskOutcome {
@@ -325,9 +325,9 @@ impl BatchRun {
             settings.keep_input_name,
         ) {
             self.ctx
-                .touch_entry_by_id(entry.id, |e| e.error = Some(msg.clone()));
+                .touch_entry(entry.id, |e| e.error = Some(msg.clone()));
             self.ctx
-                .with_task_by_id(entry.id, |t| t.status = Status::Alert);
+                .with_task(entry.id, |t| t.status = Status::Alert);
             if !self.output_toasted {
                 self.output_toasted = true;
                 self.ctx.push_toast(ToastKind::Error, msg.clone());
@@ -425,9 +425,9 @@ pub async fn run_tasks(
                         )
                         .into_owned();
                         run.ctx
-                            .touch_entry_by_id(entry.id, |e| e.error = Some(err.clone()));
+                            .touch_entry(entry.id, |e| e.error = Some(err.clone()));
                         run.ctx
-                            .with_task_by_id(entry.id, |t| t.status = Status::Alert);
+                            .with_task(entry.id, |t| t.status = Status::Alert);
                         run.summary.record(&name, TaskOutcome::Failed(err));
                         index += 1;
                     }
@@ -466,9 +466,9 @@ pub async fn run_tasks(
             let (done_tx, mut done_rx) =
                 tokio::sync::mpsc::unbounded_channel::<(String, TaskOutcome)>();
 
-            let mut dispatched: HashSet<u64> = HashSet::new();
-            let mut skipped_done: HashSet<u64> = HashSet::new();
-            let mut probe_waited: HashMap<u64, std::time::Duration> = HashMap::new();
+            let mut dispatched: HashSet<TaskId> = HashSet::new();
+            let mut skipped_done: HashSet<TaskId> = HashSet::new();
+            let mut probe_waited: HashMap<TaskId, std::time::Duration> = HashMap::new();
             let mut in_flight: usize = 0;
             let mut finished: usize = 0;
 
@@ -498,7 +498,7 @@ pub async fn run_tasks(
                 // 每次扫描最新队列：允许运行中拖入新文件并自动纳入并行调度。
                 let snapshot: Vec<TaskEntry> = run.ctx.tasks.peek().clone();
                 let mut next_ready: Option<TaskEntry> = None;
-                let mut probing_ids: Vec<(u64, String)> = Vec::new();
+                let mut probing_ids: Vec<(TaskId, String)> = Vec::new();
                 for entry in snapshot {
                     if dispatched.contains(&entry.id) {
                         continue;
@@ -593,8 +593,8 @@ pub async fn run_tasks(
                                 )
                                 .into_owned();
                                 run.ctx
-                                    .touch_entry_by_id(id, |e| e.error = Some(err.clone()));
-                                run.ctx.with_task_by_id(id, |t| t.status = Status::Alert);
+                                    .touch_entry(id, |e| e.error = Some(err.clone()));
+                                run.ctx.with_task(id, |t| t.status = Status::Alert);
                                 dispatched.insert(id);
                                 finished += 1;
                                 run.summary.record(&name, TaskOutcome::Failed(err));
@@ -637,7 +637,8 @@ pub async fn run_tasks(
             }
         }
         RunScope::Single(target) => {
-            if let Some(entry) = run.ctx.tasks.cloned().get(target).cloned() {
+            let entry = run.ctx.tasks.peek().iter().find(|e| e.id == target).cloned();
+            if let Some(entry) = entry {
                 let cancelled = run.run_entry(&entry, false, 1).await;
                 if !cancelled && !run.output_toasted {
                     run.ctx.overall_progress.set(1.0);
@@ -663,7 +664,7 @@ pub async fn run_tasks(
 async fn exec_attempt(
     ctx: &UiState,
     task_arc: &Arc<Mutex<Transcoder>>,
-    task_id: u64,
+    task_id: TaskId,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
     cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
     settings: &crate::config::Settings,
@@ -812,7 +813,7 @@ async fn run_single_task(
             0
         };
 
-        ctx.with_task_by_id(task_id, |t| {
+        ctx.with_task(task_id, |t| {
             t.options =
                 TranscodeOptions::from_settings(&settings, t.media_file.r#type().as_ref(), max_threads);
             t.status = Status::Processing;
@@ -821,7 +822,7 @@ async fn run_single_task(
             map.remove(&task_id);
         });
         ctx.active_stage.set(None);
-        ctx.touch_entry_by_id(task_id, |e| e.error = None);
+        ctx.touch_entry(task_id, |e| e.error = None);
         // 清除旧取消边沿后立即复查，防止清零与 watcher 首次轮询之间的点击丢失。
         if *ctx.cancel.peek() {
             cancelled = true;
@@ -858,8 +859,8 @@ async fn run_single_task(
                     t.discard_output();
                 }
                 let err_text = err.to_string();
-                ctx.touch_entry_by_id(task_id, |e| e.error = Some(err_text.clone()));
-                ctx.with_task_by_id(task_id, |t| t.status = Status::Alert);
+                ctx.touch_entry(task_id, |e| e.error = Some(err_text.clone()));
+                ctx.with_task(task_id, |t| t.status = Status::Alert);
                 outcome = TaskOutcome::Failed(err_text);
             }
             break 'attempt;
@@ -868,7 +869,7 @@ async fn run_single_task(
         // 查尺寸 → 调系数 → 决定重试/前进
         let mut size_err: Option<String> = None;
         let decision = ctx
-            .with_task_by_id(task_id, |t| match t.check_size() {
+            .with_task(task_id, |t| match t.check_size() {
                 Ok(_) => {
                     let excess = excess_for(
                         matches!(t.media_file.r#type(), Some(MediaType::Video(_))),
@@ -904,7 +905,7 @@ async fn run_single_task(
             })
             .unwrap_or(Decision::Advance);
         if let Some(msg) = size_err.clone() {
-            ctx.touch_entry_by_id(task_id, |e| e.error = Some(msg));
+            ctx.touch_entry(task_id, |e| e.error = Some(msg));
         }
 
         match decision {
@@ -928,7 +929,7 @@ async fn run_single_task(
                     match done.mirror.status {
                         Status::Done => {
                             let ms = stopwatch.elapsed_ms();
-                            ctx.touch_entry_by_id(task_id, |e| e.elapsed_ms = Some(ms));
+                            ctx.touch_entry(task_id, |e| e.elapsed_ms = Some(ms));
                             log::info!("{name} -> {kb} in {:.1}s", ms as f64 / 1000.0);
                             outcome = TaskOutcome::Done;
                         }
@@ -956,7 +957,7 @@ async fn run_single_task(
             t.discard_output();
         }
         ctx.active_stage.set(None);
-        ctx.with_task_by_id(task_id, |t| t.status = Status::Pending);
+        ctx.with_task(task_id, |t| t.status = Status::Pending);
         return TaskOutcome::Cancelled;
     }
     outcome

@@ -13,7 +13,7 @@ mod toast;
 #[cfg(not(target_arch = "wasm32"))]
 pub use platform::file_manager_name;
 pub use platform::output_action_label;
-pub use state::{ActiveStage, ActiveTask, TaskEntry, UiState, focus_element, format_bytes};
+pub use state::{ActiveStage, ActiveTask, TaskEntry, TaskId, UiState, focus_element, format_bytes};
 
 use crate::components::{
     drop_zone::DropZone, progress_bar::ProgressBar, settings_panel::SettingsPanel,

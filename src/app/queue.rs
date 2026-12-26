@@ -2,7 +2,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::platform::sync_preview_allowlist;
-use super::state::{TaskEntry, UiState, UndoSlot};
+use super::state::{TaskEntry, TaskId, UiState, UndoSlot};
 use crate::components::toast::ToastKind;
 use crate::i18n::tr;
 use crate::media::MediaFile;
@@ -189,8 +189,10 @@ impl UiState {
                             duplicates.push(key);
                             continue;
                         }
-                        list.push(TaskEntry::new(MediaFile::new(&path)));
-                        added.push(list.len() - 1);
+                        let entry = TaskEntry::new(MediaFile::new(&path));
+                        let id = entry.id;
+                        list.push(entry);
+                        added.push(id);
                     }
                     _ => {
                         log::warn!("Skipped unsupported file: {}", path.display());
@@ -209,8 +211,8 @@ impl UiState {
         }
         self.report_skipped(skipped);
         self.report_duplicates(duplicates);
-        for index in added {
-            self.spawn_probe(index);
+        for id in added {
+            self.spawn_probe(id);
         }
     }
 
@@ -244,11 +246,13 @@ impl UiState {
             );
             return;
         }
-        let index = self.tasks.with_mut(|list| {
-            list.push(TaskEntry::new(MediaFile::from_bytes(data, name)));
-            list.len() - 1
+        let id = self.tasks.with_mut(|list| {
+            let entry = TaskEntry::new(MediaFile::from_bytes(data, name));
+            let id = entry.id;
+            list.push(entry);
+            id
         });
-        self.spawn_probe(index);
+        self.spawn_probe(id);
     }
 
     /// 被静默丢弃的文件必须让用户看见；多个时只报数量 + 首例，避免刷屏。
@@ -299,9 +303,9 @@ impl UiState {
         }
     }
 
-    /// 后台探测第 index 个任务，完成后回写状态与时长。
-    fn spawn_probe(&mut self, index: usize) {
-        let Some(entry) = self.tasks.cloned().get(index).cloned() else {
+    /// 后台探测指定 `TaskId` 的任务，完成后回写状态与时长。
+    fn spawn_probe(&mut self, id: TaskId) {
+        let Some(entry) = self.tasks.peek().iter().find(|e| e.id == id).cloned() else {
             return;
         };
         let task_arc = Arc::clone(&entry.transcoder);
@@ -313,12 +317,12 @@ impl UiState {
                     return;
                 };
                 // 等待并发名额期间任务可能已被删除或离开 Probing，提前让出名额。
-                let still_probing = {
-                    let list = ctx.tasks.read();
-                    Self::entry_index(&list, &entry)
-                        .and_then(|i| list.get(i))
-                        .is_some_and(|e| e.mirror.status == Status::Probing)
-                };
+                let still_probing = ctx
+                    .tasks
+                    .peek()
+                    .iter()
+                    .find(|e| e.id == id)
+                    .is_some_and(|e| e.mirror.status == Status::Probing);
                 if !still_probing {
                     return;
                 }
@@ -340,7 +344,7 @@ impl UiState {
                     Ok(inner) => inner,
                     Err(e) => Err(format!("join error: {e}")),
                 };
-                Self::write_back_probe(&mut ctx, &entry, result.map(Some));
+                Self::write_back_probe(&mut ctx, id, result.map(Some));
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -349,7 +353,7 @@ impl UiState {
                     let Ok(t) = task_arc.lock() else {
                         Self::write_back_probe(
                             &mut ctx,
-                            &entry,
+                            id,
                             Err("transcoder lock poisoned".to_string()),
                         );
                         return;
@@ -375,36 +379,27 @@ impl UiState {
                     t.media_file.probe()
                 })();
                 if let Some(url) = thumb {
-                    ctx.touch_entry_by_id(entry.id, |e| e.thumb_url = Some(url));
+                    ctx.touch_entry(id, |e| e.thumb_url = Some(url));
                 }
-                Self::write_back_probe(&mut ctx, &entry, result.map(|()| None));
+                Self::write_back_probe(&mut ctx, id, result.map(|()| None));
             }
         });
     }
 
-    /// 按共享 Transcoder 找当前下标；数字下标会被删除/插入/Undo 改变。
-    fn entry_index(tasks: &[TaskEntry], entry: &TaskEntry) -> Option<usize> {
-        tasks
-            .iter()
-            .position(|e| Arc::ptr_eq(&e.transcoder, &entry.transcoder))
-    }
-
-    /// 探测结果回写（状态翻转 + 错误镜像），含 Arc::ptr_eq 任务校验。
+    /// 探测结果回写（状态翻转 + 错误镜像），按稳定 `TaskId` 定位。
     fn write_back_probe(
         ctx: &mut UiState,
-        entry: &TaskEntry,
+        id: TaskId,
         probed: Result<Option<crate::media::MediaFile>, String>,
     ) {
-        let tasks = ctx.tasks.read();
-        let Some(index) = Self::entry_index(&tasks, entry) else {
-            return;
-        };
-        drop(tasks);
         // 仅回写仍处于 Probing 的任务
-        if !matches!(
-            ctx.tasks.read().get(index),
-            Some(e) if e.mirror.status == Status::Probing
-        ) {
+        let still_probing = ctx
+            .tasks
+            .peek()
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.mirror.status == Status::Probing);
+        if !still_probing {
             return;
         }
         let error = probed.as_ref().err().cloned();
@@ -413,7 +408,7 @@ impl UiState {
         } else {
             Status::Pending
         };
-        ctx.with_task(index, move |t| {
+        ctx.with_task(id, move |t| {
             // 桌面：探测在克隆上完成，结果整体换回（wasm 原地写过，为 None）
             if let Ok(Some(file)) = probed {
                 t.media_file = file;
@@ -421,64 +416,63 @@ impl UiState {
             t.status = status;
         });
         if let Some(err) = error {
-            ctx.touch_entry(index, |e| e.error = Some(err));
+            ctx.touch_entry(id, |e| e.error = Some(err));
         }
     }
 
     /// 重试/重跑单个任务：立即按单任务模式启动转码（保留用户系数）。
-    pub fn retry_task(&mut self, index: usize) {
-        self.start_run_single(index);
+    pub fn retry_task(&mut self, id: TaskId) {
+        self.start_run_single(id);
     }
 
-    /// 立即仅重跑第 `index` 个任务。
-    pub fn start_run_single(&mut self, index: usize) {
+    /// 立即仅重跑指定 `TaskId` 的任务。
+    pub fn start_run_single(&mut self, id: TaskId) {
         if self.running.cloned() {
             return;
         }
         let eligible = self
             .tasks
             .read()
-            .get(index)
+            .iter()
+            .find(|e| e.id == id)
             .is_some_and(|e| !matches!(e.mirror.status, Status::Probing | Status::Processing));
         if !eligible {
             return;
         }
-        self.with_task(index, |t| t.status = Status::Pending);
-        self.touch_entry(index, |e| e.error = None);
-        self.launch_run(crate::runner::RunScope::Single(index));
+        self.with_task(id, |t| t.status = Status::Pending);
+        self.touch_entry(id, |e| e.error = None);
+        self.launch_run(crate::runner::RunScope::Single(id));
     }
 
     /// 更新任务系数；已完成任务会自动退回 Pending。
-    pub fn set_task_factor(&mut self, index: usize, factor: f64) {
-        self.with_task(index, |t| apply_factor_update(t, factor));
+    pub fn set_task_factor(&mut self, id: TaskId, factor: f64) {
+        self.with_task(id, |t| apply_factor_update(t, factor));
     }
 
     /// 移除单个任务（任意状态）。删除一律留撤销槽——误点 ✕ 与按 Delete 同一个口。
-    pub fn remove_task(&mut self, index: usize) {
+    pub fn remove_task(&mut self, id: TaskId) {
         let removed = self.tasks.with_mut(|list| {
-            if index >= list.len() {
-                return None;
-            }
-            let entry = list.remove(index);
+            let pos = list.iter().position(|e| e.id == id)?;
+            let entry = list.remove(pos);
             #[cfg(not(target_arch = "wasm32"))]
             sync_preview_allowlist(list);
-            Some((index, entry))
+            Some((pos, entry))
         });
         let Some((index, entry)) = removed else {
             return;
         };
-        if self.show_preview.peek().is_some() {
+        if *self.show_preview.peek() == Some(id) {
             self.show_preview.set(None);
         }
         let name = entry.mirror.input_path.clone();
         let loc = self.locale();
-        let id = self.push_toast_inner(
+        let toast_id = self.push_toast_inner(
             ToastKind::Info,
             tr!(loc, "queue.removed_one", name = name),
             true,
         );
         self.undo.set(Some(UndoSlot {
-            toast_id: id,
+            toast_id,
             removed: vec![(index, entry)],
         }));
     }
@@ -488,20 +482,19 @@ impl UiState {
         if self.running.cloned() {
             return;
         }
-        let targets: Vec<usize> = self
+        let targets: Vec<TaskId> = self
             .tasks
             .read()
             .iter()
-            .enumerate()
-            .filter(|(_, e)| matches!(e.mirror.status, Status::Alert | Status::SizeExcess))
-            .map(|(i, _)| i)
+            .filter(|e| matches!(e.mirror.status, Status::Alert | Status::SizeExcess))
+            .map(|e| e.id)
             .collect();
         if targets.is_empty() {
             return;
         }
-        for idx in targets {
-            self.with_task(idx, |t| t.status = Status::Pending);
-            self.touch_entry(idx, |e| e.error = None);
+        for id in targets {
+            self.with_task(id, |t| t.status = Status::Pending);
+            self.touch_entry(id, |e| e.error = None);
         }
         self.start_run();
     }
@@ -547,7 +540,10 @@ impl UiState {
         if removed.is_empty() {
             return;
         }
-        if self.show_preview.peek().is_some() {
+        let preview_id = *self.show_preview.peek();
+        if let Some(preview_id) = preview_id
+            && removed.iter().any(|(_, entry)| entry.id == preview_id)
+        {
             self.show_preview.set(None);
         }
         let loc = self.locale();
@@ -582,13 +578,7 @@ impl UiState {
             sync_preview_allowlist(list);
         });
         for entry in to_reprobe {
-            let index = {
-                let list = self.tasks.read();
-                Self::entry_index(&list, &entry)
-            };
-            if let Some(index) = index {
-                self.spawn_probe(index);
-            }
+            self.spawn_probe(entry.id);
         }
         self.toasts
             .with_mut(|list| list.retain(|t| t.id != toast_id));
@@ -606,25 +596,27 @@ impl UiState {
     /// 点击 Run：建输出目录后启动异步转码循环。
     /// 已完成（Done）的任务不重跑——要重转点行内 Re-run 或调整系数。
     pub fn start_run(&mut self) {
-        if self.running.cloned() || self.tasks.cloned().is_empty() {
+        if self.running.cloned() {
             return;
         }
-        if !self
-            .tasks
-            .cloned()
-            .iter()
-            .any(|task| task.mirror.status != Status::Done)
-        {
+        let (empty, has_runnable, has_busy) = {
+            let list = self.tasks.read();
+            (
+                list.is_empty(),
+                list.iter().any(|task| task.mirror.status != Status::Done),
+                list.iter()
+                    .any(|task| matches!(task.mirror.status, Status::Probing | Status::Processing)),
+            )
+        };
+        if empty {
+            return;
+        }
+        if !has_runnable {
             let loc = self.locale();
             self.push_toast(ToastKind::Info, tr!(loc, "queue.nothing_to_run"));
             return;
         }
-        if self
-            .tasks
-            .cloned()
-            .iter()
-            .any(|task| matches!(task.mirror.status, Status::Probing | Status::Processing))
-        {
+        if has_busy {
             let loc = self.locale();
             self.push_toast(ToastKind::Info, tr!(loc, "queue.waiting_for_probe"));
             return;
@@ -677,8 +669,8 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::{
-        Status, TaskEntry, Transcoder, UiState, apply_factor_update, has_duplicate_bytes,
-        probing_entries, queue_memory_bytes, reinsert_removed, split_done, take_all_for_undo,
+        Status, TaskEntry, Transcoder, apply_factor_update, has_duplicate_bytes, probing_entries,
+        queue_memory_bytes, reinsert_removed, split_done, take_all_for_undo,
     };
     use crate::media::MediaFile;
     use std::path::Path;
@@ -695,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_writeback_follows_task_after_reindex() {
+    fn task_id_follows_entry_after_reindex() {
         let target = TaskEntry::new(MediaFile::new(Path::new("target.mp4")));
         let mut list = vec![
             TaskEntry::new(MediaFile::new(Path::new("a.mp4"))),
@@ -705,7 +697,7 @@ mod tests {
         list.remove(0);
         list.insert(0, TaskEntry::new(MediaFile::new(Path::new("new.mp4"))));
 
-        assert_eq!(UiState::entry_index(&list, &target), Some(1));
+        assert_eq!(list.iter().position(|e| e.id == target.id), Some(1));
     }
 
     #[test]
@@ -747,7 +739,7 @@ mod tests {
         let mut list = entries(&["keep.mp4"]);
         reinsert_removed(&mut list, removed);
         assert_eq!(
-            UiState::entry_index(&list, &reprobe[0]),
+            list.iter().position(|e| e.id == reprobe[0].id),
             Some(0),
             "reprobe entry must resolve to its reinserted index"
         );

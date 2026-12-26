@@ -16,6 +16,27 @@ use std::sync::{Arc, Mutex};
 
 static TASK_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 队列任务的稳定唯一标识（单调递增，不受删行、重排或撤销回插影响）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TaskId(u64);
+
+impl TaskId {
+    fn next() -> Self {
+        Self(TASK_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+impl std::fmt::Display for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// 显示镜像：任务行/预览渲染所需的全部字段（不含共享的 Transcoder）。
 ///
 /// 刻意派生 `PartialEq`——手写 eq 漏一个字段会让 dioxus memo **静默**跳过重渲染
@@ -49,7 +70,7 @@ pub struct TaskMirror {
 /// 队列中的一个任务：稳定行 id + 共享 Transcoder（逻辑层）+ 显示镜像（渲染层）。
 #[derive(Clone, Debug)]
 pub struct TaskEntry {
-    pub id: u64,
+    pub id: TaskId,
     pub transcoder: Arc<Mutex<Transcoder>>,
     pub mirror: TaskMirror,
 }
@@ -68,7 +89,7 @@ impl TaskEntry {
         let input_size = media.input_len().unwrap_or(0);
         log::info!("Added task: {input_path}");
         Self {
-            id: TASK_ID.fetch_add(1, Ordering::Relaxed),
+            id: TaskId::next(),
             transcoder: Arc::new(Mutex::new(Transcoder::new(media))),
             mirror: TaskMirror {
                 input_path,
@@ -126,7 +147,7 @@ impl ActiveStage {
 /// 当前正在运行的任务上下文（供进度条显示文件名与重试轮次；桌面并行时可同时有多个）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveTask {
-    pub id: u64,
+    pub id: TaskId,
     pub name: String,
     pub retry: u8,
     pub max_retry: u8,
@@ -156,8 +177,8 @@ pub struct UiState {
     pub settings: Signal<Settings>,
     /// 设置面板开关。
     pub show_settings: Signal<bool>,
-    /// 当前打开预览的任务下标。
-    pub show_preview: Signal<Option<usize>>,
+    /// 当前打开预览的任务 id。
+    pub show_preview: Signal<Option<TaskId>>,
     /// 兼容性报告弹窗开关。
     pub show_compat: Signal<bool>,
     /// 工具栏溢出菜单开关（纳入全局 Esc 与快捷键门禁）。
@@ -177,7 +198,7 @@ pub struct UiState {
     /// 刻意不放进 TaskMirror：镜像随 tasks 信号整表订阅，10Hz 进度写入会把
     /// TaskList/Summary/Toolbar/Preview 全部标脏重跑。按稳定 task_id 索引，
     /// 支持桌面多任务并行。
-    pub progress: Signal<HashMap<u64, f32>>,
+    pub progress: Signal<HashMap<TaskId, f32>>,
     /// 当前正在执行的任务列表（单并发时长度 ≤1，桌面并行时反映全部在途任务）。
     pub active_task: Signal<Vec<ActiveTask>>,
     /// 当前阶段说明（例如首次加载 ffmpeg.wasm 核心）。
@@ -195,14 +216,14 @@ impl UiState {
         self.settings.peek().language.resolve()
     }
 
-    /// 锁定第 index 个任务执行 `f`，随后刷新显示镜像并通知订阅者。
+    /// 按稳定 `TaskId` 锁定任务执行 `f`，随后刷新显示镜像并通知订阅者。
     pub fn with_task<R>(
         &mut self,
-        index: usize,
+        id: TaskId,
         f: impl FnOnce(&mut Transcoder) -> R,
     ) -> Option<R> {
         self.tasks.with_mut(|list| {
-            let entry = list.get_mut(index)?;
+            let entry = list.iter_mut().find(|e| e.id == id)?;
             let mut task = entry.transcoder.lock().ok()?;
             let out = f(&mut task);
             let mirror = &mut entry.mirror;
@@ -230,18 +251,9 @@ impl UiState {
         })
     }
 
-    /// 按稳定 `TaskEntry.id` 锁定任务并刷新镜像（并行调度不依赖可能漂移的下标）。
-    pub fn with_task_by_id<R>(
-        &mut self,
-        id: u64,
-        f: impl FnOnce(&mut Transcoder) -> R,
-    ) -> Option<R> {
-        let index = self.tasks.peek().iter().position(|e| e.id == id)?;
-        self.with_task(index, f)
-    }
-
-    /// 按稳定 `TaskEntry.id` 修改 UI 专属镜像字段（elapsed/error）。
-    pub fn touch_entry_by_id(&mut self, id: u64, f: impl FnOnce(&mut TaskMirror)) {
+    /// UI 专属镜像字段（elapsed/error/thumb_url）的唯一修改入口（按稳定 `TaskId`）。
+    /// 派生自 Transcoder 的镜像（status/factor/output_size）请走 `with_task`。
+    pub fn touch_entry(&mut self, id: TaskId, f: impl FnOnce(&mut TaskMirror)) {
         self.tasks.with_mut(|list| {
             if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
                 f(&mut entry.mirror);
@@ -261,20 +273,10 @@ impl UiState {
     }
 
     /// 移除已结束的活动任务，并同步清掉其行内进度条目。
-    pub fn clear_active_task(&mut self, id: u64) {
+    pub fn clear_active_task(&mut self, id: TaskId) {
         self.active_task.with_mut(|list| list.retain(|a| a.id != id));
         self.progress.with_mut(|map| {
             map.remove(&id);
-        });
-    }
-
-    /// UI 专属镜像字段（elapsed/error）的唯一修改入口。
-    /// 派生自 Transcoder 的镜像（status/factor/output_size）请走 `with_task`。
-    pub fn touch_entry(&mut self, index: usize, f: impl FnOnce(&mut TaskMirror)) {
-        self.tasks.with_mut(|list| {
-            if let Some(entry) = list.get_mut(index) {
-                f(&mut entry.mirror);
-            }
         });
     }
 
@@ -332,8 +334,7 @@ impl UiState {
     }
 
     pub fn close_preview(&mut self) {
-        let row_id = (*self.show_preview.peek())
-            .and_then(|i| self.tasks.peek().get(i).map(|e| e.id));
+        let row_id = *self.show_preview.peek();
         self.show_preview.set(None);
         if let Some(id) = row_id {
             focus_element(&format!("task-row-{id}"));

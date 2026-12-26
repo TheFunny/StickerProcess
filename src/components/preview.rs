@@ -54,8 +54,8 @@ pub fn PreviewModal() -> Element {
     }
 
     // ---- 渲染 ----
-    let index = ctx.show_preview.cloned();
-    let Some(index) = index else {
+    let current_id = ctx.show_preview.cloned();
+    let Some(current_id) = current_id else {
         #[cfg(target_arch = "wasm32")]
         {
             release_cache(&output_cache);
@@ -63,12 +63,14 @@ pub fn PreviewModal() -> Element {
         }
         return rsx! {};
     };
-    let (total, entry) = {
+    let (index, total, prev_id, next_id, entry) = {
         let tasks = ctx.tasks.read();
-        (tasks.len(), tasks.get(index).cloned())
-    };
-    let Some(entry) = entry else {
-        return rsx! {};
+        let Some(index) = tasks.iter().position(|e| e.id == current_id) else {
+            return rsx! {};
+        };
+        let prev_id = index.checked_sub(1).and_then(|i| tasks.get(i)).map(|e| e.id);
+        let next_id = tasks.get(index + 1).map(|e| e.id);
+        (index, tasks.len(), prev_id, next_id, tasks[index].clone())
     };
 
     let loc = locale();
@@ -204,13 +206,17 @@ pub fn PreviewModal() -> Element {
             on_close: move |_| ctx.close_preview(),
             on_keydown: move |evt: Event<KeyboardData>| {
                 match evt.data.key() {
-                    dioxus::html::Key::ArrowLeft if index > 0 => {
-                        evt.prevent_default();
-                        ctx.show_preview.set(Some(index - 1));
+                    dioxus::html::Key::ArrowLeft => {
+                        if let Some(prev) = prev_id {
+                            evt.prevent_default();
+                            ctx.show_preview.set(Some(prev));
+                        }
                     }
-                    dioxus::html::Key::ArrowRight if index + 1 < total => {
-                        evt.prevent_default();
-                        ctx.show_preview.set(Some(index + 1));
+                    dioxus::html::Key::ArrowRight => {
+                        if let Some(next) = next_id {
+                            evt.prevent_default();
+                            ctx.show_preview.set(Some(next));
+                        }
                     }
                     _ => {}
                 }
@@ -223,10 +229,10 @@ pub fn PreviewModal() -> Element {
                             class: "btn btn-mini btn-icon",
                             title: "{prev_title}",
                             "aria-label": "{prev_aria}",
-                            disabled: index == 0,
+                            disabled: prev_id.is_none(),
                             onclick: move |_| {
-                                if index > 0 {
-                                    ctx.show_preview.set(Some(index - 1));
+                                if let Some(prev) = prev_id {
+                                    ctx.show_preview.set(Some(prev));
                                 }
                             },
                             crate::components::icon::IconChevronLeft {}
@@ -235,10 +241,10 @@ pub fn PreviewModal() -> Element {
                             class: "btn btn-mini btn-icon",
                             title: "{next_title}",
                             "aria-label": "{next_aria}",
-                            disabled: index + 1 >= total,
+                            disabled: next_id.is_none(),
                             onclick: move |_| {
-                                if index + 1 < total {
-                                    ctx.show_preview.set(Some(index + 1));
+                                if let Some(next) = next_id {
+                                    ctx.show_preview.set(Some(next));
                                 }
                             },
                             crate::components::icon::IconChevronRight {}

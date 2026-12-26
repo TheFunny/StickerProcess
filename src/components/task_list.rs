@@ -3,7 +3,7 @@
 //! 渲染只读显示镜像，不锁 Transcoder（worker 持锁期间 UI 不卡顿）。
 //! Phase C：行内进度条 + 转码耗时 + 错误详情悬停提示 + Probing 状态。
 
-use crate::app::{TaskEntry, UiState};
+use crate::app::{TaskEntry, TaskId, UiState};
 use crate::components::number_field::NumberInput;
 use crate::i18n::{tr, use_locale};
 use crate::transcoder::Status;
@@ -14,14 +14,8 @@ pub fn TaskList() -> Element {
     let ctx = use_context::<UiState>();
     let locale = use_locale();
     let loc = locale();
-    let rows: Vec<(usize, u64)> = ctx
-        .tasks
-        .read()
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (i, e.id))
-        .collect();
-    let count = rows.len();
+    let row_ids: Vec<TaskId> = ctx.tasks.read().iter().map(|e| e.id).collect();
+    let count = row_ids.len();
     // 空状态是唯一一次"告诉用户这工具能吃什么、目标多大"的机会
     let (limits, formats, resolution_line) = {
         let s = ctx.settings.read();
@@ -79,31 +73,32 @@ pub fn TaskList() -> Element {
                     {web_limits_line}
                 }
             }
-            for (index, id) in rows {
-                TaskRow { key: "{id}", index, id }
+            for id in row_ids {
+                TaskRow { key: "{id}", id }
             }
         }
     }
 }
 
 #[component]
-fn TaskRow(index: usize, id: u64) -> Element {
+fn TaskRow(id: TaskId) -> Element {
     let ctx = use_context::<UiState>();
     // 按行派生进度（以稳定 id 查表）：值不属于本行 → None，值不变不向下游广播——10Hz 进度
     // 写入只唤醒正在转码那几行的 TaskRowView（hooks 先于早退无条件调用）
     let pct = use_memo(move || ctx.progress.read().get(&id).copied());
-    let entry = ctx.tasks.read().get(index).cloned();
+    let entry = ctx.tasks.read().iter().find(|e| e.id == id).cloned();
     let Some(entry) = entry else { return rsx! {} };
 
-    rsx! { TaskRowView { entry, index, running: ctx.running.cloned(), pct: pct.cloned() } }
+    rsx! { TaskRowView { entry, running: ctx.running.cloned(), pct: pct.cloned() } }
 }
 
 /// 拆出纯展示子组件：entry 变化时才重渲染本行。
 #[component]
-fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) -> Element {
+fn TaskRowView(entry: TaskEntry, running: bool, pct: Option<f32>) -> Element {
     let mut ctx = use_context::<UiState>();
     let locale = use_locale();
     let loc = locale();
+    let task_id = entry.id;
     // 拖选文字/数字时按下与松开位置不同——click 会落在行上，需与普通点击区分
     let mut mouse_down_at = use_signal(|| None::<(f64, f64)>);
 
@@ -182,7 +177,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                         return;
                     }
                 }
-                ctx.show_preview.set(Some(index));
+                ctx.show_preview.set(Some(task_id));
             },
             div { class: "row-main",
                 span { class: "{status_class}", "{entry.mirror.status.label(loc)}" }
@@ -199,7 +194,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                 }
                 span { class: "type-tag", if entry.mirror.is_video { "VID" } else { "IMG" } }
                 button {
-                    id: "task-row-{entry.id}",
+                    id: "task-row-{task_id}",
                     class: "path row-open",
                     onkeydown: move |evt: Event<KeyboardData>| {
                         let key = evt.data.key();
@@ -207,13 +202,14 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                             && !running
                         {
                             evt.prevent_default();
-                            ctx.remove_task(index);
+                            ctx.remove_task(task_id);
                         } else if key == dioxus::html::Key::ArrowDown || key == dioxus::html::Key::ArrowUp {
                             evt.prevent_default();
                             let delta = if key == dioxus::html::Key::ArrowDown { 1 } else { -1 };
                             let target = {
-                                let ids: Vec<u64> = ctx.tasks.read().iter().map(|e| e.id).collect();
-                                adjacent_row_id(&ids, index, delta)
+                                let ids: Vec<TaskId> =
+                                    ctx.tasks.read().iter().map(|e| e.id).collect();
+                                adjacent_row_id(&ids, task_id, delta)
                             };
                             if let Some(id) = target {
                                 crate::app::focus_element(&format!("task-row-{id}"));
@@ -223,7 +219,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                         {
                             // 直接开预览，不依赖随后的 click：click 会被 mouse_down_at 的拖选判定误挡
                             evt.prevent_default();
-                            ctx.show_preview.set(Some(index));
+                            ctx.show_preview.set(Some(task_id));
                         }
                     },
                     span { class: "path-name", "{file_name}" }
@@ -264,7 +260,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                             disabled: running,
                             aria_label: Some(size_factor_aria),
                             on_change: move |v| {
-                                ctx.set_task_factor(index, v);
+                                ctx.set_task_factor(task_id, v);
                             },
                         }
                     }
@@ -279,7 +275,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                         onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                         onclick: move |evt: Event<MouseData>| {
                             evt.stop_propagation();
-                            ctx.retry_task(index);
+                            ctx.retry_task(task_id);
                         },
                         crate::components::icon::IconRetry {}
                     }
@@ -292,7 +288,7 @@ fn TaskRowView(entry: TaskEntry, index: usize, running: bool, pct: Option<f32>) 
                     onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                     onclick: move |evt: Event<MouseData>| {
                         evt.stop_propagation();
-                        ctx.remove_task(index);
+                        ctx.remove_task(task_id);
                     },
                     crate::components::icon::IconClose {}
                 }
@@ -316,8 +312,9 @@ fn format_elapsed(ms: u64) -> String {
     }
 }
 
-/// 计算列表上下箭头导航的目标行 id，越界返回 None。
-fn adjacent_row_id(ids: &[u64], current_index: usize, delta: isize) -> Option<u64> {
+/// 计算列表上下箭头导航的目标行 id，越界或当前行不存在返回 None。
+fn adjacent_row_id(ids: &[TaskId], current: TaskId, delta: isize) -> Option<TaskId> {
+    let current_index = ids.iter().position(|&id| id == current)?;
     let target = current_index.checked_add_signed(delta)?;
     ids.get(target).copied()
 }
@@ -346,11 +343,13 @@ mod tests {
 
     #[test]
     fn adjacent_row_id_handles_bounds() {
-        let ids = [10, 20, 30];
-        assert_eq!(adjacent_row_id(&ids, 0, -1), None);
-        assert_eq!(adjacent_row_id(&ids, 0, 1), Some(20));
-        assert_eq!(adjacent_row_id(&ids, 1, -1), Some(10));
-        assert_eq!(adjacent_row_id(&ids, 2, 1), None);
+        use crate::app::TaskId;
+        let ids = [TaskId::from_raw(10), TaskId::from_raw(20), TaskId::from_raw(30)];
+        assert_eq!(adjacent_row_id(&ids, ids[0], -1), None);
+        assert_eq!(adjacent_row_id(&ids, ids[0], 1), Some(ids[1]));
+        assert_eq!(adjacent_row_id(&ids, ids[1], -1), Some(ids[0]));
+        assert_eq!(adjacent_row_id(&ids, ids[2], 1), None);
+        assert_eq!(adjacent_row_id(&ids, TaskId::from_raw(99), 1), None);
     }
 
     #[test]
