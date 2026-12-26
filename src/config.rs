@@ -468,8 +468,8 @@ const LOCAL_STORAGE_KEY: &str = "StickerProcess.settings";
 
 /// 启动时读取设置；缺失/损坏时返回默认值。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load() -> Settings {
-    let mut settings = match std::fs::read_to_string(config_path()) {
+fn load_from(path: &std::path::Path) -> Settings {
+    let mut settings = match std::fs::read_to_string(path) {
         Ok(raw) => toml::from_str(&raw).unwrap_or_else(|e| {
             log::warn!("Failed to parse settings.toml, using defaults: {e}");
             Settings::default()
@@ -482,6 +482,11 @@ pub fn load() -> Settings {
     };
     sanitize(&mut settings);
     settings
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load() -> Settings {
+    load_from(&config_path())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -578,10 +583,8 @@ fn sanitize(settings: &mut Settings) {
     }
 }
 
-/// 阻塞写盘（调用方放在 spawn_blocking 中）。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save(settings: &Settings) -> Result<(), String> {
-    let path = config_path();
+fn save_to(path: &std::path::Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -592,7 +595,13 @@ pub fn save(settings: &Settings) -> Result<(), String> {
     // 固定名会让两进程对同一 tmp 交错截断，半截内容被 rename 成正式文件。
     let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
     std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// 阻塞写盘（调用方放在 spawn_blocking 中）。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save(settings: &Settings) -> Result<(), String> {
+    save_to(&config_path(), settings)
 }
 
 /// 阻塞写 localStorage（wasm 无独立线程，直接同步写，量级 ~1KB）。
@@ -816,16 +825,74 @@ mod tests {
     }
 
     #[test]
-    fn load_missing_file_uses_defaults_with_output_backfill() {
-        // 不落盘：直接验证默认值的回填逻辑等价性
-        let mut s = Settings::default();
-        assert!(s.output_dir.is_empty());
-        s.output_dir = default_output_dir();
+    fn default_output_dir_has_expected_suffix() {
+        let dir = default_output_dir();
         if cfg!(target_os = "macos") {
-            assert!(s.output_dir.ends_with("StickerProcess"));
+            assert!(dir.ends_with("StickerProcess"), "got {dir}");
         } else {
-            assert!(s.output_dir.ends_with("output"));
+            assert!(dir.ends_with("output"), "got {dir}");
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_from_and_save_to_cover_missing_corrupt_sanitized_and_atomic_roundtrip() {
+        let root = crate::test_support::TempPath::dir("cfg_io");
+        let cfg_path = root.path().join("nested").join("settings.toml");
+
+        // 1. 缺失文件 → 默认值 + 自动回填默认 output_dir
+        let missing = load_from(&cfg_path);
+        assert_eq!(missing.output_dir, default_output_dir());
+        assert_eq!(
+            missing.video_max_size_kb,
+            crate::transcoder::DEFAULT_VIDEO_MAX_SIZE_KB
+        );
+
+        // 2. 原子写盘（自动创建父目录）→ 回读一致且不残留 .tmp 文件
+        let custom = Settings {
+            output_dir: root.path().to_string_lossy().into_owned(),
+            max_retry: 5,
+            video_max_size_kb: 192,
+            target_fps: 24.0,
+            theme: Theme::Dark,
+            language: Language::ZhCn,
+            keep_input_name: true,
+            ..Settings::default()
+        };
+        save_to(&cfg_path, &custom).unwrap();
+        assert_eq!(load_from(&cfg_path), custom);
+        let leftovers: Vec<_> = std::fs::read_dir(cfg_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["settings.toml"]);
+
+        // 3. 损坏 TOML / 非法 engine → 回退默认并回填 output_dir
+        std::fs::write(&cfg_path, "not valid = [toml").unwrap();
+        let corrupt = load_from(&cfg_path);
+        assert_eq!(corrupt.output_dir, default_output_dir());
+        assert_eq!(corrupt.max_retry, Settings::default().max_retry);
+
+        std::fs::write(&cfg_path, "output_dir = 'X'\nengine = 'gpu'\n").unwrap();
+        let bad_engine = load_from(&cfg_path);
+        assert_eq!(bad_engine.engine, crate::transcoder::Engine::Inprocess);
+        assert_eq!(bad_engine.output_dir, default_output_dir());
+
+        // 4. 越界手改值 → load_from 保留合法字段并经 sanitize 钳制越界项
+        let out_of_range = Settings {
+            output_dir: "X".into(),
+            video_max_size_kb: 0,
+            max_retry: 99,
+            concurrency: 0,
+            ..Settings::default()
+        };
+        save_to(&cfg_path, &out_of_range).unwrap();
+        let clamped = load_from(&cfg_path);
+        assert_eq!(clamped.output_dir, "X");
+        assert_eq!(clamped.video_max_size_kb, MIN_MAX_SIZE_KB);
+        assert_eq!(clamped.max_retry, MAX_RETRY_LIMIT);
+        assert_eq!(clamped.concurrency, MIN_CONCURRENCY);
     }
 
     #[test]

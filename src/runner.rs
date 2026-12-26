@@ -1111,6 +1111,29 @@ mod tests {
             ))
         );
 
+        let over_only = BatchSummary {
+            over: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_batch_summary(&over_only, "en"),
+            Some((ToastKind::Warn, "Finished: 2 over limit".to_string()))
+        );
+        assert_eq!(
+            format_batch_summary(&over_only, "zh-CN"),
+            Some((ToastKind::Warn, "已完成：2 个超限".to_string()))
+        );
+
+        let multi_fail = BatchSummary {
+            failed: 2,
+            single_error: Some(("a.mp4".to_string(), "boom".to_string())),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_batch_summary(&multi_fail, "en"),
+            Some((ToastKind::Error, "Finished: 2 failed".to_string()))
+        );
+
         let single_fail = BatchSummary {
             failed: 1,
             single_error: Some(("clip.mp4".to_string(), "invalid data".to_string())),
@@ -1190,5 +1213,26 @@ mod tests {
         let scan3 = sched.scan_queue(&queue);
         assert!(scan3.next_ready.is_none());
         assert!(scan3.probing.is_empty());
+
+        // Running queue accepts dynamically appended tasks, and cancelled workers
+        // do not inflate completed_count
+        let mut appended = TaskEntry::new(MediaFile::new(Path::new("late.mp4")));
+        appended.mirror.status = Status::Pending;
+        let mut queue2 = queue;
+        queue2.push(appended.clone());
+        let scan4 = sched.scan_queue(&queue2);
+        assert_eq!(scan4.next_ready.as_ref().map(|e| e.id), Some(appended.id));
+        sched.mark_dispatched(appended.id);
+        sched.mark_in_flight();
+        sched.record_worker_done(&TaskOutcome::Cancelled);
+        assert_eq!(sched.in_flight, 0);
+        assert_eq!(sched.completed_count(), 3);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn threads_per_job_is_always_at_least_one() {
+        assert!(super::threads_per_job(0) >= 1);
+        assert_eq!(super::threads_per_job(usize::MAX), 1);
     }
 }

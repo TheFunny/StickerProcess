@@ -293,4 +293,36 @@ mod tests {
         assert_eq!(names, ["a.png", "a (2).png", "A (3).PNG", ".._dir_b.webm", "..."]);
         assert!(names.iter().all(|n| !n.contains('/') && !n.contains('\\')));
     }
+
+    #[test]
+    fn zip_handles_empty_archive_special_names_control_chars_and_extensionless_dups() {
+        let empty = ZipBuilder::new().finish().unwrap();
+        assert_eq!(empty.len(), 22);
+        assert!(parse_zip_entries(&empty).is_empty());
+
+        let mut z = ZipBuilder::new();
+        z.add_file("", b"1").unwrap();
+        z.add_file(".", b"2").unwrap();
+        z.add_file("..", b"3").unwrap();
+        z.add_file("a\nb\tc\0.png", b"4").unwrap();
+        z.add_file("README", b"5").unwrap();
+        z.add_file("readme", b"6").unwrap();
+
+        let archive = z.finish().unwrap();
+        let names: Vec<String> = parse_zip_entries(&archive)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "sticker",
+                "sticker (2)",
+                "sticker (3)",
+                "a_b_c_.png",
+                "README",
+                "readme (2)",
+            ]
+        );
+    }
 }

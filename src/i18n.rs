@@ -294,28 +294,36 @@ mod tests {
         }
 
         #[test]
-        fn source_tr_keys_exist_in_en() {
+        fn source_tr_keys_match_en_without_missing_or_orphans() {
             let fallback = load_locale_map(&locales_dir().join(format!("{FALLBACK_LOCALE}.toml")));
             let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
             let mut files = Vec::new();
             collect_rs_files(&src_dir, &mut files);
 
             let mut missing = Vec::new();
-            let mut found_any = false;
+            let mut referenced = BTreeSet::new();
             for file in files {
                 let content = fs::read_to_string(&file).unwrap();
                 for key in extract_tr_keys(&content) {
-                    found_any = true;
+                    referenced.insert(key.clone());
                     if !fallback.contains_key(&key) {
                         missing.push(format!("{}: {key}", file.display()));
                     }
                 }
             }
-            assert!(found_any, "expected at least one tr!() call in src/");
+            assert!(!referenced.is_empty(), "expected at least one tr!() call in src/");
             assert!(
                 missing.is_empty(),
                 "tr!() referenced keys missing from locales/{FALLBACK_LOCALE}.toml:\n{}",
                 missing.join("\n")
+            );
+            let orphans: Vec<_> = fallback
+                .keys()
+                .filter(|k| !referenced.contains(*k))
+                .collect();
+            assert!(
+                orphans.is_empty(),
+                "unused keys in locales/{FALLBACK_LOCALE}.toml not referenced by any tr!(): {orphans:?}"
             );
         }
     }

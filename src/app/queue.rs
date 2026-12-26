@@ -104,10 +104,15 @@ const MAX_EXPANDED_FILES: usize = 2_000;
 /// 返回 `(展开后的路径, 是否触及文件数上限)`。
 #[cfg(not(target_arch = "wasm32"))]
 fn expand_input_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
+    expand_input_paths_with_limit(paths, MAX_EXPANDED_FILES)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn expand_input_paths_with_limit(paths: Vec<PathBuf>, max_files: usize) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
     for path in paths {
-        if out.len() >= MAX_EXPANDED_FILES {
+        if out.len() >= max_files {
             truncated = true;
             break;
         }
@@ -117,7 +122,7 @@ fn expand_input_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
         }
         let mut stack = vec![(path, 0usize)];
         while let Some((dir, depth)) = stack.pop() {
-            if out.len() >= MAX_EXPANDED_FILES {
+            if out.len() >= max_files {
                 truncated = true;
                 break;
             }
@@ -140,7 +145,7 @@ fn expand_input_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
             children.sort();
             let mut subdirs = Vec::new();
             for child in children {
-                if out.len() >= MAX_EXPANDED_FILES {
+                if out.len() >= max_files {
                     truncated = true;
                     break;
                 }
@@ -832,5 +837,51 @@ mod tests {
             expanded,
             vec![top_png, nested_mp4, direct_txt.path().to_path_buf()]
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn expand_input_paths_enforces_depth_limit_and_file_cap() {
+        let root = crate::test_support::TempPath::dir("drop_limits");
+        let mut dir = root.path().to_path_buf();
+        let mut inside_limit = None;
+        let mut beyond_limit = None;
+        for level in 1..=super::MAX_DIR_DEPTH + 1 {
+            dir = dir.join(format!("d{level}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join(format!("f{level}.png"));
+            std::fs::write(&f, b"png").unwrap();
+            if level == super::MAX_DIR_DEPTH {
+                inside_limit = Some(f);
+            } else if level == super::MAX_DIR_DEPTH + 1 {
+                beyond_limit = Some(f);
+            }
+        }
+
+        let (expanded, truncated) = super::expand_input_paths(vec![root.path().to_path_buf()]);
+        assert!(!truncated);
+        assert!(expanded.contains(inside_limit.as_ref().unwrap()));
+        assert!(!expanded.contains(beyond_limit.as_ref().unwrap()));
+
+        let (capped, hit_cap) =
+            super::expand_input_paths_with_limit(vec![root.path().to_path_buf()], 2);
+        assert!(hit_cap);
+        assert_eq!(capped.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_input_paths_skips_symlinks_and_directory_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_support::TempPath::dir("drop_symlink");
+        let real = root.path().join("real.png");
+        std::fs::write(&real, b"png").unwrap();
+        symlink(&real, root.path().join("link.png")).unwrap();
+        symlink(root.path(), root.path().join("loop_dir")).unwrap();
+
+        let (expanded, truncated) = super::expand_input_paths(vec![root.path().to_path_buf()]);
+        assert!(!truncated);
+        assert_eq!(expanded, vec![real]);
     }
 }
