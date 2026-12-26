@@ -148,7 +148,7 @@ impl MediaFile {
     /// 回填探测时长（网页端由 JS 元数据填充；桌面 probe_desktop 自动填）。
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn set_duration(&mut self, duration: f64) {
-        if duration > 0.0 {
+        if duration.is_finite() && duration > 0.0 {
             self.duration = Some(duration);
         }
     }
@@ -265,7 +265,7 @@ impl MediaFile {
                 }
             },
         };
-        if duration > 0f64 {
+        if duration.is_finite() && duration > 0f64 {
             self.duration = Some(duration);
         } else if matches!(self.r#type, Some(MediaType::Video(_))) {
             // 容器无 duration（流式 webm、gif、apng、动画 webp）：按视频流 packet span/累加推算。
@@ -275,6 +275,9 @@ impl MediaFile {
                 .filter(|(s, _)| s.index() == video_stream_index)
                 .map(|(s, p)| {
                     let tb = f64::from(s.time_base());
+                    if !tb.is_finite() || tb <= 0.0 {
+                        return (None, 0.0);
+                    }
                     let pts = p.pts().map(|v| v as f64 * tb);
                     let dur = (p.duration().max(0) as f64) * tb;
                     (pts, dur)
@@ -288,24 +291,28 @@ impl MediaFile {
 }
 
 /// 从数据包 `(pts_sec, dur_sec)` 序列推算媒体时长：优先跨度 `max_end - min_pts`
-/// （消除非零 `start_time` 偏移），缺 `pts` 时回退包时长累加。
+/// （消除非零 `start_time` 偏移，且兼容全负 PTS 流），缺 `pts` 时回退包时长累加。
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn estimate_packet_duration(packets: impl Iterator<Item = (Option<f64>, f64)>) -> Option<f64> {
     let mut min_pts: Option<f64> = None;
-    let mut max_end = 0.0f64;
+    let mut max_end: Option<f64> = None;
     let mut sum_dur = 0.0f64;
     for (pts, dur) in packets {
-        let dur = dur.max(0.0);
+        let dur = if dur.is_finite() { dur.max(0.0) } else { 0.0 };
         sum_dur += dur;
-        if let Some(p) = pts {
+        if let Some(p) = pts.filter(|v| v.is_finite()) {
             min_pts = Some(min_pts.map_or(p, |m| m.min(p)));
-            max_end = max_end.max(p + dur);
+            let end = p + dur;
+            if end.is_finite() {
+                max_end = Some(max_end.map_or(end, |m| m.max(end)));
+            }
         }
     }
-    let span = min_pts.map(|m| (max_end - m).max(0.0)).unwrap_or(0.0);
-    (span > 0.0)
-        .then_some(span)
-        .or_else(|| (sum_dur > 0.0).then_some(sum_dur))
+    let span = min_pts
+        .zip(max_end)
+        .map(|(m, e)| (e - m).max(0.0))
+        .filter(|s| s.is_finite() && *s > 0.0);
+    span.or_else(|| (sum_dur.is_finite() && sum_dur > 0.0).then_some(sum_dur))
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -566,7 +573,24 @@ mod tests {
         let no_pts = estimate_packet_duration([(None, 0.1), (None, 0.25)].into_iter());
         assert!((no_pts.unwrap() - 0.35).abs() < 1e-9);
 
+        // 全负 PTS 不应被 0.0 上界拉长跨度
+        let neg_pts = estimate_packet_duration([(Some(-5.0), 0.25), (Some(-4.75), 0.25)].into_iter());
+        assert!((neg_pts.unwrap() - 0.5).abs() < 1e-9);
+
+        // 非有限值应被忽略而非污染结果
+        let non_finite = estimate_packet_duration(
+            [(Some(f64::INFINITY), f64::NAN), (Some(1.0), 0.5)].into_iter(),
+        );
+        assert!((non_finite.unwrap() - 0.5).abs() < 1e-9);
+
         assert_eq!(estimate_packet_duration(std::iter::empty()), None);
+
+        // set_duration 拒绝 Infinity / NaN / 非正值
+        let mut media = MediaFile::from_bytes(vec![], "a.mp4".into());
+        media.set_duration(f64::INFINITY);
+        media.set_duration(f64::NAN);
+        media.set_duration(-1.0);
+        assert_eq!(media.duration(), None);
     }
 
     #[test]

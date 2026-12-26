@@ -102,13 +102,13 @@ pub fn parse_progress_time(time: &str) -> f64 {
     seconds
 }
 impl Transcoder {
-    /// 实际参与码率计算的时长（秒）：探测时长；<=0 视为无效。
+    /// 实际参与码率计算的时长（秒）：探测时长；非有限或 <=0 视为无效。
     pub(super) fn effective_duration(&self) -> Result<f64, TranscodeError> {
         let duration = self
             .media_file
             .duration()
             .ok_or(TranscodeError::InvalidDuration)?;
-        if duration <= 0.0 {
+        if !duration.is_finite() || duration <= 0.0 {
             return Err(TranscodeError::InvalidDuration);
         }
         Ok(duration)
@@ -470,6 +470,12 @@ mod tests {
             Err(TranscodeError::InvalidDuration)
         ));
         t.media_file.set_duration(-2.5);
+        assert!(matches!(
+            t.effective_duration(),
+            Err(TranscodeError::InvalidDuration)
+        ));
+        t.media_file.set_duration(f64::INFINITY);
+        t.media_file.set_duration(f64::NAN);
         assert!(matches!(
             t.effective_duration(),
             Err(TranscodeError::InvalidDuration)
