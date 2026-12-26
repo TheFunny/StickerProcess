@@ -278,26 +278,29 @@ test("cancel during pending ff.load terminates late worker and keeps cached core
     },
   });
 
-  let resolveFirstLoad;
+  let firstLoadStarted = false;
+  let capturedSignal = null;
   const origLoad = FakeFFmpeg.prototype.load;
   let loadCalls = 0;
-  FakeFFmpeg.prototype.load = function (opts) {
+  FakeFFmpeg.prototype.load = function (opts, extra) {
     loadCalls += 1;
     if (loadCalls === 1) {
       this.coreURL = opts.coreURL;
       this.wasmURL = opts.wasmURL;
-      return new Promise((res) => { resolveFirstLoad = res; });
+      capturedSignal = extra?.signal ?? null;
+      firstLoadStarted = true;
+      return new Promise(() => {}); // intentionally hangs forever unless aborted
     }
     return origLoad.call(this, opts);
   };
 
   const pending = w.stickerFfmpegReady(() => {});
-  while (!resolveFirstLoad) await new Promise((resolve) => setTimeout(resolve, 2));
+  while (!firstLoadStarted) await new Promise((resolve) => setTimeout(resolve, 2));
 
   w.stickerFfmpegCancel();
-  resolveFirstLoad();
   await assert.rejects(() => pending, /cancelled/);
-  assert.equal(s.instances[0].terminated, true, "late-resolving cancelled worker must be terminated");
+  assert.ok(capturedSignal && capturedSignal.aborted, "ff.load must receive AbortSignal");
+  assert.equal(s.instances[0].terminated, true, "in-flight worker must be terminated immediately");
   assert.equal(s.revoked.length, 0, "valid coreUrls should remain cached after cancel");
 
   await w.stickerFfmpegReady(() => {});

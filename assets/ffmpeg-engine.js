@@ -20,6 +20,8 @@
   // ffmpeg 只在 load 成功后赋值——load 失败不毒化单例，下次调用可重试。
   let ffmpeg = null;
   let loading = null;
+  // 正在执行 ff.load() 的未就绪实例：cancel 时可立即 terminate，不等加载结束。
+  let loadingFf = null;
   // 核心下载的中止控制器：取消与总超时都 abort 它，挂起的 fetch 随之 reject。
   let loadAbort = null;
   // 每次发起加载或取消递增，防止 ff.load() 已处于 await 阶段时 cancel 漏杀迟到的实例。
@@ -84,6 +86,7 @@
         const progress = onCoreProgress || noop;
         const { signal } = ctl;
         const fresh = [];
+        let ff = null;
         try {
           if (!coreUrls) {
             const coreJsUrl = new URL("ffmpeg-core-st.js", location.href).href;
@@ -97,9 +100,25 @@
             }
             coreUrls = fresh;
           }
-          const ff = new FFmpeg();
+          ff = new FFmpeg();
+          loadingFf = ff;
           // ST core (no pthreads): no COOP/COEP required.
-          await ff.load({ coreURL: coreUrls[0], wasmURL: coreUrls[1] });
+          // 既向 ff.load 透传 { signal }，又与 abort Promise 竞速，确保 worker 卡住时 cancel 立刻返回。
+          const onAbort = new Promise((_, rej) => {
+            if (signal.aborted) {
+              rej(signal.reason || new Error("cancelled"));
+            } else {
+              signal.addEventListener(
+                "abort",
+                () => rej(signal.reason || new Error("cancelled")),
+                { once: true },
+              );
+            }
+          });
+          await Promise.race([
+            ff.load({ coreURL: coreUrls[0], wasmURL: coreUrls[1] }, { signal }),
+            onAbort,
+          ]);
           if (gen !== loadGen) {
             ff.terminate();
             throw new Error("cancelled");
@@ -115,6 +134,7 @@
           }
           throw error;
         } finally {
+          if (ff && loadingFf === ff) loadingFf = null;
           clearTimeout(timer);
         }
       })();
@@ -194,6 +214,10 @@
   window.stickerFfmpegCancel = () => {
     loadGen += 1;
     if (loadAbort) loadAbort.abort(new Error("cancelled"));
+    if (loadingFf) {
+      loadingFf.terminate();
+      loadingFf = null;
+    }
     if (ffmpeg) ffmpeg.terminate();
     ffmpeg = null;
     loading = null;
