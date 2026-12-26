@@ -9,6 +9,8 @@ mod platform;
 mod queue;
 mod state;
 mod toast;
+#[cfg(target_arch = "wasm32")]
+pub mod web_drop;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use platform::file_manager_name;
