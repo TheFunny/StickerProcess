@@ -574,7 +574,8 @@ mod tests {
         assert!((no_pts.unwrap() - 0.35).abs() < 1e-9);
 
         // 全负 PTS 不应被 0.0 上界拉长跨度
-        let neg_pts = estimate_packet_duration([(Some(-5.0), 0.25), (Some(-4.75), 0.25)].into_iter());
+        let neg_pts =
+            estimate_packet_duration([(Some(-5.0), 0.25), (Some(-4.75), 0.25)].into_iter());
         assert!((neg_pts.unwrap() - 0.5).abs() < 1e-9);
 
         // 非有限值应被忽略而非污染结果

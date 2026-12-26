@@ -583,6 +583,9 @@ mod tests {
             .collect();
         let in_pos = args.iter().position(|a| a == "-i").expect("-i present");
         assert_eq!(args[in_pos + 1], "file:-12:30.mp4");
-        assert_eq!(args.last().map(String::as_str), Some("file:-out/concat:a.webm"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("file:-out/concat:a.webm")
+        );
     }
 }

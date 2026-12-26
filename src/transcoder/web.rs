@@ -274,11 +274,7 @@ impl ProbeDetails {
     /// MP4 的 WebCodecs 快路径是否可用：
     /// VideoEncoder + muxer + rVFC + OffscreenCanvas + VP9 8-bit caps 全真。
     pub fn supported(&self) -> bool {
-        self.video_encoder
-            && self.muxer
-            && self.rvfc
-            && self.offscreen_canvas
-            && self.vp9_8bit
+        self.video_encoder && self.muxer && self.rvfc && self.offscreen_canvas && self.vp9_8bit
     }
 }
 

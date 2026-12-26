@@ -337,7 +337,10 @@ mod tests {
     #[test]
     fn windows_select_arg_quotes_commas_and_rejects_quotes() {
         let arg = format_windows_select_arg(Path::new(r"C:\out\a,calc,.webm")).unwrap();
-        assert_eq!(arg, std::ffi::OsStr::new(r#"/select,"C:\out\a,calc,.webm""#));
+        assert_eq!(
+            arg,
+            std::ffi::OsStr::new(r#"/select,"C:\out\a,calc,.webm""#)
+        );
         assert!(format_windows_select_arg(Path::new(r#"C:\out\bad"name.webm"#)).is_err());
     }
 
@@ -359,8 +362,14 @@ mod tests {
 
     #[test]
     fn reveal_parent_dir_avoids_empty_parent() {
-        assert_eq!(reveal_parent_dir(Path::new("sticker.webm")), Path::new("sticker.webm"));
-        assert_eq!(reveal_parent_dir(Path::new("/tmp/sticker.webm")), Path::new("/tmp"));
+        assert_eq!(
+            reveal_parent_dir(Path::new("sticker.webm")),
+            Path::new("sticker.webm")
+        );
+        assert_eq!(
+            reveal_parent_dir(Path::new("/tmp/sticker.webm")),
+            Path::new("/tmp")
+        );
     }
 
     #[test]

@@ -178,10 +178,19 @@ mod tests {
         let shown = value.pretty();
         assert_eq!(shown, "0.714");
         // Untouched focus+blur must not emit a rounded 0.714 mutation
-        assert_eq!(resolve_commit(&shown, &shown, false, value, 0.05, 10.0), None);
+        assert_eq!(
+            resolve_commit(&shown, &shown, false, value, 0.05, 10.0),
+            None
+        );
         // Editing back to the original formatted display also must not truncate
-        assert_eq!(resolve_commit(" 0.714 ", &shown, true, value, 0.05, 10.0), None);
+        assert_eq!(
+            resolve_commit(" 0.714 ", &shown, true, value, 0.05, 10.0),
+            None
+        );
         // Genuine edit commits normally
-        assert_eq!(resolve_commit("0.8", &shown, true, value, 0.05, 10.0), Some(0.8));
+        assert_eq!(
+            resolve_commit("0.8", &shown, true, value, 0.05, 10.0),
+            Some(0.8)
+        );
     }
 }
