@@ -89,8 +89,8 @@ pub fn App() -> Element {
         menu_open: use_signal(|| false),
         running: use_signal(|| false),
         overall_progress: use_signal(|| 0.0f32),
-        progress: use_signal(|| None),
-        active_task: use_signal(|| None),
+        progress: use_signal(std::collections::HashMap::new),
+        active_task: use_signal(Vec::new),
         active_stage: use_signal(|| None),
         #[cfg(not(target_arch = "wasm32"))]
         save_pending: use_signal(|| false),

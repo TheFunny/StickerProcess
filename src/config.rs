@@ -73,6 +73,9 @@ pub const MIN_SIZE_FACTOR: f64 = crate::transcoder::MIN_SIZE_FACTOR;
 pub const MAX_SIZE_FACTOR: f64 = 10.0;
 /// 强制帧率上限（fps），UI 输入与 `sanitize` 共用。
 pub const MAX_TARGET_FPS: f64 = 240.0;
+/// 桌面端并行转码任务数范围，UI 输入与 `sanitize` 共用（Web 端恒为 1）。
+pub const MIN_CONCURRENCY: u8 = 1;
+pub const MAX_CONCURRENCY: u8 = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -120,6 +123,9 @@ pub struct Settings {
     /// **静默关掉**补丁，故显式默认 true。
     #[serde(default = "default_true")]
     pub webm_duration_patch: bool,
+    /// 桌面端并行转码任务数（1..=8，默认 2；Web 端始终串行）。
+    #[serde(default = "default_concurrency")]
+    pub concurrency: u8,
 }
 
 /// 分辨率非零下限（px）：防止 1px 等极端值触发编码器或 4:2:0 子采样异常。
@@ -154,6 +160,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_concurrency() -> u8 {
+    2
+}
+
 fn default_retry_shrink_factor() -> f64 {
     0.96
 }
@@ -181,6 +191,7 @@ impl Default for Settings {
             theme: Theme::System,
             keep_input_name: false,
             webm_duration_patch: true,
+            concurrency: default_concurrency(),
         }
     }
 }
@@ -476,6 +487,14 @@ fn sanitize(settings: &mut Settings) {
         );
         settings.max_retry = max_retry;
     }
+    let concurrency = settings.concurrency.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
+    if settings.concurrency != concurrency {
+        log::warn!(
+            "concurrency out of range ({}), clamped to {concurrency}",
+            settings.concurrency
+        );
+        settings.concurrency = concurrency;
+    }
 }
 
 /// 阻塞写盘（调用方放在 spawn_blocking 中）。
@@ -575,6 +594,7 @@ mod tests {
         assert_eq!(parsed.video_height, 512);
         assert_eq!(parsed.image_width, 512);
         assert_eq!(parsed.image_height, 512);
+        assert_eq!(parsed.concurrency, 2);
     }
 
     #[test]
@@ -625,12 +645,17 @@ mod tests {
         // 第二轮：上/下限反向与非有限值——四条钳制分支各过一遍
         s.image_max_size_kb = 0;
         s.max_retry = 99;
+        s.concurrency = 0;
         s.retry_shrink_factor = 1.5;
         s.target_fps = -10.0;
         s.duration_factors[2] = f64::NAN;
         sanitize(&mut s);
         assert_eq!(s.image_max_size_kb, MIN_MAX_SIZE_KB); // 下限
         assert_eq!(s.max_retry, MAX_RETRY_LIMIT);
+        assert_eq!(s.concurrency, MIN_CONCURRENCY);
+        s.concurrency = 99;
+        sanitize(&mut s);
+        assert_eq!(s.concurrency, MAX_CONCURRENCY);
         assert_eq!(s.retry_shrink_factor, MAX_SHRINK_FACTOR); // 上限
         assert_eq!(s.target_fps, 0.0); // 负数钳到 0
         assert_eq!(s.duration_factors[2], MIN_SIZE_FACTOR); // 非有限 → min

@@ -16,43 +16,52 @@ use crate::media::MediaType;
 use crate::transcoder::Engine;
 use crate::transcoder::{Status, TranscodeError, Transcoder, excess_for, shrunk_factor};
 use dioxus::prelude::*;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// 单个任务的实时进度更新（进度接收循环消费）。
 pub struct ProgressUpdate {
-    pub index: usize,
+    pub task_id: u64,
     pub pct: f32,
 }
 
 /// 启动实时进度接收循环（~10Hz 节流合并后写独立 `progress` 信号），返回发送端。
 pub(crate) fn spawn_progress_pump(
     tasks: Signal<Vec<TaskEntry>>,
-    mut progress: Signal<Option<(usize, f32)>>,
+    mut progress: Signal<HashMap<u64, f32>>,
 ) -> tokio::sync::mpsc::UnboundedSender<ProgressUpdate> {
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<ProgressUpdate>();
     spawn(async move {
-        use std::collections::HashMap;
-
         const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-        let mut pending: HashMap<usize, f32> = HashMap::new();
-        let mut flush = |pending: &mut HashMap<usize, f32>| {
+        let mut pending: HashMap<u64, f32> = HashMap::new();
+        let mut flush = |pending: &mut HashMap<u64, f32>| {
             if pending.is_empty() {
                 return;
             }
             let latest: Vec<_> = pending.drain().collect();
-            for (index, pct) in latest {
+            let list = tasks.peek();
+            let mut updates = Vec::new();
+            for (task_id, pct) in latest {
                 // 仅 Processing 期间写进度：worker 退出后残留的 100% 更新
                 // 不得复活 runner 已清掉的进度条（否则 Done 行显示进度
                 // 而非文件大小）。写独立信号、不碰 tasks——见 UiState::progress。
-                let processing = tasks
-                    .peek()
-                    .get(index)
+                let processing = list
+                    .iter()
+                    .find(|e| e.id == task_id)
                     .is_some_and(|e| matches!(e.mirror.status, Status::Processing));
                 if processing {
-                    progress.set(Some((index, pct)));
+                    updates.push((task_id, pct));
                 }
+            }
+            drop(list);
+            if !updates.is_empty() {
+                progress.with_mut(|map| {
+                    for (task_id, pct) in updates {
+                        map.insert(task_id, pct);
+                    }
+                });
             }
         };
 
@@ -66,7 +75,7 @@ pub(crate) fn spawn_progress_pump(
                     _ = ticker.tick() => false,
                     msg = progress_rx.recv() => match msg {
                         Some(update) => {
-                            pending.insert(update.index, update.pct.clamp(0.0, 1.0));
+                            pending.insert(update.task_id, update.pct.clamp(0.0, 1.0));
                             continue;
                         }
                         None => true,
@@ -84,7 +93,7 @@ pub(crate) fn spawn_progress_pump(
             loop {
                 crate::timers::sleep(FLUSH_INTERVAL).await;
                 while let Ok(update) = progress_rx.try_recv() {
-                    pending.insert(update.index, update.pct.clamp(0.0, 1.0));
+                    pending.insert(update.task_id, update.pct.clamp(0.0, 1.0));
                 }
                 let closed = progress_rx.is_closed();
                 flush(&mut pending);
@@ -270,11 +279,19 @@ fn set_output_for_run(
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+#[cfg(target_arch = "wasm32")]
 fn is_probing(ctx: &UiState, index: usize) -> bool {
     ctx.tasks
         .peek()
         .get(index)
         .is_some_and(|e| e.mirror.status == Status::Probing)
+}
+
+/// 桌面端按并发度分摊每任务解码线程数，避免 N 个并行任务各自拉满 CPU 核心造成过度竞争。
+#[cfg(not(target_arch = "wasm32"))]
+fn threads_per_job(concurrency: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    (cores / concurrency.max(1)).max(1)
 }
 
 struct BatchRun {
@@ -287,32 +304,42 @@ struct BatchRun {
 }
 
 impl BatchRun {
-    /// 为单任务分配输出路径并执行；返回是否因取消中断。
-    async fn run_entry(
-        &mut self,
-        entry: &TaskEntry,
-        index: usize,
-        advance_overall_on_error: bool,
-    ) -> bool {
-        let name = display_file_name(&entry.mirror.input_path).to_string();
+    /// 为单任务分配输出路径（失败时标记 Alert 并记录一次 toast）。
+    fn prepare_entry_output(&mut self, entry: &TaskEntry, name: &str) -> bool {
         let settings = self.ctx.settings.peek().clone();
         if let Err(msg) = set_output_for_run(
             &entry.transcoder,
             &settings.output_dir,
             settings.keep_input_name,
         ) {
-            self.ctx.touch_entry(index, |e| e.error = Some(msg.clone()));
-            self.ctx.with_task(index, |t| t.status = Status::Alert);
+            self.ctx
+                .touch_entry_by_id(entry.id, |e| e.error = Some(msg.clone()));
+            self.ctx
+                .with_task_by_id(entry.id, |t| t.status = Status::Alert);
             if !self.output_toasted {
                 self.output_toasted = true;
                 self.ctx.push_toast(ToastKind::Error, msg.clone());
             }
-            self.summary.record(&name, TaskOutcome::Failed(msg));
+            self.summary.record(name, TaskOutcome::Failed(msg));
+            return false;
+        }
+        true
+    }
+
+    /// 串行执行单个任务（用于 Single 模式与 Web 端）；返回是否因取消中断。
+    async fn run_entry(
+        &mut self,
+        entry: &TaskEntry,
+        advance_overall_on_error: bool,
+        processed_after: usize,
+    ) -> bool {
+        let name = display_file_name(&entry.mirror.input_path).to_string();
+        if !self.prepare_entry_output(entry, &name) {
             if advance_overall_on_error {
                 let total = self.ctx.tasks.peek().len().max(1);
                 self.ctx
                     .overall_progress
-                    .set((index + 1) as f32 / total as f32);
+                    .set((processed_after as f32 / total as f32).clamp(0.0, 1.0));
             }
             return false;
         }
@@ -320,13 +347,19 @@ impl BatchRun {
         let outcome = run_single_task(
             &mut self.ctx,
             entry,
-            index,
             self.progress_tx.clone(),
             self.webcodecs_ok,
+            1,
         )
         .await;
         let cancelled = matches!(outcome, TaskOutcome::Cancelled);
         self.summary.record(&name, outcome);
+        if advance_overall_on_error {
+            let total = self.ctx.tasks.peek().len().max(1);
+            self.ctx
+                .overall_progress
+                .set((processed_after as f32 / total as f32).clamp(0.0, 1.0));
+        }
         cancelled
     }
 }
@@ -352,6 +385,7 @@ pub async fn run_tasks(
     };
 
     match scope {
+        #[cfg(target_arch = "wasm32")]
         RunScope::All => {
             let mut index = 0usize;
             // 动态读取队列长度：允许运行中拖入新文件
@@ -372,8 +406,10 @@ pub async fn run_tasks(
                     }
                     if is_probing(&run.ctx, index) && !*run.ctx.cancel.peek() {
                         let err = format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
-                        run.ctx.touch_entry(index, |e| e.error = Some(err.clone()));
-                        run.ctx.with_task(index, |t| t.status = Status::Alert);
+                        run.ctx
+                            .touch_entry_by_id(entry.id, |e| e.error = Some(err.clone()));
+                        run.ctx
+                            .with_task_by_id(entry.id, |t| t.status = Status::Alert);
                         run.summary.record(&name, TaskOutcome::Failed(err));
                         index += 1;
                     }
@@ -389,7 +425,7 @@ pub async fn run_tasks(
                     continue;
                 }
 
-                let cancelled = run.run_entry(&entry, index, true).await;
+                let cancelled = run.run_entry(&entry, true, index + 1).await;
                 if cancelled {
                     log::info!("queue cancelled at '{}'", entry.mirror.input_path);
                     break;
@@ -397,9 +433,189 @@ pub async fn run_tasks(
                 index += 1;
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        RunScope::All => {
+            use std::collections::HashSet;
+
+            let concurrency = usize::from(
+                run.ctx
+                    .settings
+                    .peek()
+                    .concurrency
+                    .clamp(crate::config::MIN_CONCURRENCY, crate::config::MAX_CONCURRENCY),
+            );
+            let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+            let (done_tx, mut done_rx) =
+                tokio::sync::mpsc::unbounded_channel::<(String, TaskOutcome)>();
+
+            let mut dispatched: HashSet<u64> = HashSet::new();
+            let mut skipped_done: HashSet<u64> = HashSet::new();
+            let mut probe_waited: HashMap<u64, std::time::Duration> = HashMap::new();
+            let mut in_flight: usize = 0;
+            let mut finished: usize = 0;
+
+            let update_overall = |ctx: &mut UiState, done_count: usize| {
+                let total = ctx.tasks.peek().len().max(1);
+                ctx.overall_progress
+                    .set((done_count as f32 / total as f32).clamp(0.0, 1.0));
+            };
+
+            loop {
+                while let Ok((name, outcome)) = done_rx.try_recv() {
+                    in_flight = in_flight.saturating_sub(1);
+                    if matches!(outcome, TaskOutcome::Cancelled) {
+                        run.summary.cancelled = true;
+                    } else {
+                        finished += 1;
+                    }
+                    run.summary.record(&name, outcome);
+                    update_overall(&mut run.ctx, skipped_done.len() + finished);
+                }
+
+                if *run.ctx.cancel.peek() {
+                    run.summary.cancelled = true;
+                    break;
+                }
+
+                // 每次扫描最新队列：允许运行中拖入新文件并自动纳入并行调度。
+                let snapshot: Vec<TaskEntry> = run.ctx.tasks.peek().clone();
+                let mut next_ready: Option<TaskEntry> = None;
+                let mut probing_ids: Vec<(u64, String)> = Vec::new();
+                for entry in snapshot {
+                    if dispatched.contains(&entry.id) {
+                        continue;
+                    }
+                    if entry.mirror.status == Status::Done {
+                        if skipped_done.insert(entry.id) {
+                            update_overall(&mut run.ctx, skipped_done.len() + finished);
+                        }
+                        continue;
+                    }
+                    if entry.mirror.status == Status::Probing {
+                        probing_ids.push((
+                            entry.id,
+                            display_file_name(&entry.mirror.input_path).to_string(),
+                        ));
+                        continue;
+                    }
+                    next_ready = Some(entry);
+                    break;
+                }
+
+                if let Some(entry) = next_ready {
+                    if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                        let name = display_file_name(&entry.mirror.input_path).to_string();
+                        dispatched.insert(entry.id);
+                        if !run.prepare_entry_output(&entry, &name) {
+                            drop(permit);
+                            finished += 1;
+                            update_overall(&mut run.ctx, skipped_done.len() + finished);
+                            continue;
+                        }
+                        in_flight += 1;
+                        let mut worker_ctx = run.ctx;
+                        let worker_progress = run.progress_tx.clone();
+                        let worker_done = done_tx.clone();
+                        let worker_webcodecs = run.webcodecs_ok;
+                        spawn(async move {
+                            let outcome = run_single_task(
+                                &mut worker_ctx,
+                                &entry,
+                                worker_progress,
+                                worker_webcodecs,
+                                concurrency,
+                            )
+                            .await;
+                            drop(permit);
+                            let _ = worker_done.send((name, outcome));
+                        });
+                        continue;
+                    }
+                    // 并发槽已满：等待任意在途任务结束或取消信号唤醒
+                    if let Some((name, outcome)) = done_rx.recv().await {
+                        in_flight = in_flight.saturating_sub(1);
+                        if matches!(outcome, TaskOutcome::Cancelled) {
+                            run.summary.cancelled = true;
+                        } else {
+                            finished += 1;
+                        }
+                        run.summary.record(&name, outcome);
+                        update_overall(&mut run.ctx, skipped_done.len() + finished);
+                    }
+                    continue;
+                }
+
+                if !probing_ids.is_empty() {
+                    // 等探测结束或任意在途任务完成
+                    let completed = tokio::select! {
+                        msg = done_rx.recv(), if in_flight > 0 => msg,
+                        _ = crate::timers::sleep(PROBE_POLL) => None,
+                    };
+                    if let Some((name, outcome)) = completed {
+                        in_flight = in_flight.saturating_sub(1);
+                        if matches!(outcome, TaskOutcome::Cancelled) {
+                            run.summary.cancelled = true;
+                        } else {
+                            finished += 1;
+                        }
+                        run.summary.record(&name, outcome);
+                        update_overall(&mut run.ctx, skipped_done.len() + finished);
+                    } else {
+                        for (id, name) in probing_ids {
+                            let waited = probe_waited
+                                .entry(id)
+                                .or_insert(std::time::Duration::ZERO);
+                            *waited += PROBE_POLL;
+                            if *waited >= PROBE_TIMEOUT {
+                                let err =
+                                    format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs());
+                                run.ctx
+                                    .touch_entry_by_id(id, |e| e.error = Some(err.clone()));
+                                run.ctx.with_task_by_id(id, |t| t.status = Status::Alert);
+                                dispatched.insert(id);
+                                finished += 1;
+                                run.summary.record(&name, TaskOutcome::Failed(err));
+                                update_overall(&mut run.ctx, skipped_done.len() + finished);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if in_flight == 0 {
+                    break;
+                }
+
+                // 还有在途任务：边等完成边以 50ms 节拍感知运行中新拖入的任务
+                let completed = tokio::select! {
+                    msg = done_rx.recv() => msg,
+                    _ = crate::timers::sleep(PROBE_POLL) => None,
+                };
+                if let Some((name, outcome)) = completed {
+                    in_flight = in_flight.saturating_sub(1);
+                    if matches!(outcome, TaskOutcome::Cancelled) {
+                        run.summary.cancelled = true;
+                    } else {
+                        finished += 1;
+                    }
+                    run.summary.record(&name, outcome);
+                    update_overall(&mut run.ctx, skipped_done.len() + finished);
+                }
+            }
+
+            // 取消退出前等全部在途 worker 清理半成品并回报完毕，再释放 running 锁
+            while in_flight > 0 {
+                if let Some((name, outcome)) = done_rx.recv().await {
+                    in_flight = in_flight.saturating_sub(1);
+                    run.summary.record(&name, outcome);
+                } else {
+                    break;
+                }
+            }
+        }
         RunScope::Single(target) => {
             if let Some(entry) = run.ctx.tasks.cloned().get(target).cloned() {
-                let cancelled = run.run_entry(&entry, target, false).await;
+                let cancelled = run.run_entry(&entry, false, 1).await;
                 if !cancelled && !run.output_toasted {
                     run.ctx.overall_progress.set(1.0);
                 }
@@ -412,7 +628,8 @@ pub async fn run_tasks(
     {
         run.ctx.push_toast(kind, msg);
     }
-    run.ctx.active_task.set(None);
+    run.ctx.active_task.set(Vec::new());
+    run.ctx.progress.set(HashMap::new());
     run.ctx.active_stage.set(None);
     run.ctx.cancel.set(false);
     run.ctx.running.set(false);
@@ -422,7 +639,7 @@ pub async fn run_tasks(
 async fn exec_attempt(
     ctx: &UiState,
     task_arc: &Arc<Mutex<Transcoder>>,
-    index: usize,
+    task_id: u64,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
     cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
     settings: &crate::config::Settings,
@@ -452,7 +669,7 @@ async fn exec_attempt(
                 }
                 last_sent = Some(now);
                 // 发送失败仅意味着接收端已关闭，忽略即可
-                let _ = tx.send(ProgressUpdate { index, pct });
+                let _ = tx.send(ProgressUpdate { task_id, pct });
             })
         })
         .await;
@@ -476,7 +693,7 @@ async fn exec_attempt(
         let engine = job.engine;
         let tx = progress_tx.clone();
         let on_progress = move |pct| {
-            let _ = tx.send(ProgressUpdate { index, pct });
+            let _ = tx.send(ProgressUpdate { task_id, pct });
         };
         // 穷尽匹配：Engine 类型一路保留，未知引擎串已不可能出现
         let out = match engine {
@@ -513,13 +730,12 @@ async fn exec_attempt(
 async fn run_single_task(
     ctx: &mut UiState,
     entry: &TaskEntry,
-    index: usize,
     progress_tx: tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
     webcodecs_ok: bool,
+    concurrency: usize,
 ) -> TaskOutcome {
+    let task_id = entry.id;
     let task_arc = Arc::clone(&entry.transcoder);
-    // input_path 在桌面是完整路径（Windows Path 两个分隔符都识别），在 wasm 是
-    // file.name（无分隔符）——std 语义都覆盖；非文件路径兜底回原串
     let input_path = &entry.mirror.input_path;
     let name = display_file_name(input_path);
 
@@ -556,11 +772,12 @@ async fn run_single_task(
         // UI 按实时值判超限颜色而 runner 按旧值判 Done —— 显示互相矛盾
         let settings = ctx.settings.peek().clone();
         let max_retry = settings.max_retry;
-        ctx.active_task.set(Some(crate::app::ActiveTask {
+        ctx.upsert_active_task(crate::app::ActiveTask {
+            id: task_id,
             name: name.to_string(),
             retry,
             max_retry,
-        }));
+        });
         let (video_limit, image_limit) = (settings.video_max_size(), settings.image_max_size());
         let video_max_size_kb = settings.video_max_size_kb;
         let image_max_size_kb = settings.image_max_size_kb;
@@ -570,13 +787,21 @@ async fn run_single_task(
         let duration_patch = settings.webm_duration_patch;
         let (video_w, video_h) = (settings.video_width, settings.video_height);
         let (image_w, image_h) = (settings.image_width, settings.image_height);
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_threads = threads_per_job(concurrency);
+        #[cfg(target_arch = "wasm32")]
+        let _ = concurrency;
 
-        ctx.with_task(index, |t| {
+        ctx.with_task_by_id(task_id, |t| {
             t.duration_factors = duration_factors;
             t.video_max_size_kb = video_max_size_kb;
             t.image_max_size_kb = image_max_size_kb;
             t.target_fps = target_fps;
             t.duration_patch = duration_patch;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                t.max_threads = max_threads;
+            }
             let (w, h) = if matches!(t.media_file.r#type(), Some(MediaType::Video(_))) {
                 (video_w, video_h)
             } else {
@@ -586,9 +811,11 @@ async fn run_single_task(
             t.target_height = h;
             t.status = Status::Processing;
         });
-        ctx.progress.set(None);
+        ctx.progress.with_mut(|map| {
+            map.remove(&task_id);
+        });
         ctx.active_stage.set(None);
-        ctx.touch_entry(index, |e| e.error = None);
+        ctx.touch_entry_by_id(task_id, |e| e.error = None);
         // 清除旧取消边沿后立即复查，防止清零与 watcher 首次轮询之间的点击丢失。
         if *ctx.cancel.peek() {
             cancelled = true;
@@ -599,14 +826,16 @@ async fn run_single_task(
         let result = exec_attempt(
             ctx,
             &task_arc,
-            index,
+            task_id,
             &progress_tx,
             &cancel_flag,
             &settings,
             webcodecs_ok,
         )
         .await;
-        ctx.progress.set(None);
+        ctx.progress.with_mut(|map| {
+            map.remove(&task_id);
+        });
         ctx.active_stage.set(None);
 
         let Ok(()) = result else {
@@ -623,8 +852,8 @@ async fn run_single_task(
                     t.discard_output();
                 }
                 let err_text = err.to_string();
-                ctx.touch_entry(index, |e| e.error = Some(err_text.clone()));
-                ctx.with_task(index, |t| t.status = Status::Alert);
+                ctx.touch_entry_by_id(task_id, |e| e.error = Some(err_text.clone()));
+                ctx.with_task_by_id(task_id, |t| t.status = Status::Alert);
                 outcome = TaskOutcome::Failed(err_text);
             }
             break 'attempt;
@@ -633,7 +862,7 @@ async fn run_single_task(
         // 查尺寸 → 调系数 → 决定重试/前进
         let mut size_err: Option<String> = None;
         let decision = ctx
-            .with_task(index, |t| match t.check_size() {
+            .with_task_by_id(task_id, |t| match t.check_size() {
                 Ok(_) => {
                     let excess = excess_for(
                         matches!(t.media_file.r#type(), Some(MediaType::Video(_))),
@@ -669,7 +898,7 @@ async fn run_single_task(
             })
             .unwrap_or(Decision::Advance);
         if let Some(msg) = size_err.clone() {
-            ctx.touch_entry(index, |e| e.error = Some(msg));
+            ctx.touch_entry_by_id(task_id, |e| e.error = Some(msg));
         }
 
         match decision {
@@ -679,9 +908,13 @@ async fn run_single_task(
                 continue 'attempt;
             }
             Decision::Advance => {
-                let total = ctx.tasks.peek().len().max(1);
-                ctx.overall_progress.set((index + 1) as f32 / total as f32);
-                if let Some(done) = ctx.tasks.cloned().get(index) {
+                let done = ctx
+                    .tasks
+                    .peek()
+                    .iter()
+                    .find(|e| e.id == task_id)
+                    .cloned();
+                if let Some(done) = done {
                     let kb = done
                         .mirror
                         .output_size
@@ -689,7 +922,7 @@ async fn run_single_task(
                     match done.mirror.status {
                         Status::Done => {
                             let ms = stopwatch.elapsed_ms();
-                            ctx.touch_entry(index, |e| e.elapsed_ms = Some(ms));
+                            ctx.touch_entry_by_id(task_id, |e| e.elapsed_ms = Some(ms));
                             log::info!("{name} -> {kb} in {:.1}s", ms as f64 / 1000.0);
                             outcome = TaskOutcome::Done;
                         }
@@ -710,14 +943,14 @@ async fn run_single_task(
         }
     }
 
+    ctx.clear_active_task(task_id);
     if cancelled {
         // 半成品输出直接清理，避免残留坏文件
         if let Ok(mut t) = task_arc.lock() {
             t.discard_output();
         }
-        ctx.progress.set(None);
         ctx.active_stage.set(None);
-        ctx.with_task(index, |t| t.status = Status::Pending);
+        ctx.with_task_by_id(task_id, |t| t.status = Status::Pending);
         return TaskOutcome::Cancelled;
     }
     outcome

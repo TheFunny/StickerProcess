@@ -9,6 +9,7 @@ use crate::transcoder::{Status, Transcoder};
 #[cfg(not(target_arch = "wasm32"))]
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -102,9 +103,10 @@ pub struct UndoSlot {
     pub removed: Vec<(usize, TaskEntry)>,
 }
 
-/// 当前正在运行的任务上下文（供进度条显示文件名与重试轮次）。
+/// 当前正在运行的任务上下文（供进度条显示文件名与重试轮次；桌面并行时可同时有多个）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveTask {
+    pub id: u64,
     pub name: String,
     pub retry: u8,
     pub max_retry: u8,
@@ -151,12 +153,13 @@ pub struct UiState {
     /// [桌面] 输出目录可写性探测缓存 `(dir, writable)`，由工具栏与设置面板共用。
     #[cfg(not(target_arch = "wasm32"))]
     pub dir_write_ok: Signal<Option<(String, bool)>>,
-    /// 行内转码进度 (任务下标, 0..=1)，仅 Processing 期间有值。
+    /// 行内转码进度 `task_id -> 0..=1`，仅 Processing 期间有值。
     /// 刻意不放进 TaskMirror：镜像随 tasks 信号整表订阅，10Hz 进度写入会把
-    /// TaskList/Summary/Toolbar/Preview 全部标脏重跑。
-    pub progress: Signal<Option<(usize, f32)>>,
-    /// 当前正在执行的任务上下文（文件名与重试轮次）。
-    pub active_task: Signal<Option<ActiveTask>>,
+    /// TaskList/Summary/Toolbar/Preview 全部标脏重跑。按稳定 task_id 索引，
+    /// 支持桌面多任务并行。
+    pub progress: Signal<HashMap<u64, f32>>,
+    /// 当前正在执行的任务列表（单并发时长度 ≤1，桌面并行时反映全部在途任务）。
+    pub active_task: Signal<Vec<ActiveTask>>,
     /// 当前阶段说明（例如首次加载 ffmpeg.wasm 核心）。
     pub active_stage: Signal<Option<&'static str>>,
     /// 取消标记：runner 在每次尝试前检查；运行中的任务经 cancel_flag 中断 ffmpeg。
@@ -200,6 +203,44 @@ impl UiState {
             }
             Some(out)
         })
+    }
+
+    /// 按稳定 `TaskEntry.id` 锁定任务并刷新镜像（并行调度不依赖可能漂移的下标）。
+    pub fn with_task_by_id<R>(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&mut Transcoder) -> R,
+    ) -> Option<R> {
+        let index = self.tasks.peek().iter().position(|e| e.id == id)?;
+        self.with_task(index, f)
+    }
+
+    /// 按稳定 `TaskEntry.id` 修改 UI 专属镜像字段（elapsed/error）。
+    pub fn touch_entry_by_id(&mut self, id: u64, f: impl FnOnce(&mut TaskMirror)) {
+        self.tasks.with_mut(|list| {
+            if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
+                f(&mut entry.mirror);
+            }
+        });
+    }
+
+    /// 登记或更新一个在途活动任务（供底部进度条汇总）。
+    pub fn upsert_active_task(&mut self, active: ActiveTask) {
+        self.active_task.with_mut(|list| {
+            if let Some(slot) = list.iter_mut().find(|a| a.id == active.id) {
+                *slot = active;
+            } else {
+                list.push(active);
+            }
+        });
+    }
+
+    /// 移除已结束的活动任务，并同步清掉其行内进度条目。
+    pub fn clear_active_task(&mut self, id: u64) {
+        self.active_task.with_mut(|list| list.retain(|a| a.id != id));
+        self.progress.with_mut(|map| {
+            map.remove(&id);
+        });
     }
 
     /// UI 专属镜像字段（elapsed/error）的唯一修改入口。

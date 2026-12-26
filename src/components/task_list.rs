@@ -71,21 +71,18 @@ pub fn TaskList() -> Element {
                 }
             }
             for (index, id) in rows {
-                TaskRow { key: "{id}", index }
+                TaskRow { key: "{id}", index, id }
             }
         }
     }
 }
 
 #[component]
-fn TaskRow(index: usize) -> Element {
+fn TaskRow(index: usize, id: u64) -> Element {
     let ctx = use_context::<UiState>();
-    // 按行派生进度：值不属于本行 → None，值不变不向下游广播——10Hz 进度
-    // 写入只唤醒正在转码那一行的 TaskRowView（hooks 先于早退无条件调用）
-    let pct = use_memo(move || {
-        let current = *ctx.progress.read();
-        current.filter(|(i, _)| *i == index).map(|(_, p)| p)
-    });
+    // 按行派生进度（以稳定 id 查表）：值不属于本行 → None，值不变不向下游广播——10Hz 进度
+    // 写入只唤醒正在转码那几行的 TaskRowView（hooks 先于早退无条件调用）
+    let pct = use_memo(move || ctx.progress.read().get(&id).copied());
     let entry = ctx.tasks.read().get(index).cloned();
     let Some(entry) = entry else { return rsx! {} };
 

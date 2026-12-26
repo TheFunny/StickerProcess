@@ -70,6 +70,7 @@ fn open_video_input(
     path: &Path,
     explicit_decoder: Option<&str>,
     multithreaded: bool,
+    max_threads: usize,
 ) -> Result<VideoInput, TranscodeError> {
     let ictx = ffmpeg::format::input(path)?;
     let istream = ictx
@@ -90,7 +91,11 @@ fn open_video_input(
     };
     let mut dec_ctx = ffmpeg::codec::Context::from_parameters(istream.parameters())?;
     if multithreaded {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let threads = if max_threads > 0 {
+            max_threads
+        } else {
+            std::thread::available_parallelism().map_or(2, |n| n.get())
+        };
         dec_ctx.set_threading(threading::Config {
             kind: threading::Type::Frame,
             count: threads,
@@ -415,7 +420,12 @@ impl Transcoder {
             .path()
             .ok_or(TranscodeError::InvalidInputPath)?
             .to_path_buf();
-        let mut input = open_video_input(&input_path, self.media_file.webm_decoder(), true)?;
+        let mut input = open_video_input(
+            &input_path,
+            self.media_file.webm_decoder(),
+            true,
+            self.max_threads,
+        )?;
 
         // 输出流的平均帧率：强制 fps 优先，否则沿用源流
         let fps = if self.target_fps > 0.0 {
@@ -528,7 +538,7 @@ impl Transcoder {
             .path()
             .ok_or(TranscodeError::InvalidInputPath)?
             .to_path_buf();
-        let mut input = open_video_input(&input_path, None, false)?;
+        let mut input = open_video_input(&input_path, None, false, 1)?;
 
         let mut iframe = VideoFrame::empty();
         let mut oframe = VideoFrame::empty();

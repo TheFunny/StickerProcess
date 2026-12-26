@@ -170,6 +170,9 @@ pub struct Transcoder {
     pub output_bytes: Option<Vec<u8>>,
     /// 是否在封装后给 webm 打时长补丁（设置 `webm_duration_patch`，默认 true）。
     pub duration_patch: bool,
+    /// 解码/编码线程配额（桌面并行转码时按 `cores / concurrency` 分摊；0 = 自动）。
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub max_threads: usize,
 }
 
 #[cfg(feature = "desktop")]
@@ -223,6 +226,7 @@ impl Transcoder {
             target_height: command::DEFAULT_RESOLUTION,
             output_bytes: None,
             duration_patch: true,
+            max_threads: 0,
         }
     }
 
