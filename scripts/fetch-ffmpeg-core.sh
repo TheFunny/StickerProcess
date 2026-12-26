@@ -19,15 +19,26 @@ dest="${1:-assets}"
 base="https://github.com/TheFunny/ffmpeg-core-st/releases/download/$TAG"
 
 mkdir -p "$dest"
+
+tmp_js="$dest/.ffmpeg-core-st.js.tmp.$$"
+tmp_wasm="$dest/.ffmpeg-core-st.wasm.tmp.$$"
+cleanup() {
+  rm -f "$tmp_js" "$tmp_wasm"
+}
+trap cleanup EXIT
+
 # 让 shell 负责写文件（重定向），curl 只写 stdout：Windows 下 curl 是原生程序，
 # 认不出 /mnt/d/... 或 /d/... 这类 MSYS/WSL 路径，直接 -o 到那种路径会失败。
-for name in ffmpeg-core-st.js ffmpeg-core-st.wasm; do
-  if ! curl -fsSL --retry 3 --retry-delay 2 "$base/$name" > "$dest/$name"; then
-    rm -f "$dest/$name"
-    echo "download failed: $base/$name" >&2
+# 先写临时文件并完成 SHA-256 校验后再原子 mv，防止校验失败时留下被篡改/损坏文件。
+download_to() { # <name> <tmp_path>
+  if ! curl -fsSL --retry 3 --retry-delay 2 "$base/$1" > "$2"; then
+    echo "download failed: $base/$1" >&2
     exit 1
   fi
-done
+}
+
+download_to "ffmpeg-core-st.js" "$tmp_js"
+download_to "ffmpeg-core-st.wasm" "$tmp_wasm"
 
 verify() { # <file> <expected sha256>
   local got
@@ -51,6 +62,8 @@ file_size() {
   stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null || wc -c < "$1" | tr -d ' '
 }
 
-verify "$dest/ffmpeg-core-st.js" "$SHA_JS"
-verify "$dest/ffmpeg-core-st.wasm" "$SHA_WASM"
+verify "$tmp_js" "$SHA_JS"
+verify "$tmp_wasm" "$SHA_WASM"
+mv -f "$tmp_js" "$dest/ffmpeg-core-st.js"
+mv -f "$tmp_wasm" "$dest/ffmpeg-core-st.wasm"
 echo "ffmpeg core $TAG ok: wasm $(file_size "$dest/ffmpeg-core-st.wasm") bytes"
