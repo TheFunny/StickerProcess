@@ -1,11 +1,12 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const test = require("node:test");
+const vm = require("node:vm");
 
 const source = fs.readFileSync("assets/ffmpeg-engine.js", "utf8");
 
-// 浏览器桩：返回可供断言的共享状态（实例/blob URL/撤销/下载次数）。
-function fakeBrowser({ loadFails = 0 } = {}) {
+// 隔离的浏览器 VM 沙箱：每次测试独立上下文，避免 global 污染与跨测试串扰。
+function createSandbox({ loadFails = 0, execCode = 0, href = "http://localhost/index.html", fetchImpl } = {}) {
   const state = { instances: [], objectUrls: [], revoked: [], fetches: 0 };
   let loads = 0;
 
@@ -15,6 +16,7 @@ function fakeBrowser({ loadFails = 0 } = {}) {
       this.coreURL = null;
       this.wasmURL = null;
       this.deleted = [];
+      this.listeners = new Map();
       state.instances.push(this);
     }
     async load({ coreURL, wasmURL }) {
@@ -30,50 +32,68 @@ function fakeBrowser({ loadFails = 0 } = {}) {
     }
     async exec(args) {
       this.lastArgs = args;
-      return 0;
+      return execCode;
     }
     async readFile() { return new Uint8Array([1]); }
-    on() {}
-    off() {}
+    on(event, fn) {
+      if (!this.listeners.has(event)) this.listeners.set(event, new Set());
+      this.listeners.get(event).add(fn);
+    }
+    off(event, fn) {
+      this.listeners.get(event)?.delete(fn);
+    }
     async deleteFile(name) { this.deleted.push(name); }
     terminate() { this.terminated = true; }
   }
 
-  global.window = global;
-  global.location = { href: "http://localhost/index.html" };
-  global.FFmpegWASM = { FFmpeg: FakeFFmpeg };
-  global.fetch = async () => {
-    state.fetches += 1;
-    return new Response(new Uint8Array([1]), {
-      status: 200,
-      headers: { "Content-Length": "1" },
-    });
-  };
-  URL.createObjectURL = () => {
-    const url = `blob:test-${state.objectUrls.length + 1}`;
-    state.objectUrls.push(url);
-    return url;
-  };
-  URL.revokeObjectURL = (url) => state.revoked.push(url);
+  class FakeURL extends URL {
+    static createObjectURL() {
+      const url = `blob:test-${state.objectUrls.length + 1}`;
+      state.objectUrls.push(url);
+      return url;
+    }
+    static revokeObjectURL(url) {
+      state.revoked.push(url);
+    }
+  }
 
-  (0, eval)(source);
-  return state;
+  const sandbox = {
+    AbortController,
+    Blob,
+    Response,
+    URL: FakeURL,
+    setTimeout,
+    clearTimeout,
+    location: { href },
+    FFmpegWASM: { FFmpeg: FakeFFmpeg },
+    fetch: fetchImpl || (async () => {
+      state.fetches += 1;
+      return new Response(new Uint8Array([1]), {
+        status: 200,
+        headers: { "Content-Length": "1" },
+      });
+    }),
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  assert.equal(typeof sandbox.stickerFfmpegReady, "function");
+  return { w: sandbox, state, FakeFFmpeg };
 }
 
 test("cancel drops the poisoned instance but keeps the downloaded core", async () => {
-  const s = fakeBrowser();
-  while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
+  const { w, state: s } = createSandbox();
 
-  await global.stickerFfmpegReady(() => {});
+  await w.stickerFfmpegReady(() => {});
   assert.deepEqual(
     { instances: s.instances.length, fetches: s.fetches, objectUrls: s.objectUrls.length, revoked: s.revoked.length },
     { instances: 1, fetches: 2, objectUrls: 2, revoked: 0 },
     "first load downloads core js + wasm once and keeps both Blob URLs for reuse",
   );
 
-  global.stickerFfmpegCancel();
+  w.stickerFfmpegCancel();
   const vf = "scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos";
-  const out = await global.stickerFfmpegTranscode(
+  const out = await w.stickerFfmpegTranscode(
     new Uint8Array([1]).buffer,
     "retry.gif",
     1000,
@@ -101,7 +121,7 @@ test("cancel drops the poisoned instance but keeps the downloaded core", async (
   assert.equal(s.instances[1].lastArgs[s.instances[1].lastArgs.indexOf("-bufsize") + 1], "1500");
 
   // 空 vf（0×0 原分辨率）必须省略 -vf
-  await global.stickerFfmpegTranscode(
+  await w.stickerFfmpegTranscode(
     new Uint8Array([1]).buffer,
     "orig.gif",
     1000,
@@ -117,28 +137,26 @@ test("cancel drops the poisoned instance but keeps the downloaded core", async (
 });
 
 test("a failed core load revokes both Blob URLs and re-downloads next time", async () => {
-  const s = fakeBrowser({ loadFails: 1 });
-  while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
+  const { w, state: s } = createSandbox({ loadFails: 1 });
 
-  await assert.rejects(() => global.stickerFfmpegReady(() => {}), /core load failed/);
+  await assert.rejects(() => w.stickerFfmpegReady(() => {}), /core load failed/);
   assert.deepEqual(s.revoked, s.objectUrls, "a failed load must release its Blob URLs");
 
-  await global.stickerFfmpegReady(() => {});
+  await w.stickerFfmpegReady(() => {});
   assert.equal(s.fetches, 4, "recovery must re-download the discarded core");
   assert.equal(s.objectUrls.length, 4);
   assert.equal(s.instances.length, 2);
 });
 
 test("uses fixed safe virtual FS input names without colliding with out.webm", async () => {
-  const s = fakeBrowser();
-  while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
+  const { w, state: s } = createSandbox();
 
   for (const [raw, expected] of [
     ["out.webm", "in.webm"],
     ["-flag.gif", "in.gif"],
     ["clip:1.apng", "in.apng"],
   ]) {
-    await global.stickerFfmpegTranscode(
+    await w.stickerFfmpegTranscode(
       new Uint8Array([1]).buffer,
       raw,
       1000,
@@ -159,44 +177,110 @@ test("uses fixed safe virtual FS input names without colliding with out.webm", a
   }
 });
 
+test("passes webm decoder before -i, emits -r for fps, and cleans up on non-zero exit", async () => {
+  const { w, state: s } = createSandbox({ execCode: 1 });
+
+  await assert.rejects(
+    () =>
+      w.stickerFfmpegTranscode(
+        new Uint8Array([1]).buffer,
+        "alpha.webm",
+        1000,
+        26,
+        1500,
+        15,
+        "yuva420p",
+        "libvpx-vp9",
+        "",
+        () => {},
+      ),
+    /ffmpeg exited 1/,
+  );
+
+  const inst = s.instances[0];
+  const args = inst.lastArgs;
+  const inputIdx = args.indexOf("-i");
+  assert.equal(args[0], "-c:v");
+  assert.equal(args[1], "libvpx-vp9");
+  assert.ok(inputIdx > 1, "input decoder must precede -i");
+  const fpsIdx = args.indexOf("-r");
+  assert.notEqual(fpsIdx, -1);
+  assert.equal(args[fpsIdx + 1], "15");
+  assert.equal(inst.listeners.get("progress")?.size ?? 0, 0, "progress listener must be removed in finally");
+  assert.deepEqual(inst.deleted, ["in.webm", "out.webm"], "virtual FS files must be cleaned up on failure");
+});
+
 test("rejects HTTP 404 and HTML SPA fallback without creating Blob URLs", async () => {
   for (const [status, contentType] of [
     [404, "text/plain"],
     [200, "text/html; charset=utf-8"],
   ]) {
-    const s = fakeBrowser();
-    global.fetch = async () => {
-      s.fetches += 1;
-      return new Response("not found", {
-        status,
-        headers: { "Content-Length": "9", "Content-Type": contentType },
-      });
-    };
-    while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
+    const { w, state: s } = createSandbox({
+      fetchImpl: async () => {
+        s.fetches += 1;
+        return new Response("not found", {
+          status,
+          headers: { "Content-Length": "9", "Content-Type": contentType },
+        });
+      },
+    });
 
-    await assert.rejects(() => global.stickerFfmpegReady(() => {}));
+    await assert.rejects(() => w.stickerFfmpegReady(() => {}));
     assert.equal(s.objectUrls.length, 0);
     assert.equal(s.instances.length, 0);
   }
 });
 
+test("cancel during core fetch aborts download and revokes partial Blob URLs", async () => {
+  let fetchCount = 0;
+  let onWasmFetchStarted;
+  const wasmFetchStarted = new Promise((r) => { onWasmFetchStarted = r; });
+
+  const { w, state: s } = createSandbox({
+    fetchImpl: async (_url, { signal } = {}) => {
+      fetchCount += 1;
+      s.fetches += 1;
+      if (fetchCount === 1) {
+        return new Response(new Uint8Array([1]), {
+          status: 200,
+          headers: { "Content-Length": "1", "Content-Type": "text/javascript" },
+        });
+      }
+      onWasmFetchStarted();
+      return new Promise((_res, rej) => {
+        signal.addEventListener("abort", () => rej(signal.reason || new Error("aborted")), { once: true });
+      });
+    },
+  });
+
+  const pending = w.stickerFfmpegReady(() => {});
+  await wasmFetchStarted;
+  w.stickerFfmpegCancel();
+
+  await assert.rejects(() => pending, /cancelled/);
+  assert.equal(s.objectUrls.length, 1, "first core js blob URL was created before cancel");
+  assert.deepEqual(s.revoked, s.objectUrls, "partial Blob URL must be revoked on fetch cancel");
+  assert.equal(s.instances.length, 0);
+});
+
 test("cancel during pending ff.load terminates late worker and keeps cached coreUrls", async () => {
-  const s = fakeBrowser();
   const requested = [];
-  global.location = { href: "http://localhost/StickerProcess/?x=a/b#/c/d" };
-  global.fetch = async (url) => {
-    requested.push(url);
-    s.fetches += 1;
-    return new Response(new Uint8Array([1]), {
-      status: 200,
-      headers: { "Content-Length": "1", "Content-Type": "application/wasm" },
-    });
-  };
+  const { w, state: s, FakeFFmpeg } = createSandbox({
+    href: "http://localhost/StickerProcess/?x=a/b#/c/d",
+    fetchImpl: async (url) => {
+      requested.push(url);
+      s.fetches += 1;
+      return new Response(new Uint8Array([1]), {
+        status: 200,
+        headers: { "Content-Length": "1", "Content-Type": "application/wasm" },
+      });
+    },
+  });
 
   let resolveFirstLoad;
-  const origLoad = global.FFmpegWASM.FFmpeg.prototype.load;
+  const origLoad = FakeFFmpeg.prototype.load;
   let loadCalls = 0;
-  global.FFmpegWASM.FFmpeg.prototype.load = function (opts) {
+  FakeFFmpeg.prototype.load = function (opts) {
     loadCalls += 1;
     if (loadCalls === 1) {
       this.coreURL = opts.coreURL;
@@ -206,17 +290,16 @@ test("cancel during pending ff.load terminates late worker and keeps cached core
     return origLoad.call(this, opts);
   };
 
-  while (!global.stickerFfmpegReady) await new Promise((resolve) => setTimeout(resolve, 0));
-  const pending = global.stickerFfmpegReady(() => {});
+  const pending = w.stickerFfmpegReady(() => {});
   while (!resolveFirstLoad) await new Promise((resolve) => setTimeout(resolve, 2));
 
-  global.stickerFfmpegCancel();
+  w.stickerFfmpegCancel();
   resolveFirstLoad();
   await assert.rejects(() => pending, /cancelled/);
   assert.equal(s.instances[0].terminated, true, "late-resolving cancelled worker must be terminated");
   assert.equal(s.revoked.length, 0, "valid coreUrls should remain cached after cancel");
 
-  await global.stickerFfmpegReady(() => {});
+  await w.stickerFfmpegReady(() => {});
   assert.equal(s.fetches, 2, "must reuse cached coreUrls instead of re-fetching");
   assert.deepEqual(requested, [
     "http://localhost/StickerProcess/ffmpeg-core-st.js",

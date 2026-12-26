@@ -133,3 +133,62 @@ test("createFetchHandler serves cache-first hits without hitting network and fal
   const offlineNav = await runEvent(navReq);
   assert.equal(offlineNav.body, "live:https://app.test/StickerProcess/");
 });
+
+test("createFetchHandler ignores non-GET/cross-origin requests and rejects uncached offline fetches", async () => {
+  const store = new Map();
+  const cachesApi = {
+    async open() {
+      return {
+        async match(req) {
+          const key = typeof req === "string" ? req : req.url;
+          return store.get(key) || undefined;
+        },
+        async put(req, res) {
+          const key = typeof req === "string" ? req : req.url;
+          store.set(key, res);
+        },
+      };
+    },
+  };
+
+  let fetches = 0;
+  const handler = createFetchHandler({
+    cachesApi,
+    fetchFn: async () => {
+      fetches += 1;
+      throw new Error("offline");
+    },
+    selfOrigin: "https://app.test",
+  });
+
+  // 非 GET 与跨源请求不得调用 respondWith
+  for (const request of [
+    { method: "POST", mode: "cors", url: "https://app.test/api" },
+    { method: "GET", mode: "cors", url: "https://cdn.other.test/a.js" },
+  ]) {
+    let responded = false;
+    handler({
+      request,
+      respondWith() { responded = true; },
+    });
+    assert.equal(responded, false);
+  }
+  assert.equal(fetches, 0);
+
+  // 未缓存的非导航资源离线时应透传网络错误
+  let offlinePromise;
+  handler({
+    request: { method: "GET", mode: "cors", url: "https://app.test/StickerProcess/ffmpeg-engine.js" },
+    respondWith(p) { offlinePromise = p; },
+  });
+  await assert.rejects(() => offlinePromise, /offline/);
+
+  // 离线导航命中 "./" app shell 兜底
+  store.set("./", { ok: true, body: "cached-shell" });
+  let navPromise;
+  handler({
+    request: { method: "GET", mode: "navigate", url: "https://app.test/StickerProcess/subroute" },
+    respondWith(p) { navPromise = p; },
+  });
+  assert.equal((await navPromise).body, "cached-shell");
+});

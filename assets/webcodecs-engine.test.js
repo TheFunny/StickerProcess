@@ -1,33 +1,55 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const test = require("node:test");
+const vm = require("node:vm");
 
 const source = fs.readFileSync("assets/webcodecs-engine.js", "utf8");
+
+// 跨 VM realm 的普通对象/数组原型与主上下文不同，`assert/strict` 比较前归一到主上下文。
+const plain = (v) => structuredClone(v);
+
+// 隔离的浏览器 VM 沙箱：每次测试按需注入 Web API 桩，彻底杜绝 global 串扰。
+function createSandbox(overrides = {}) {
+  class FakeURL extends URL {
+    static createObjectURL() { return "blob:fake"; }
+    static revokeObjectURL() {}
+  }
+
+  const sandbox = {
+    Blob,
+    Response,
+    URL: FakeURL,
+    setTimeout,
+    clearTimeout,
+    location: { href: "http://localhost/index.html" },
+    ...overrides,
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  return sandbox;
+}
 
 test("native probe sums every GIF frame and closes ImageDecoder", async () => {
   let decodedFrames = 0;
   let closed = 0;
-  class FakeImageDecoder {
-    constructor() {
-      this.tracks = {
-        ready: Promise.resolve(),
-        selectedTrack: { frameCount: 1000 },
-      };
-    }
-    async decode() {
-      decodedFrames += 1;
-      return { image: { duration: 1000, close() {} } };
-    }
-    close() { closed += 1; }
-  }
-  global.window = global;
-  global.ImageDecoder = FakeImageDecoder;
+  const w = createSandbox({
+    ImageDecoder: class {
+      constructor() {
+        this.tracks = {
+          ready: Promise.resolve(),
+          selectedTrack: { frameCount: 1000 },
+        };
+      }
+      async decode() {
+        decodedFrames += 1;
+        return { image: { duration: 1000, close() {} } };
+      }
+      close() { closed += 1; }
+    },
+  });
 
-  (0, eval)(source);
-  const result = await global.stickerNativeProbe(
-    "long.gif",
-    new Uint8Array([0]).buffer,
-  );
+  const result = await w.stickerNativeProbe("long.gif", new Uint8Array([0]).buffer);
 
   assert.equal(decodedFrames, 1000);
   assert.equal(closed, 1);
@@ -37,23 +59,22 @@ test("native probe sums every GIF frame and closes ImageDecoder", async () => {
 test("native probe sums APNG frame delays, flags apng, and closes decoder", async () => {
   const delays = [1e6, 3e6, 0.5e6];
   let closed = 0;
-  class FakeImageDecoder {
-    constructor() {
-      this.tracks = {
-        ready: Promise.resolve(),
-        selectedTrack: { frameCount: delays.length },
-      };
-    }
-    async decode({ frameIndex }) {
-      return { image: { duration: delays[frameIndex], close() {} } };
-    }
-    close() { closed += 1; }
-  }
-  global.window = global;
-  global.ImageDecoder = FakeImageDecoder;
+  const w = createSandbox({
+    ImageDecoder: class {
+      constructor() {
+        this.tracks = {
+          ready: Promise.resolve(),
+          selectedTrack: { frameCount: delays.length },
+        };
+      }
+      async decode({ frameIndex }) {
+        return { image: { duration: delays[frameIndex], close() {} } };
+      }
+      close() { closed += 1; }
+    },
+  });
 
-  (0, eval)(source);
-  const result = await global.stickerNativeProbe("anim.apng", new Uint8Array([0]).buffer);
+  const result = await w.stickerNativeProbe("anim.apng", new Uint8Array([0]).buffer);
 
   assert.equal(result.apng, true);
   assert.equal(closed, 1);
@@ -62,83 +83,116 @@ test("native probe sums APNG frame delays, flags apng, and closes decoder", asyn
 
 test("native probe leaves static png duration at 0", async () => {
   let closed = 0;
-  class FakeImageDecoder {
-    constructor() {
-      this.tracks = { ready: Promise.resolve(), selectedTrack: { frameCount: 1 } };
-    }
-    async decode() {
-      throw new Error("static png must not decode frames");
-    }
-    close() { closed += 1; }
-  }
-  global.window = global;
-  global.ImageDecoder = FakeImageDecoder;
+  const w = createSandbox({
+    ImageDecoder: class {
+      constructor() {
+        this.tracks = { ready: Promise.resolve(), selectedTrack: { frameCount: 1 } };
+      }
+      async decode() {
+        throw new Error("static png must not decode frames");
+      }
+      close() { closed += 1; }
+    },
+  });
 
-  (0, eval)(source);
-  const result = await global.stickerNativeProbe("still.png", new Uint8Array([0]).buffer);
+  const result = await w.stickerNativeProbe("still.png", new Uint8Array([0]).buffer);
 
   assert.equal(closed, 1);
-  assert.deepEqual(result, { duration: 0, apng: false });
+  assert.deepEqual(plain(result), { duration: 0, apng: false });
 });
 
 test("compatibility assets include the ffmpeg glue and handle slash in query/hash", async () => {
   const requested = [];
-  global.window = global;
-  global.location = { href: "http://localhost/StickerProcess/?foo=a/b#/x/y" };
-  global.fetch = async (url, options) => {
-    requested.push({ url, method: options.method });
-    return new Response(null, {
-      status: 200,
-      headers: { "Content-Length": "1", "Content-Type": "text/javascript" },
-    });
-  };
+  const w = createSandbox({
+    location: { href: "http://localhost/StickerProcess/?foo=a/b#/x/y" },
+    fetch: async (url, options) => {
+      requested.push({ url, method: options.method });
+      return new Response(null, {
+        status: 200,
+        headers: { "Content-Length": "1", "Content-Type": "text/javascript" },
+      });
+    },
+  });
 
-  (0, eval)(source);
-  const result = await global.stickerCompatAssets();
+  const result = await w.stickerCompatAssets();
 
-  assert.deepEqual(result.ffmpegMissing, []);
+  assert.deepEqual(plain(result.ffmpegMissing), []);
   assert.ok(requested.some(({ url }) => url === "http://localhost/StickerProcess/ffmpeg-engine.js"));
+});
+
+test("stickerWebcodecsProbeSupport reports capability details and vp9 support", async () => {
+  class FakeVideoElement {}
+  FakeVideoElement.prototype.requestVideoFrameCallback = () => {};
+  class FakeOffscreenCanvas {}
+  FakeOffscreenCanvas.prototype.convertToBlob = async () => new Blob();
+
+  const full = createSandbox({
+    VideoEncoder: { isConfigSupported: async () => ({ supported: true }) },
+    WebMMuxer: {},
+    HTMLVideoElement: FakeVideoElement,
+    ImageDecoder: class {},
+    OffscreenCanvas: FakeOffscreenCanvas,
+  });
+  assert.deepEqual(plain(await full.stickerWebcodecsProbeSupport()), {
+    videoEncoder: true,
+    muxer: true,
+    rvfc: true,
+    imageDecoder: true,
+    offscreenCanvas: true,
+    vp9_8bit: true,
+  });
+
+  // 缺 VideoEncoder/rVFC/ImageDecoder/OffscreenCanvas 时各项准确报 false
+  const minimal = createSandbox({});
+  assert.deepEqual(plain(await minimal.stickerWebcodecsProbeSupport()), {
+    videoEncoder: false,
+    muxer: false,
+    rvfc: false,
+    imageDecoder: false,
+    offscreenCanvas: false,
+    vp9_8bit: false,
+  });
 });
 
 test("image transcode upscales small inputs, handles 0, keeps odd dimensions, and closes decoder", async () => {
   let canvasSize = null;
   let closed = 0;
   let imgDims = { w: 200, h: 100 };
-  global.window = global;
-  global.ImageDecoder = class {
-    constructor() { this.tracks = { ready: Promise.resolve() }; }
-    async decode() {
-      return { image: { displayWidth: imgDims.w, displayHeight: imgDims.h, close() {} } };
-    }
-    close() { closed += 1; }
-  };
-  global.OffscreenCanvas = class {
-    constructor(w, h) { canvasSize = { w, h }; }
-    getContext() { return { drawImage() {} }; }
-    async convertToBlob() { return { async arrayBuffer() { return new Uint8Array([1]).buffer; } }; }
-  };
+  const w = createSandbox({
+    ImageDecoder: class {
+      constructor() { this.tracks = { ready: Promise.resolve() }; }
+      async decode() {
+        return { image: { displayWidth: imgDims.w, displayHeight: imgDims.h, close() {} } };
+      }
+      close() { closed += 1; }
+    },
+    OffscreenCanvas: class {
+      constructor(width, height) { canvasSize = { w: width, h: height }; }
+      getContext() { return { drawImage() {} }; }
+      async convertToBlob() { return { async arrayBuffer() { return new Uint8Array([1]).buffer; } }; }
+    },
+  });
 
-  (0, eval)(source);
-  const bytes = new Uint8Array([1]);
+  const bytes = new Uint8Array([1]).buffer;
 
-  await global.stickerWebcodecsTranscode(bytes, "small.png", 0, 0, "image", 512, 512, () => {});
+  await w.stickerWebcodecsTranscode(bytes, "small.png", 0, 0, "image", 512, 512, () => {});
   assert.deepEqual(canvasSize, { w: 512, h: 256 }, "small image must upscale to fit 512x512");
 
-  await global.stickerWebcodecsTranscode(bytes, "w.png", 0, 0, "image", 512, 0, () => {});
+  await w.stickerWebcodecsTranscode(bytes, "w.png", 0, 0, "image", 512, 0, () => {});
   assert.deepEqual(canvasSize, { w: 512, h: 256 }, "width-only scaling");
 
-  await global.stickerWebcodecsTranscode(bytes, "h.png", 0, 0, "image", 0, 512, () => {});
+  await w.stickerWebcodecsTranscode(bytes, "h.png", 0, 0, "image", 0, 512, () => {});
   assert.deepEqual(canvasSize, { w: 1024, h: 512 }, "height-only scaling");
 
   imgDims = { w: 101, h: 73 };
-  await global.stickerWebcodecsTranscode(bytes, "odd.png", 0, 0, "image", 0, 0, () => {});
+  await w.stickerWebcodecsTranscode(bytes, "odd.png", 0, 0, "image", 0, 0, () => {});
   assert.deepEqual(canvasSize, { w: 101, h: 73 }, "0x0 image keeps exact odd dimensions");
   assert.equal(closed, 4);
 });
 
 test("video transcode enforces fps, reuses OffscreenCanvas, and waits for in-flight final frame on onended", async () => {
   let canvasesCreated = 0;
-  let encodedTimestamps = [];
+  const encodedTimestamps = [];
   let flushed = false;
   let videoEl = null;
   const rvfcs = [];
@@ -157,44 +211,42 @@ test("video transcode enforces fps, reuses OffscreenCanvas, and waits for in-fli
     load() {}
   }
 
-  global.window = global;
-  global.URL.createObjectURL = () => "blob:fake-mp4";
-  global.URL.revokeObjectURL = () => {};
-  global.document = { createElement: () => new FakeVideoElement() };
-  global.OffscreenCanvas = class {
-    constructor() { canvasesCreated += 1; }
-    getContext() { return { clearRect() {}, drawImage() {} }; }
-  };
-  global.createImageBitmap = async () => {
-    await new Promise((r) => setTimeout(r, 15));
-    return { close() {} };
-  };
-  global.VideoFrame = class {
-    constructor(_src, opts) { this.timestamp = opts.timestamp; }
-    close() {}
-  };
-  global.VideoEncoder = class {
-    static async isConfigSupported() { return { supported: true }; }
-    constructor(init) { this.output = init.output; this.encodeQueueSize = 0; }
-    configure() {}
-    encode(vf) {
-      assert.equal(flushed, false, "must not flush before in-flight final frame encodes");
-      encodedTimestamps.push(vf.timestamp);
-    }
-    async flush() { flushed = true; }
-    close() { this.state = "closed"; }
-  };
-  global.WebMMuxer = {
-    ArrayBufferTarget: class { constructor() { this.buffer = new Uint8Array([9, 9]).buffer; } },
-    Muxer: class {
-      constructor(opts) { this.target = opts.target; }
-      addVideoChunk() {}
-      finalize() {}
+  const w = createSandbox({
+    document: { createElement: () => new FakeVideoElement() },
+    OffscreenCanvas: class {
+      constructor() { canvasesCreated += 1; }
+      getContext() { return { clearRect() {}, drawImage() {} }; }
     },
-  };
+    createImageBitmap: async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { close() {} };
+    },
+    VideoFrame: class {
+      constructor(_src, opts) { this.timestamp = opts.timestamp; }
+      close() {}
+    },
+    VideoEncoder: class {
+      static async isConfigSupported() { return { supported: true }; }
+      constructor(init) { this.output = init.output; this.encodeQueueSize = 0; }
+      configure() {}
+      encode(vf) {
+        assert.equal(flushed, false, "must not flush before in-flight final frame encodes");
+        encodedTimestamps.push(vf.timestamp);
+      }
+      async flush() { flushed = true; }
+      close() { this.state = "closed"; }
+    },
+    WebMMuxer: {
+      ArrayBufferTarget: class { constructor() { this.buffer = new Uint8Array([9, 9]).buffer; } },
+      Muxer: class {
+        constructor(opts) { this.target = opts.target; }
+        addVideoChunk() {}
+        finalize() {}
+      },
+    },
+  });
 
-  (0, eval)(source);
-  const promise = global.stickerWebcodecsTranscode(
+  const promise = w.stickerWebcodecsTranscode(
     new Uint8Array([1]).buffer,
     "clip.mp4",
     500000,
@@ -224,65 +276,128 @@ test("video transcode enforces fps, reuses OffscreenCanvas, and waits for in-fli
   assert.equal(flushed, true);
 });
 
-test("native probe resolves Chrome Infinity duration webm via seek fallback", async () => {
-  global.window = global;
-  global.URL.createObjectURL = () => "blob:inf-webm";
-  global.URL.revokeObjectURL = () => {};
-  global.document = {
-    createElement: () => {
-      let time = 0;
-      const el = {
-        preload: "",
-        duration: Infinity,
-        set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
-        get currentTime() { return time; },
-        set currentTime(val) {
-          if (val > 1e5) {
-            time = 2.75;
-            el.duration = 2.75;
-            setTimeout(() => el.onseeked?.(), 0);
-          }
-        },
-      };
-      return el;
-    },
-  };
+test("stickerWebcodecsCancel aborts active video playback and releases resources", async () => {
+  let encoderClosed = 0;
+  let revoked = 0;
+  let srcRemoved = false;
+  const rvfcs = [];
 
-  (0, eval)(source);
-  const res = await global.stickerNativeProbe("stream.webm", new Uint8Array([1]).buffer);
-  assert.deepEqual(res, { duration: 2.75, apng: false });
-});
-
-test("native probe falls back to binary GIF parser when ImageDecoder is unavailable", async () => {
-  const prevDecoder = global.ImageDecoder;
-  global.ImageDecoder = undefined;
-  global.window = global;
-  try {
-    // Minimal GIF89a with 2 frames: 50cs (0.5s) + 0cs (0.1s fallback), plus fake 21 F9 inside image data
-    const gif = new Uint8Array([
-      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
-      1, 0, 1, 0, 0x00, 0, 0,             // LSD (no GCT)
-      0x21, 0xf9, 4, 0, 50, 0, 0, 0,      // GCE: delay = 50cs = 0.5s
-      0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,    // Image descriptor 1
-      2, 2, 0x21, 0xf9, 0,                // LZW min=2, 1 sub-block containing 21 F9, terminator
-      0x21, 0xf9, 4, 0, 0, 0, 0, 0,       // GCE: delay = 0cs -> 0.1s fallback
-      0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,    // Image descriptor 2
-      2, 1, 0x00, 0,                      // LZW data
-      0x3b,                               // Trailer
-    ]);
-    (0, eval)(source);
-    const res = await global.stickerNativeProbe("safari.gif", gif);
-    assert.equal(res.apng, false);
-    assert.ok(Math.abs(res.duration - 0.6) < 1e-9, `expected 0.6s, got ${res.duration}`);
-  } finally {
-    global.ImageDecoder = prevDecoder;
+  class FakeURL extends URL {
+    static createObjectURL() { return "blob:cancel-mp4"; }
+    static revokeObjectURL() { revoked += 1; }
   }
+
+  class FakeVideoElement {
+    constructor() {
+      this.videoWidth = 100;
+      this.videoHeight = 100;
+      this.duration = 5.0;
+      setTimeout(() => { this.onloadedmetadata?.(); }, 0);
+    }
+    requestVideoFrameCallback(cb) { rvfcs.push(cb); }
+    play() { return Promise.resolve(); }
+    removeAttribute(attr) { if (attr === "src") srcRemoved = true; }
+    load() {}
+  }
+
+  const w = createSandbox({
+    URL: FakeURL,
+    document: { createElement: () => new FakeVideoElement() },
+    OffscreenCanvas: class {
+      getContext() { return { clearRect() {}, drawImage() {} }; }
+    },
+    VideoEncoder: class {
+      static async isConfigSupported() { return { supported: true }; }
+      configure() {}
+      encode() {}
+      async flush() {}
+      close() { this.state = "closed"; encoderClosed += 1; }
+    },
+    WebMMuxer: {
+      ArrayBufferTarget: class { constructor() { this.buffer = new Uint8Array(0).buffer; } },
+      Muxer: class {
+        constructor(opts) { this.target = opts.target; }
+        addVideoChunk() {}
+        finalize() {}
+      },
+    },
+  });
+
+  const pending = w.stickerWebcodecsTranscode(
+    new Uint8Array([1]).buffer,
+    "long.mp4",
+    500000,
+    30,
+    "video",
+    512,
+    512,
+    () => {},
+  );
+  while (rvfcs.length === 0) await new Promise((r) => setTimeout(r, 2));
+
+  w.stickerWebcodecsCancel();
+  await assert.rejects(() => pending, /cancelled/);
+  assert.equal(encoderClosed, 1, "encoder must be closed on cancel");
+  assert.equal(revoked, 1, "object URL must be revoked on cancel");
+  assert.equal(srcRemoved, true, "video src must be detached on cancel");
 });
 
-test("native probe falls back to PNG chunk parser for APNG and static PNG without ImageDecoder", async () => {
-  const prevDecoder = global.ImageDecoder;
-  global.ImageDecoder = undefined;
-  global.window = global;
+test("native probe resolves Chrome Infinity duration webm via seek fallback", async () => {
+  const w = createSandbox({
+    document: {
+      createElement: () => {
+        let time = 0;
+        const el = {
+          preload: "",
+          duration: Infinity,
+          set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+          get currentTime() { return time; },
+          set currentTime(val) {
+            if (val > 1e5) {
+              time = 2.75;
+              el.duration = 2.75;
+              setTimeout(() => el.onseeked?.(), 0);
+            }
+          },
+        };
+        return el;
+      },
+    },
+  });
+
+  const res = await w.stickerNativeProbe("stream.webm", new Uint8Array([1]).buffer);
+  assert.deepEqual(plain(res), { duration: 2.75, apng: false });
+});
+
+test("native probe binary GIF parser skips GCT, LCT, extensions, and sub-blocks", async () => {
+  const w = createSandbox({});
+  // GIF89a with:
+  // - 2-color GCT (packed 0x80 -> 6 bytes)
+  // - Application extension containing decoy 21 F9 bytes
+  // - Frame 1: GCE 50cs (0.5s), 2-color LCT (0x80 -> 6 bytes), LZW sub-block with decoy 21 F9
+  // - Frame 2: GCE 0cs (0.1s fallback), no LCT
+  const gif = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+    1, 0, 1, 0, 0x80, 0, 0,             // LSD (GCT flag=1, size=2 entries)
+    0, 0, 0, 255, 255, 255,             // GCT (6 bytes)
+    0x21, 0xff, 3, 0x21, 0xf9, 0x04, 0, // Application extension with decoy 21 F9
+    0x21, 0xf9, 4, 0, 50, 0, 0, 0,      // GCE: delay = 50cs = 0.5s
+    0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x80, // Image descriptor 1 (LCT flag=1, 2 entries)
+    1, 2, 3, 4, 5, 6,                   // LCT (6 bytes)
+    2, 2, 0x21, 0xf9, 0,                // LZW min=2, 1 sub-block containing 21 F9, terminator
+    0x21, 0xf9, 4, 0, 0, 0, 0, 0,       // GCE: delay = 0cs -> 0.1s fallback
+    0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,    // Image descriptor 2
+    2, 1, 0x00, 0,                      // LZW data
+    0x3b,                               // Trailer
+  ]);
+
+  const res = await w.stickerNativeProbe("safari.gif", gif.buffer);
+  assert.equal(res.apng, false);
+  assert.ok(Math.abs(res.duration - 0.6) < 1e-9, `expected 0.6s, got ${res.duration}`);
+});
+
+test("native probe PNG chunk parser handles APNG, zero denominator, single-frame acTL, and static PNG", async () => {
+  const w = createSandbox({});
   const chunk = (type, payload) => {
     const out = new Uint8Array(12 + payload.length);
     const view = new DataView(out.buffer);
@@ -310,115 +425,100 @@ test("native probe falls back to PNG chunk parser for APNG and static PNG withou
     new DataView(p.buffer).setUint32(0, frames, false);
     return chunk("acTL", p);
   };
-  try {
-    (0, eval)(source);
-    const apng = concat(sig, actl(2), fctl(1, 2), fctl(25, 100), chunk("IEND", new Uint8Array(0)));
-    const animRes = await global.stickerNativeProbe("anim.png", apng);
-    assert.equal(animRes.apng, true);
-    assert.ok(Math.abs(animRes.duration - 0.75) < 1e-9, `expected 0.75s, got ${animRes.duration}`);
 
-    const still = concat(sig, chunk("IHDR", new Uint8Array(13)), chunk("IEND", new Uint8Array(0)));
-    const stillRes = await global.stickerNativeProbe("still.png", still);
-    assert.deepEqual(stillRes, { duration: 0, apng: false });
-  } finally {
-    global.ImageDecoder = prevDecoder;
-  }
+  // delay_den == 0 按 APNG 规范视作 100 -> 25/100 = 0.25s; 总计 0.5 + 0.25 = 0.75s
+  const apng = concat(sig, actl(2), fctl(1, 2), fctl(25, 0), chunk("IEND", new Uint8Array(0)));
+  const animRes = await w.stickerNativeProbe("anim.png", apng.buffer);
+  assert.equal(animRes.apng, true);
+  assert.ok(Math.abs(animRes.duration - 0.75) < 1e-9, `expected 0.75s, got ${animRes.duration}`);
+
+  // 单帧 acTL（num_frames == 1）不得判为动画
+  const singleFrame = concat(sig, actl(1), fctl(50, 100), chunk("IEND", new Uint8Array(0)));
+  assert.deepEqual(plain(await w.stickerNativeProbe("one.png", singleFrame.buffer)), {
+    duration: 0,
+    apng: false,
+  });
+
+  const still = concat(sig, chunk("IHDR", new Uint8Array(13)), chunk("IEND", new Uint8Array(0)));
+  assert.deepEqual(plain(await w.stickerNativeProbe("still.png", still.buffer)), {
+    duration: 0,
+    apng: false,
+  });
 });
 
 test("image transcode falls back to createImageBitmap and HTMLCanvasElement when ImageDecoder/OffscreenCanvas are missing", async () => {
-  const prevDecoder = global.ImageDecoder;
-  const prevOffscreen = global.OffscreenCanvas;
-  const prevBitmap = global.createImageBitmap;
-  const prevDoc = global.document;
-  global.ImageDecoder = undefined;
-  global.OffscreenCanvas = undefined;
   let bitmapClosed = 0;
   let canvasDims = null;
-  global.createImageBitmap = async () => ({
-    width: 1000,
-    height: 500,
-    close() { bitmapClosed += 1; },
-  });
-  global.document = {
-    createElement(tag) {
-      assert.equal(tag, "canvas");
-      const el = {
-        width: 0,
-        height: 0,
-        getContext() {
-          canvasDims = { w: el.width, h: el.height };
-          return { drawImage() {} };
-        },
-        toBlob(cb) {
-          cb({ async arrayBuffer() { return new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer; } });
-        },
-      };
-      return el;
+  const w = createSandbox({
+    createImageBitmap: async () => ({
+      width: 1000,
+      height: 500,
+      close() { bitmapClosed += 1; },
+    }),
+    document: {
+      createElement(tag) {
+        assert.equal(tag, "canvas");
+        const el = {
+          width: 0,
+          height: 0,
+          getContext() {
+            canvasDims = { w: el.width, h: el.height };
+            return { drawImage() {} };
+          },
+          toBlob(cb) {
+            cb({ async arrayBuffer() { return new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer; } });
+          },
+        };
+        return el;
+      },
     },
-  };
-  global.window = global;
-  try {
-    (0, eval)(source);
-    const out = await global.stickerWebcodecsTranscode(
-      new Uint8Array([1, 2, 3]),
-      "photo.jpg",
-      0,
-      0,
-      "image",
-      512,
-      512,
-      () => {},
-    );
-    assert.deepEqual(canvasDims, { w: 512, h: 256 });
-    assert.equal(bitmapClosed, 1);
-    assert.equal(out.byteLength, 4);
-  } finally {
-    global.ImageDecoder = prevDecoder;
-    global.OffscreenCanvas = prevOffscreen;
-    global.createImageBitmap = prevBitmap;
-    global.document = prevDoc;
-  }
+  });
+
+  const out = await w.stickerWebcodecsTranscode(
+    new Uint8Array([1, 2, 3]).buffer,
+    "photo.jpg",
+    0,
+    0,
+    "image",
+    512,
+    512,
+    () => {},
+  );
+  assert.deepEqual(canvasDims, { w: 512, h: 256 });
+  assert.equal(bitmapClosed, 1);
+  assert.equal(out.byteLength, 4);
 });
 
 test("native probe attaches 64x64 thumbnail data URL when canvas is available", async () => {
-  const prevDecoder = global.ImageDecoder;
-  const prevBitmap = global.createImageBitmap;
-  const prevDoc = global.document;
-  global.ImageDecoder = undefined;
   let thumbSize = null;
-  global.createImageBitmap = async () => ({
-    width: 200,
-    height: 100,
-    close() {},
-  });
-  global.document = {
-    createElement(tag) {
-      assert.equal(tag, "canvas");
-      const el = {
-        width: 0,
-        height: 0,
-        getContext() {
-          thumbSize = { w: el.width, h: el.height };
-          return { drawImage() {} };
-        },
-        toDataURL() {
-          return "data:image/png;base64,AAAA";
-        },
-      };
-      return el;
+  const w = createSandbox({
+    createImageBitmap: async () => ({
+      width: 200,
+      height: 100,
+      close() {},
+    }),
+    document: {
+      createElement(tag) {
+        assert.equal(tag, "canvas");
+        const el = {
+          width: 0,
+          height: 0,
+          getContext() {
+            thumbSize = { w: el.width, h: el.height };
+            return { drawImage() {} };
+          },
+          toDataURL() {
+            return "data:image/png;base64,AAAA";
+          },
+        };
+        return el;
+      },
     },
-  };
-  global.window = global;
-  try {
-    (0, eval)(source);
-    const res = await global.stickerNativeProbe("pic.jpg", new Uint8Array([1, 2, 3]));
-    assert.deepEqual(thumbSize, { w: 64, h: 32 });
-    assert.equal(res.thumb, "data:image/png;base64,AAAA");
-    assert.equal(res.duration, 0);
-    assert.equal(res.apng, false);
-  } finally {
-    global.ImageDecoder = prevDecoder;
-    global.createImageBitmap = prevBitmap;
-    global.document = prevDoc;
-  }
+  });
+
+  const res = await w.stickerNativeProbe("pic.jpg", new Uint8Array([1, 2, 3]).buffer);
+  assert.deepEqual(thumbSize, { w: 64, h: 32 });
+  assert.equal(res.thumb, "data:image/png;base64,AAAA");
+  assert.equal(res.duration, 0);
+  assert.equal(res.apng, false);
 });

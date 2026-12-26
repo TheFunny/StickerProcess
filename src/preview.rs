@@ -223,12 +223,13 @@ pub fn register(config: Config) -> Config {
 
 /// 协议入口：解析 query、核对队列白名单、构造响应。
 fn handle(request: HttpRequest<Vec<u8>>) -> HttpResponse<Cow<'static, [u8]>> {
-    handle_with(request, global_allowlist())
+    handle_with(request, global_allowlist(), thumb_cache())
 }
 
 fn handle_with(
     request: HttpRequest<Vec<u8>>,
     allowlist: &AllowList,
+    thumbs: &RwLock<ThumbCache>,
 ) -> HttpResponse<Cow<'static, [u8]>> {
     let Some(path) = query_param(request.uri().query(), "p").map(PathBuf::from) else {
         return not_found();
@@ -242,12 +243,12 @@ fn handle_with(
     };
     if query_param(request.uri().query(), "thumb").as_deref() == Some("1") {
         let key = normalize_path(&path);
-        if let Some(cached) = thumb_cache().read().ok().and_then(|g| g.get(&key)) {
+        if let Some(cached) = thumbs.read().ok().and_then(|g| g.get(&key)) {
             return full("image/png", cached);
         }
         return match crate::transcoder::render_video_thumbnail(&path, THUMB_DIM) {
             Ok(png) => {
-                if let Ok(mut cache) = thumb_cache().write() {
+                if let Ok(mut cache) = thumbs.write() {
                     cache.insert(key, png.clone());
                 }
                 full("image/png", png)
@@ -462,6 +463,14 @@ mod tests {
         builder.body(Vec::new()).unwrap()
     }
 
+    fn handle_test(
+        req: HttpRequest<Vec<u8>>,
+        allow: &AllowList,
+    ) -> HttpResponse<Cow<'static, [u8]>> {
+        let cache = RwLock::new(ThumbCache::new(8));
+        handle_with(req, allow, &cache)
+    }
+
     #[test]
     fn handle_bounds_full_and_range_responses() {
         // Range 分段只对视频生效（图片整文件，见 image_ignores_range_and_serves_full_file）
@@ -471,7 +480,7 @@ mod tests {
         let allow = AllowList::new();
         allow.insert(path);
 
-        let full = handle_with(request(path, None), &allow);
+        let full = handle_test(request(path, None), &allow);
         assert_eq!(full.status(), StatusCode::OK);
         assert_eq!(full.body().as_ref(), b"0123456789");
 
@@ -479,20 +488,20 @@ mod tests {
             .uri(format!("{}&v=12345", media_url(path)))
             .body(Vec::new())
             .unwrap();
-        let full_ver = handle_with(url_ver, &allow);
+        let full_ver = handle_test(url_ver, &allow);
         assert_eq!(full_ver.status(), StatusCode::OK);
         assert_eq!(full_ver.body().as_ref(), b"0123456789");
 
-        let partial = handle_with(request(path, Some("bytes=2-5")), &allow);
+        let partial = handle_test(request(path, Some("bytes=2-5")), &allow);
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(partial.body().as_ref(), b"2345");
         assert_eq!(partial.headers()[CONTENT_RANGE], "bytes 2-5/10");
 
-        let invalid = handle_with(request(path, Some("bytes=-5")), &allow);
+        let invalid = handle_test(request(path, Some("bytes=-5")), &allow);
         assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(invalid.headers()[CONTENT_RANGE], "bytes */10");
 
-        let malformed = handle_with(request(path, Some("bytes=0-abc")), &allow);
+        let malformed = handle_test(request(path, Some("bytes=0-abc")), &allow);
         assert_eq!(malformed.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(malformed.headers()[CONTENT_RANGE], "bytes */10");
 
@@ -501,9 +510,38 @@ mod tests {
             .set_len(MAX_FULL + 1)
             .unwrap();
         assert_eq!(
-            handle_with(request(path, None), &allow).status(),
+            handle_test(request(path, None), &allow).status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[test]
+    fn handle_edge_cases_missing_param_unsupported_ext_and_empty_range() {
+        let allow = AllowList::new();
+
+        // 缺少 p 参数 → 404
+        let no_param = HttpRequest::builder()
+            .uri(format!("{URL_PREFIX}media"))
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(handle_test(no_param, &allow).status(), StatusCode::NOT_FOUND);
+
+        // 白名单内但不支持的扩展名 → 404
+        let txt = crate::test_support::TempPath::file("preview_txt", "txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        allow.insert(txt.path());
+        assert_eq!(
+            handle_test(request(txt.path(), None), &allow).status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 0 字节视频带 Range → 416 + bytes */0
+        let empty = crate::test_support::TempPath::file("preview_empty", "webm");
+        std::fs::write(&empty, b"").unwrap();
+        allow.insert(empty.path());
+        let resp = handle_test(request(empty.path(), Some("bytes=0-0")), &allow);
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(resp.headers()[CONTENT_RANGE], "bytes */0");
     }
 
     /// 回归：单次响应封顶在 MAX_WINDOW——开区间与显式大 end 都不得展开成
@@ -539,7 +577,7 @@ mod tests {
         let allow = AllowList::new();
         allow.insert(&path);
         let req = HttpRequest::builder().uri(media_url(&path)).body(Vec::new()).unwrap();
-        let resp = handle_with(req, &allow);
+        let resp = handle_test(req, &allow);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().len(), (MAX_WINDOW + 1) as usize);
     }
@@ -557,7 +595,7 @@ mod tests {
             .header("range", "bytes=0-")
             .body(Vec::new())
             .unwrap();
-        let resp = handle_with(req, &allow);
+        let resp = handle_test(req, &allow);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().len(), (MAX_WINDOW + 1) as usize);
     }
@@ -575,15 +613,15 @@ mod tests {
         allow.insert(&allowed);
 
         assert_eq!(
-            handle_with(request(&secret, None), &allow).status(),
+            handle_test(request(&secret, None), &allow).status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            handle_with(request(&dir.join("missing.png"), None), &allow).status(),
+            handle_test(request(&dir.join("missing.png"), None), &allow).status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            handle_with(request(&dir.join("../secret.png"), None), &allow).status(),
+            handle_test(request(&dir.join("../secret.png"), None), &allow).status(),
             StatusCode::FORBIDDEN
         );
     }
@@ -600,8 +638,8 @@ mod tests {
         let allow = AllowList::new();
         allow.sync([&a, &b]);
         assert_eq!(allow.0.read().unwrap().resolved_cache.len(), 2);
-        assert_eq!(handle_with(request(&a, None), &allow).status(), StatusCode::OK);
-        assert_eq!(handle_with(request(&b, None), &allow).status(), StatusCode::OK);
+        assert_eq!(handle_test(request(&a, None), &allow).status(), StatusCode::OK);
+        assert_eq!(handle_test(request(&b, None), &allow).status(), StatusCode::OK);
 
         allow.sync([&b]);
         {
@@ -611,10 +649,10 @@ mod tests {
             assert!(!guard.resolved_cache.contains_key(&a));
         }
         assert_eq!(
-            handle_with(request(&a, None), &allow).status(),
+            handle_test(request(&a, None), &allow).status(),
             StatusCode::FORBIDDEN
         );
-        assert_eq!(handle_with(request(&b, None), &allow).status(), StatusCode::OK);
+        assert_eq!(handle_test(request(&b, None), &allow).status(), StatusCode::OK);
     }
 
     #[test]
@@ -625,7 +663,7 @@ mod tests {
         let allow = AllowList::new();
         allow.sync([&out]);
         std::fs::write(&out, b"webmdata").unwrap();
-        let resp = handle_with(request(&out, None), &allow);
+        let resp = handle_test(request(&out, None), &allow);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.body().as_ref(), b"webmdata");
     }
@@ -654,12 +692,13 @@ mod tests {
         std::fs::write(&input, crate::test_support::make_y4m(32, 32, 25, 1)).unwrap();
 
         let allow = AllowList::new();
+        let thumbs = RwLock::new(ThumbCache::new(8));
         let blocked_req = HttpRequest::builder()
             .uri(thumb_url(input.path()))
             .body(Vec::new())
             .unwrap();
         assert_eq!(
-            handle_with(blocked_req, &allow).status(),
+            handle_with(blocked_req, &allow, &thumbs).status(),
             StatusCode::FORBIDDEN
         );
 
@@ -668,10 +707,21 @@ mod tests {
             .uri(thumb_url(input.path()))
             .body(Vec::new())
             .unwrap();
-        let resp = handle_with(ok_req, &allow);
+        let resp = handle_with(ok_req, &allow, &thumbs);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()[CONTENT_TYPE], "image/png");
         assert_eq!(&resp.body()[..8], b"\x89PNG\r\n\x1a\n");
+
+        // 删除源文件后二次请求仍须命中缩略图缓存（且不污染全局单例缓存）
+        let cached_bytes = resp.body().to_vec();
+        std::fs::remove_file(input.path()).unwrap();
+        let hit_req = HttpRequest::builder()
+            .uri(thumb_url(input.path()))
+            .body(Vec::new())
+            .unwrap();
+        let hit_resp = handle_with(hit_req, &allow, &thumbs);
+        assert_eq!(hit_resp.status(), StatusCode::OK);
+        assert_eq!(hit_resp.body().as_ref(), cached_bytes.as_slice());
     }
 
     #[test]
