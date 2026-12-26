@@ -26,9 +26,10 @@ function createSandbox({ loadFails = 0, execCode = 0, href = "http://localhost/i
       this.coreURL = coreURL;
       this.wasmURL = wasmURL;
     }
-    async writeFile(name) {
+    async writeFile(name, data) {
       if (this.terminated) throw new Error("terminated instance reused");
       this.written = name;
+      this.writtenBytes = data;
     }
     async exec(args) {
       this.lastArgs = args;
@@ -305,4 +306,26 @@ test("cancel during pending ff.load terminates late worker and keeps cached core
     "http://localhost/StickerProcess/ffmpeg-core-st.js",
     "http://localhost/StickerProcess/ffmpeg-core-st.wasm",
   ]);
+});
+
+test("copies WASM-backed input bytes synchronously before awaiting loadCore", async () => {
+  const { w, state: s } = createSandbox();
+  const backing = new Uint8Array([10, 20, 30, 40]);
+  const promise = w.stickerFfmpegTranscode(
+    backing,
+    "clip.gif",
+    500000,
+    26,
+    750000,
+    0,
+    "yuva420p",
+    "",
+    "",
+    () => {},
+  );
+  // Mutate the caller's view immediately (simulating WASM linear memory growth / reuse)
+  backing.fill(0);
+  await promise;
+  assert.ok(s.instances[0].writtenBytes, "expected writtenBytes capture");
+  assert.deepEqual(Array.from(s.instances[0].writtenBytes), [10, 20, 30, 40]);
 });

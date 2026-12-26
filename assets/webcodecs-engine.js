@@ -231,18 +231,21 @@
   // 返回 { duration: 秒, apng: bool, thumb?: dataURL }。0/false 表示未知/否。
   // 优先用 ImageDecoder；Safari 等缺 ImageDecoder 的浏览器自动退回纯 JS 块解析。
   window.stickerNativeProbe = async (name, data) => {
+    // wasm 传入的 data 背靠线性内存，必须在首个 await 之前同步拷贝，防止并发
+    // memory.grow() 令后续 tryImageThumb / Blob 读到已 detach 的视图。
+    const buf = new Uint8Array(data).slice();
     try {
       const ext = extOf(name);
       if (ext === "gif") {
         let duration = 0;
         let thumb = "";
         if (typeof ImageDecoder !== "undefined") {
-          const decoded = await decodeAnimatedImageProbe(data, MIME_BY_EXT.gif, false);
+          const decoded = await decodeAnimatedImageProbe(buf, MIME_BY_EXT.gif, false);
           duration = decoded.duration;
           thumb = decoded.thumb;
         } else {
-          duration = probeGifDurationBytes(data);
-          thumb = await tryImageThumb(data, MIME_BY_EXT.gif);
+          duration = probeGifDurationBytes(buf);
+          thumb = await tryImageThumb(buf, MIME_BY_EXT.gif);
         }
         return thumb ? { duration, apng: false, thumb } : { duration, apng: false };
       }
@@ -252,26 +255,26 @@
         let thumb = "";
         if (typeof ImageDecoder !== "undefined") {
           // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
-          const decoded = await decodeAnimatedImageProbe(data, MIME_BY_EXT.png, true);
+          const decoded = await decodeAnimatedImageProbe(buf, MIME_BY_EXT.png, true);
           duration = decoded.duration;
           apng = decoded.animated;
           thumb = decoded.thumb;
         } else {
-          const parsed = probePngApngBytes(data);
+          const parsed = probePngApngBytes(buf);
           duration = parsed.duration;
           apng = parsed.apng;
         }
         if (!thumb && !apng) {
-          thumb = await tryImageThumb(data, MIME_BY_EXT.png);
+          thumb = await tryImageThumb(buf, MIME_BY_EXT.png);
         }
         return thumb ? { duration, apng, thumb } : { duration, apng };
       }
       if (ext === "jpg" || ext === "jpeg" || ext === "webp") {
-        const thumb = await tryImageThumb(data, MIME_BY_EXT[ext] || "image/png");
+        const thumb = await tryImageThumb(buf, MIME_BY_EXT[ext] || "image/png");
         return thumb ? { duration: 0, apng: false, thumb } : { duration: 0, apng: false };
       }
       if (ext === "mp4" || ext === "webm") {
-        const url = URL.createObjectURL(new Blob([data], { type: MIME_BY_EXT[ext] }));
+        const url = URL.createObjectURL(new Blob([buf], { type: MIME_BY_EXT[ext] }));
         try {
           const v = document.createElement("video");
           v.preload = "auto";

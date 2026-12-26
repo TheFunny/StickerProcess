@@ -145,11 +145,13 @@
     vf,
     onProgress,
   ) => {
+    // wasm 传入的 data 背靠 wasm.memory.buffer：任何 await 期间只要发生 memory.grow()
+    // 就会把原 ArrayBuffer detach，且 ffmpeg.wasm writeFile 会 transfer 所有权——
+    // 必须在第一个 await（loadCore）之前同步拷到独立 Uint8Array。
+    const inputBytes = new Uint8Array(data).slice();
     const ff = await loadCore();
     const inName = safeInputName(name);
-    // wasm 传入的 data 背靠 wasm 内存，不可 detach——ffmpeg.wasm writeFile 要
-    // transfer 所有权，必须先拷到独立 ArrayBuffer
-    await ff.writeFile(inName, new Uint8Array(data).slice());
+    await ff.writeFile(inName, inputBytes);
     // 单例跨任务复用：exec 结束必须 off，否则监听器随任务数累积，
     // 旧任务的 onProgress 持续向已完行发幽灵进度。
     const handler = ({ progress }) => onProgress(Math.min(progress, 1));
