@@ -228,7 +228,7 @@ pub fn Toolbar() -> Element {
                     class: "btn btn-danger run-slot",
                     disabled: cancelling,
                     title: "{cancel_title}",
-                    onclick: move |_| ctx.cancel.set(true),
+                    onclick: move |_| ctx.request_cancel(),
                     if cancelling { "{cancelling_label}" } else { "{cancel_label}" }
                 }
             } else {

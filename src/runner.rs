@@ -1,12 +1,12 @@
 //! 异步转码循环。
 //!
 //! 结构（Phase E3/E1）：
-//! - [`run_all`]：外层队列循环，逐任务调用 [`run_single_task`]
+//! - [`run_tasks`]：外层队列调度循环（基于 [`BatchScheduler`]），分派 [`run_single_task`]
 //! - [`run_single_task`]：单个任务的尝试循环（尺寸重试），返回 [`TaskOutcome`]
-//! - 取消：UI 的 cancel 信号经**每任务一个**的 watcher 置位任务内
-//!   `Arc<AtomicBool>`，ffmpeg 进程被 kill
+//! - 取消：由 `UiState::request_cancel` 同步置位当前批次共享的 `Arc<AtomicBool>`
+//!   （wasm 同步调用 `web::cancel_active`），引擎侧零轮询感知并中止
 //! - 实时进度：`Transcoder::run_with_progress` 经 mpsc 回传（接收端在
-//!   `UiState::start_run` 中按 ~10Hz 节流合并）
+//!   `spawn_progress_pump` 中按 ~10Hz 节流合并）
 //! - 错误为 `TranscodeError` 枚举；日志覆盖重试/系数调整/取消/完成
 
 use crate::app::{TaskEntry, TaskId, UiState};
@@ -18,8 +18,9 @@ use crate::transcoder::{
     Status, TranscodeError, TranscodeOptions, Transcoder, excess_for, shrunk_factor,
 };
 use dioxus::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 单个任务的实时进度更新（进度接收循环消费）。
@@ -106,17 +107,6 @@ pub(crate) fn spawn_progress_pump(
         }
     });
     progress_tx
-}
-
-/// RAII 守卫：离开作用域时自动取消后台取消监听任务，避免任何早退路径泄漏。
-struct TaskCancelGuard(Option<dioxus::core::Task>);
-
-impl Drop for TaskCancelGuard {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.cancel();
-        }
-    }
 }
 
 /// 平台无关的阻塞执行桥：桌面走 tokio spawn_blocking 线程池。
@@ -291,14 +281,6 @@ fn set_output_for_run(
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-#[cfg(target_arch = "wasm32")]
-fn is_probing(ctx: &UiState, index: usize) -> bool {
-    ctx.tasks
-        .peek()
-        .get(index)
-        .is_some_and(|e| e.mirror.status == Status::Probing)
-}
-
 /// 桌面端按并发度分摊每任务解码线程数，避免 N 个并行任务各自拉满 CPU 核心造成过度竞争。
 #[cfg(not(target_arch = "wasm32"))]
 fn threads_per_job(concurrency: usize) -> usize {
@@ -306,9 +288,114 @@ fn threads_per_job(concurrency: usize) -> usize {
     (cores / concurrency.max(1)).max(1)
 }
 
+struct QueueScan {
+    next_ready: Option<TaskEntry>,
+    probing: Vec<(TaskId, String)>,
+    newly_skipped: bool,
+}
+
+/// 批处理队列调度状态（桌面并行与 Web 串行共用）：
+/// - 按稳定 `TaskId` 追踪已分派/跳过任务，支持运行中动态追加；
+/// - 用真实 `Stopwatch` 记录每个 Probing 任务的开始时刻，避免并发完成打断 select 造成超时漂移。
+#[derive(Default)]
+struct BatchScheduler {
+    dispatched: HashSet<TaskId>,
+    skipped_done: HashSet<TaskId>,
+    probe_started: HashMap<TaskId, crate::timers::Stopwatch>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    in_flight: usize,
+    finished: usize,
+}
+
+impl BatchScheduler {
+    fn scan_queue(&mut self, snapshot: &[TaskEntry]) -> QueueScan {
+        let mut next_ready = None;
+        let mut probing = Vec::new();
+        let mut newly_skipped = false;
+        for entry in snapshot {
+            if self.dispatched.contains(&entry.id) {
+                continue;
+            }
+            if entry.mirror.status == Status::Done {
+                self.probe_started.remove(&entry.id);
+                if self.skipped_done.insert(entry.id) {
+                    newly_skipped = true;
+                }
+                continue;
+            }
+            if entry.mirror.status == Status::Probing {
+                self.probe_started
+                    .entry(entry.id)
+                    .or_insert_with(crate::timers::Stopwatch::start);
+                probing.push((
+                    entry.id,
+                    display_file_name(&entry.mirror.input_path).to_string(),
+                ));
+                continue;
+            }
+            self.probe_started.remove(&entry.id);
+            next_ready = Some(entry.clone());
+            break;
+        }
+        QueueScan {
+            next_ready,
+            probing,
+            newly_skipped,
+        }
+    }
+
+    fn mark_dispatched(&mut self, id: TaskId) {
+        self.dispatched.insert(id);
+        self.probe_started.remove(&id);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn mark_in_flight(&mut self) {
+        self.in_flight += 1;
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished += 1;
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn record_worker_done(&mut self, outcome: &TaskOutcome) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if !matches!(outcome, TaskOutcome::Cancelled) {
+            self.finished += 1;
+        }
+    }
+
+    fn take_timed_out_probes(
+        &mut self,
+        probing: &[(TaskId, String)],
+        timeout_ms: u64,
+    ) -> Vec<(TaskId, String)> {
+        let mut expired = Vec::new();
+        for (id, name) in probing {
+            if self
+                .probe_started
+                .get(id)
+                .is_some_and(|sw| sw.elapsed_ms() >= timeout_ms)
+            {
+                self.probe_started.remove(id);
+                self.dispatched.insert(*id);
+                self.finished += 1;
+                expired.push((*id, name.clone()));
+            }
+        }
+        expired
+    }
+
+    fn completed_count(&self) -> usize {
+        self.skipped_done.len() + self.finished
+    }
+}
+
 struct BatchRun {
     ctx: UiState,
     progress_tx: tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
+    cancel_flag: Arc<AtomicBool>,
     webcodecs_ok: bool,
     summary: BatchSummary,
     /// 输出目录失败每轮只弹一次 toast；其余行靠各自的 Alert + 错误详情呈现
@@ -316,6 +403,54 @@ struct BatchRun {
 }
 
 impl BatchRun {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+
+    fn update_overall(&mut self, completed: usize) {
+        let total = self.ctx.tasks.peek().len().max(1);
+        self.ctx
+            .overall_progress
+            .set((completed as f32 / total as f32).clamp(0.0, 1.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_completion(
+        &mut self,
+        scheduler: &mut BatchScheduler,
+        name: String,
+        outcome: TaskOutcome,
+    ) {
+        scheduler.record_worker_done(&outcome);
+        if matches!(outcome, TaskOutcome::Cancelled) {
+            self.summary.cancelled = true;
+        }
+        self.summary.record(&name, outcome);
+        self.update_overall(scheduler.completed_count());
+    }
+
+    fn fail_timed_out_probes(
+        &mut self,
+        scheduler: &mut BatchScheduler,
+        probing: &[(TaskId, String)],
+    ) -> bool {
+        let expired = scheduler.take_timed_out_probes(probing, PROBE_TIMEOUT.as_millis() as u64);
+        if expired.is_empty() {
+            return false;
+        }
+        let loc = self.ctx.locale();
+        let err = crate::i18n::tr!(loc, "runner.probe_timeout", secs = PROBE_TIMEOUT.as_secs())
+            .into_owned();
+        for (id, name) in expired {
+            self.ctx
+                .touch_entry(id, |e| e.error = Some(err.clone()));
+            self.ctx.with_task(id, |t| t.status = Status::Alert);
+            self.summary.record(&name, TaskOutcome::Failed(err.clone()));
+        }
+        self.update_overall(scheduler.completed_count());
+        true
+    }
+
     /// 为单任务分配输出路径（失败时标记 Alert 并记录一次 toast）。
     fn prepare_entry_output(&mut self, entry: &TaskEntry, name: &str) -> bool {
         let settings = self.ctx.settings.peek().clone();
@@ -348,10 +483,7 @@ impl BatchRun {
         let name = display_file_name(&entry.mirror.input_path).to_string();
         if !self.prepare_entry_output(entry, &name) {
             if advance_overall_on_error {
-                let total = self.ctx.tasks.peek().len().max(1);
-                self.ctx
-                    .overall_progress
-                    .set((processed_after as f32 / total as f32).clamp(0.0, 1.0));
+                self.update_overall(processed_after);
             }
             return false;
         }
@@ -360,6 +492,7 @@ impl BatchRun {
             &mut self.ctx,
             entry,
             self.progress_tx.clone(),
+            Arc::clone(&self.cancel_flag),
             self.webcodecs_ok,
             1,
         )
@@ -367,10 +500,7 @@ impl BatchRun {
         let cancelled = matches!(outcome, TaskOutcome::Cancelled);
         self.summary.record(&name, outcome);
         if advance_overall_on_error {
-            let total = self.ctx.tasks.peek().len().max(1);
-            self.ctx
-                .overall_progress
-                .set((processed_after as f32 / total as f32).clamp(0.0, 1.0));
+            self.update_overall(processed_after);
         }
         cancelled
     }
@@ -380,6 +510,7 @@ pub async fn run_tasks(
     ctx: UiState,
     progress_tx: tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
     scope: RunScope,
+    cancel_flag: Arc<AtomicBool>,
 ) {
     // WebCodecs VP9 caps：每次 Run 探一次（glue 已由探测阶段加载，毫秒级）；
     // 桌面恒 true（wasm 分发不执行，值无消费方）
@@ -391,6 +522,7 @@ pub async fn run_tasks(
     let mut run = BatchRun {
         ctx,
         progress_tx,
+        cancel_flag,
         webcodecs_ok,
         summary: BatchSummary::default(),
         output_toasted: false,
@@ -399,62 +531,42 @@ pub async fn run_tasks(
     match scope {
         #[cfg(target_arch = "wasm32")]
         RunScope::All => {
-            let mut index = 0usize;
-            // 动态读取队列长度：允许运行中拖入新文件
-            while let Some(entry) = run.ctx.tasks.cloned().get(index).cloned() {
-                if *run.ctx.cancel.peek() {
+            let mut scheduler = BatchScheduler::default();
+            // 动态扫描队列：允许运行中拖入新文件，按稳定 TaskId 去重调度
+            loop {
+                if run.is_cancelled() {
                     run.summary.cancelled = true;
                     break;
                 }
-                let name = display_file_name(&entry.mirror.input_path).to_string();
-                if matches!(entry.mirror.status, Status::Probing) {
-                    let mut waited = std::time::Duration::ZERO;
-                    while is_probing(&run.ctx, index)
-                        && !*run.ctx.cancel.peek()
-                        && waited < PROBE_TIMEOUT
-                    {
-                        crate::timers::sleep(PROBE_POLL).await;
-                        waited += PROBE_POLL;
+                let snapshot = run.ctx.tasks.peek().clone();
+                let scan = scheduler.scan_queue(&snapshot);
+                if scan.newly_skipped {
+                    run.update_overall(scheduler.completed_count());
+                }
+                if let Some(entry) = scan.next_ready {
+                    scheduler.mark_dispatched(entry.id);
+                    let cancelled = run
+                        .run_entry(&entry, true, scheduler.completed_count() + 1)
+                        .await;
+                    if cancelled {
+                        log::info!("queue cancelled at '{}'", entry.mirror.input_path);
+                        break;
                     }
-                    if is_probing(&run.ctx, index) && !*run.ctx.cancel.peek() {
-                        let loc = run.ctx.locale();
-                        let err = crate::i18n::tr!(
-                            loc,
-                            "runner.probe_timeout",
-                            secs = PROBE_TIMEOUT.as_secs()
-                        )
-                        .into_owned();
-                        run.ctx
-                            .touch_entry(entry.id, |e| e.error = Some(err.clone()));
-                        run.ctx
-                            .with_task(entry.id, |t| t.status = Status::Alert);
-                        run.summary.record(&name, TaskOutcome::Failed(err));
-                        index += 1;
-                    }
+                    scheduler.mark_finished();
                     continue;
                 }
-                // Done 不重跑（用户要重转走行内 Re-run）；整体进度按位次照常推进。
-                if entry.mirror.status == Status::Done {
-                    let total = run.ctx.tasks.peek().len().max(1);
-                    run.ctx
-                        .overall_progress
-                        .set((index + 1) as f32 / total as f32);
-                    index += 1;
+                if !scan.probing.is_empty() {
+                    if run.fail_timed_out_probes(&mut scheduler, &scan.probing) {
+                        continue;
+                    }
+                    crate::timers::sleep(PROBE_POLL).await;
                     continue;
                 }
-
-                let cancelled = run.run_entry(&entry, true, index + 1).await;
-                if cancelled {
-                    log::info!("queue cancelled at '{}'", entry.mirror.input_path);
-                    break;
-                }
-                index += 1;
+                break;
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         RunScope::All => {
-            use std::collections::HashSet;
-
             let concurrency = usize::from(
                 run.ctx
                     .settings
@@ -465,81 +577,47 @@ pub async fn run_tasks(
             let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
             let (done_tx, mut done_rx) =
                 tokio::sync::mpsc::unbounded_channel::<(String, TaskOutcome)>();
-
-            let mut dispatched: HashSet<TaskId> = HashSet::new();
-            let mut skipped_done: HashSet<TaskId> = HashSet::new();
-            let mut probe_waited: HashMap<TaskId, std::time::Duration> = HashMap::new();
-            let mut in_flight: usize = 0;
-            let mut finished: usize = 0;
-
-            let update_overall = |ctx: &mut UiState, done_count: usize| {
-                let total = ctx.tasks.peek().len().max(1);
-                ctx.overall_progress
-                    .set((done_count as f32 / total as f32).clamp(0.0, 1.0));
-            };
+            let mut scheduler = BatchScheduler::default();
 
             loop {
                 while let Ok((name, outcome)) = done_rx.try_recv() {
-                    in_flight = in_flight.saturating_sub(1);
-                    if matches!(outcome, TaskOutcome::Cancelled) {
-                        run.summary.cancelled = true;
-                    } else {
-                        finished += 1;
-                    }
-                    run.summary.record(&name, outcome);
-                    update_overall(&mut run.ctx, skipped_done.len() + finished);
+                    run.handle_completion(&mut scheduler, name, outcome);
                 }
 
-                if *run.ctx.cancel.peek() {
+                if run.is_cancelled() {
                     run.summary.cancelled = true;
                     break;
                 }
 
                 // 每次扫描最新队列：允许运行中拖入新文件并自动纳入并行调度。
                 let snapshot: Vec<TaskEntry> = run.ctx.tasks.peek().clone();
-                let mut next_ready: Option<TaskEntry> = None;
-                let mut probing_ids: Vec<(TaskId, String)> = Vec::new();
-                for entry in snapshot {
-                    if dispatched.contains(&entry.id) {
-                        continue;
-                    }
-                    if entry.mirror.status == Status::Done {
-                        if skipped_done.insert(entry.id) {
-                            update_overall(&mut run.ctx, skipped_done.len() + finished);
-                        }
-                        continue;
-                    }
-                    if entry.mirror.status == Status::Probing {
-                        probing_ids.push((
-                            entry.id,
-                            display_file_name(&entry.mirror.input_path).to_string(),
-                        ));
-                        continue;
-                    }
-                    next_ready = Some(entry);
-                    break;
+                let scan = scheduler.scan_queue(&snapshot);
+                if scan.newly_skipped {
+                    run.update_overall(scheduler.completed_count());
                 }
 
-                if let Some(entry) = next_ready {
+                if let Some(entry) = scan.next_ready {
                     if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                         let name = display_file_name(&entry.mirror.input_path).to_string();
-                        dispatched.insert(entry.id);
+                        scheduler.mark_dispatched(entry.id);
                         if !run.prepare_entry_output(&entry, &name) {
                             drop(permit);
-                            finished += 1;
-                            update_overall(&mut run.ctx, skipped_done.len() + finished);
+                            scheduler.mark_finished();
+                            run.update_overall(scheduler.completed_count());
                             continue;
                         }
-                        in_flight += 1;
+                        scheduler.mark_in_flight();
                         let mut worker_ctx = run.ctx;
                         let worker_progress = run.progress_tx.clone();
                         let worker_done = done_tx.clone();
+                        let worker_cancel = Arc::clone(&run.cancel_flag);
                         let worker_webcodecs = run.webcodecs_ok;
                         spawn(async move {
                             let outcome = run_single_task(
                                 &mut worker_ctx,
                                 &entry,
                                 worker_progress,
+                                worker_cancel,
                                 worker_webcodecs,
                                 concurrency,
                             )
@@ -549,63 +627,28 @@ pub async fn run_tasks(
                         });
                         continue;
                     }
-                    // 并发槽已满：等待任意在途任务结束或取消信号唤醒
+                    // 并发槽已满：等待任意在途任务结束（取消时在途 worker 会立即回报唤醒）
                     if let Some((name, outcome)) = done_rx.recv().await {
-                        in_flight = in_flight.saturating_sub(1);
-                        if matches!(outcome, TaskOutcome::Cancelled) {
-                            run.summary.cancelled = true;
-                        } else {
-                            finished += 1;
-                        }
-                        run.summary.record(&name, outcome);
-                        update_overall(&mut run.ctx, skipped_done.len() + finished);
+                        run.handle_completion(&mut scheduler, name, outcome);
                     }
                     continue;
                 }
 
-                if !probing_ids.is_empty() {
-                    // 等探测结束或任意在途任务完成
+                if !scan.probing.is_empty() {
+                    if run.fail_timed_out_probes(&mut scheduler, &scan.probing) {
+                        continue;
+                    }
                     let completed = tokio::select! {
-                        msg = done_rx.recv(), if in_flight > 0 => msg,
+                        msg = done_rx.recv(), if scheduler.in_flight > 0 => msg,
                         _ = crate::timers::sleep(PROBE_POLL) => None,
                     };
                     if let Some((name, outcome)) = completed {
-                        in_flight = in_flight.saturating_sub(1);
-                        if matches!(outcome, TaskOutcome::Cancelled) {
-                            run.summary.cancelled = true;
-                        } else {
-                            finished += 1;
-                        }
-                        run.summary.record(&name, outcome);
-                        update_overall(&mut run.ctx, skipped_done.len() + finished);
-                    } else {
-                        for (id, name) in probing_ids {
-                            let waited = probe_waited
-                                .entry(id)
-                                .or_insert(std::time::Duration::ZERO);
-                            *waited += PROBE_POLL;
-                            if *waited >= PROBE_TIMEOUT {
-                                let loc = run.ctx.locale();
-                                let err = crate::i18n::tr!(
-                                    loc,
-                                    "runner.probe_timeout",
-                                    secs = PROBE_TIMEOUT.as_secs()
-                                )
-                                .into_owned();
-                                run.ctx
-                                    .touch_entry(id, |e| e.error = Some(err.clone()));
-                                run.ctx.with_task(id, |t| t.status = Status::Alert);
-                                dispatched.insert(id);
-                                finished += 1;
-                                run.summary.record(&name, TaskOutcome::Failed(err));
-                                update_overall(&mut run.ctx, skipped_done.len() + finished);
-                            }
-                        }
+                        run.handle_completion(&mut scheduler, name, outcome);
                     }
                     continue;
                 }
 
-                if in_flight == 0 {
+                if scheduler.in_flight == 0 {
                     break;
                 }
 
@@ -615,22 +658,14 @@ pub async fn run_tasks(
                     _ = crate::timers::sleep(PROBE_POLL) => None,
                 };
                 if let Some((name, outcome)) = completed {
-                    in_flight = in_flight.saturating_sub(1);
-                    if matches!(outcome, TaskOutcome::Cancelled) {
-                        run.summary.cancelled = true;
-                    } else {
-                        finished += 1;
-                    }
-                    run.summary.record(&name, outcome);
-                    update_overall(&mut run.ctx, skipped_done.len() + finished);
+                    run.handle_completion(&mut scheduler, name, outcome);
                 }
             }
 
             // 取消退出前等全部在途 worker 清理半成品并回报完毕，再释放 running 锁
-            while in_flight > 0 {
+            while scheduler.in_flight > 0 {
                 if let Some((name, outcome)) = done_rx.recv().await {
-                    in_flight = in_flight.saturating_sub(1);
-                    run.summary.record(&name, outcome);
+                    run.handle_completion(&mut scheduler, name, outcome);
                 } else {
                     break;
                 }
@@ -751,11 +786,12 @@ async fn exec_attempt(
     }
 }
 
-/// 运行单个任务（含尺寸重试循环）。watcher 每任务一个，跨重试存活并由 RAII 守卫回收。
+/// 运行单个任务（含尺寸重试循环）；取消由批次共享的 `cancel_flag` 零轮询送达。
 async fn run_single_task(
     ctx: &mut UiState,
     entry: &TaskEntry,
     progress_tx: tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
+    cancel_flag: Arc<AtomicBool>,
     webcodecs_ok: bool,
     concurrency: usize,
 ) -> TaskOutcome {
@@ -764,32 +800,12 @@ async fn run_single_task(
     let input_path = &entry.mirror.input_path;
     let name = display_file_name(input_path);
 
-    // 取消桥接：watcher 轮询 UI 信号，置位后 run_with_progress 内 kill ffmpeg
-    let Some(cancel_flag) = task_arc.lock().ok().map(|t| Arc::clone(&t.cancel_flag)) else {
-        return TaskOutcome::Failed("transcoder lock poisoned".to_string());
-    };
-    let cancel_flag_watcher = Arc::clone(&cancel_flag);
-    let cancel_signal = ctx.cancel; // Signal<bool> is Copy
-    let _watcher_guard = TaskCancelGuard(Some(dioxus::prelude::spawn(async move {
-        loop {
-            if *cancel_signal.read() {
-                cancel_flag_watcher.store(true, std::sync::atomic::Ordering::Relaxed);
-                // wasm：主动送达 JS；持续保持旗标直到 runner 取消 watcher。
-                #[cfg(target_arch = "wasm32")]
-                crate::transcoder::web::cancel_active();
-            }
-            crate::timers::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    })));
-    // 旗标只由 runner 在 attempt 入口清零；引擎入口不再覆盖取消边沿。
-    cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
-
     let mut retry: u8 = 0;
     let mut cancelled = false;
     let mut outcome = TaskOutcome::Done;
 
     'attempt: loop {
-        if *ctx.cancel.peek() {
+        if cancel_flag.load(Ordering::Acquire) {
             cancelled = true;
             break 'attempt;
         }
@@ -814,8 +830,12 @@ async fn run_single_task(
         };
 
         ctx.with_task(task_id, |t| {
-            t.options =
-                TranscodeOptions::from_settings(&settings, t.media_file.r#type().as_ref(), max_threads);
+            t.cancel_flag = Arc::clone(&cancel_flag);
+            t.options = TranscodeOptions::from_settings(
+                &settings,
+                t.media_file.r#type().as_ref(),
+                max_threads,
+            );
             t.status = Status::Processing;
         });
         ctx.progress.with_mut(|map| {
@@ -823,8 +843,7 @@ async fn run_single_task(
         });
         ctx.active_stage.set(None);
         ctx.touch_entry(task_id, |e| e.error = None);
-        // 清除旧取消边沿后立即复查，防止清零与 watcher 首次轮询之间的点击丢失。
-        if *ctx.cancel.peek() {
+        if cancel_flag.load(Ordering::Acquire) {
             cancelled = true;
             break 'attempt;
         }
@@ -847,7 +866,7 @@ async fn run_single_task(
 
         let Ok(()) = result else {
             let err = result.unwrap_err();
-            if *ctx.cancel.peek() || matches!(err, TranscodeError::Cancelled) {
+            if cancel_flag.load(Ordering::Acquire) || matches!(err, TranscodeError::Cancelled) {
                 // 取消：不标 Alert，错误详情也不写，状态由下方复位
                 cancelled = true;
                 log::info!("{name}: cancelled");
@@ -1129,5 +1148,52 @@ mod tests {
             format_batch_summary(&cancelled_empty, "en"),
             Some((ToastKind::Info, "Run cancelled".to_string()))
         );
+    }
+
+    #[test]
+    fn batch_scheduler_scans_skips_done_and_expires_probes() {
+        use super::{BatchScheduler, TaskOutcome};
+        use crate::app::TaskEntry;
+        use crate::media::MediaFile;
+        use crate::transcoder::Status;
+        use std::path::Path;
+
+        let mut done = TaskEntry::new(MediaFile::new(Path::new("done.mp4")));
+        done.mirror.status = Status::Done;
+        let probing = TaskEntry::new(MediaFile::new(Path::new("probing.mp4")));
+        let mut ready = TaskEntry::new(MediaFile::new(Path::new("ready.mp4")));
+        ready.mirror.status = Status::Pending;
+        let queue = vec![done.clone(), probing.clone(), ready.clone()];
+
+        let mut sched = BatchScheduler::default();
+        let scan1 = sched.scan_queue(&queue);
+        assert!(scan1.newly_skipped);
+        assert_eq!(scan1.next_ready.as_ref().map(|e| e.id), Some(ready.id));
+        assert_eq!(scan1.probing.len(), 1);
+        assert_eq!(scan1.probing[0].0, probing.id);
+        assert_eq!(sched.completed_count(), 1);
+
+        // Dispatch ready task and simulate worker completion
+        sched.mark_dispatched(ready.id);
+        sched.mark_in_flight();
+        sched.record_worker_done(&TaskOutcome::Done);
+        assert_eq!(sched.completed_count(), 2);
+
+        // Next scan sees only probing (done already counted, ready already dispatched)
+        let scan2 = sched.scan_queue(&queue);
+        assert!(!scan2.newly_skipped);
+        assert!(scan2.next_ready.is_none());
+        assert_eq!(scan2.probing.len(), 1);
+
+        // Zero-ms timeout immediately expires the probing task and advances completed count
+        let expired = sched.take_timed_out_probes(&scan2.probing, 0);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].0, probing.id);
+        assert_eq!(sched.completed_count(), 3);
+
+        // Subsequent scan sees no remaining work
+        let scan3 = sched.scan_queue(&queue);
+        assert!(scan3.next_ready.is_none());
+        assert!(scan3.probing.is_empty());
     }
 }

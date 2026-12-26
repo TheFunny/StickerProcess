@@ -99,6 +99,7 @@ pub fn App() -> Element {
         #[cfg(not(target_arch = "wasm32"))]
         dir_write_ok: use_signal(|| None),
         cancel: use_signal(|| false),
+        cancel_flag: use_signal(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
         toasts: use_signal(Vec::new),
         undo: use_signal(|| None),
     };

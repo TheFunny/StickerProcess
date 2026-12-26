@@ -587,7 +587,7 @@ impl UiState {
     /// Ctrl+Enter：运行中 → 取消；否则开跑（与工具栏 Run/Cancel 同一状态机）。
     pub fn start_run_or_cancel(&mut self) {
         if self.running.cloned() {
-            self.cancel.set(true);
+            self.request_cancel();
         } else {
             self.start_run();
         }
@@ -658,11 +658,11 @@ impl UiState {
             }
         }
         self.overall_progress.set(0.0);
-        self.cancel.set(false);
+        let cancel_flag = self.reset_cancel();
         self.running.set(true);
 
         let progress_tx = crate::runner::spawn_progress_pump(self.tasks, self.progress);
-        spawn(crate::runner::run_tasks(*self, progress_tx, scope));
+        spawn(crate::runner::run_tasks(*self, progress_tx, scope, cancel_flag));
     }
 }
 

@@ -11,7 +11,7 @@ use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static TASK_ID: AtomicU64 = AtomicU64::new(1);
@@ -203,8 +203,10 @@ pub struct UiState {
     pub active_task: Signal<Vec<ActiveTask>>,
     /// 当前阶段说明（例如首次加载 ffmpeg.wasm 核心）。
     pub active_stage: Signal<Option<ActiveStage>>,
-    /// 取消标记：runner 在每次尝试前检查；运行中的任务经 cancel_flag 中断 ffmpeg。
+    /// 取消标记：UI 按钮状态（显示 "Cancelling…"）；实际中断走共享 `cancel_flag`。
     pub cancel: Signal<bool>,
+    /// 当前运行批次共享的原子取消旗标：由 `request_cancel` 立即置位，零轮询送达所有在途引擎。
+    pub cancel_flag: Signal<Arc<AtomicBool>>,
     pub toasts: Signal<Vec<Toast>>,
     /// 最近一次删除的撤销槽（`undo_remove` 消费）。
     pub undo: Signal<Option<UndoSlot>>,
@@ -321,6 +323,22 @@ impl UiState {
                 self.push_toast(ToastKind::Error, text);
             }
         }
+    }
+
+    /// 为新一轮运行重置取消态并返回本次批次共享的原子取消旗标。
+    pub fn reset_cancel(&mut self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.cancel.set(false);
+        self.cancel_flag.set(Arc::clone(&flag));
+        flag
+    }
+
+    /// 立即请求取消当前运行批次：同步置位 UI 状态与原子旗标（wasm 主动通知 JS 引擎）。
+    pub fn request_cancel(&mut self) {
+        self.cancel.set(true);
+        self.cancel_flag.peek().store(true, Ordering::Release);
+        #[cfg(target_arch = "wasm32")]
+        crate::transcoder::web::cancel_active();
     }
 
     pub fn close_settings(&mut self) {
