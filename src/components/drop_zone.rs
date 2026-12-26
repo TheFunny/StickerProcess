@@ -107,6 +107,179 @@ async fn js_read_file_bytes(file: web_sys::File) -> Result<Vec<u8>, String> {
     Ok(js_sys::Uint8Array::new(&result).to_vec())
 }
 
+/// Web 拖入目录展开：通过 FileSystemEntry（`webkitGetAsEntry`）递归遍历子目录，
+/// 收集全部 `File` 对象；无该 API 时返回 `None` 退回 `dt.files()`。
+#[cfg(target_arch = "wasm32")]
+fn collect_dropped_entries(dt: &web_sys::DataTransfer) -> Option<Vec<wasm_bindgen::JsValue>> {
+    let items = js_sys::Reflect::get(dt, &"items".into()).ok()?;
+    let len = js_sys::Reflect::get(&items, &"length".into())
+        .ok()?
+        .as_f64()? as u32;
+    let mut entries = Vec::new();
+    for i in 0..len {
+        let Ok(item) = js_sys::Reflect::get(&items, &wasm_bindgen::JsValue::from(i)) else {
+            continue;
+        };
+        let Ok(func) = js_sys::Reflect::get(&item, &"webkitGetAsEntry".into()) else {
+            return None;
+        };
+        let Ok(func) = func.dyn_into::<js_sys::Function>() else {
+            return None;
+        };
+        if let Ok(entry) = func.call0(&item)
+            && !entry.is_null()
+            && !entry.is_undefined()
+        {
+            entries.push(entry);
+        }
+    }
+    (!entries.is_empty()).then_some(entries)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn call_entry_callback(
+    target: &wasm_bindgen::JsValue,
+    method: &str,
+) -> Option<wasm_bindgen::JsValue> {
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen::closure::Closure;
+    let func = js_sys::Reflect::get(target, &JsValue::from_str(method))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    type EntryCallbacks = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
+    let keep: std::rc::Rc<std::cell::RefCell<Option<EntryCallbacks>>> = Default::default();
+    let mut init = {
+        let keep = keep.clone();
+        move |resolve: js_sys::Function, reject: js_sys::Function| {
+            let ok_cb = Closure::once(move |v: JsValue| {
+                let _ = resolve.call1(&JsValue::NULL, &v);
+            });
+            let reject_cb = reject.clone();
+            let err_cb = Closure::once(move |e: JsValue| {
+                let _ = reject_cb.call1(&JsValue::NULL, &e);
+            });
+            let ok_js = ok_cb.as_ref().unchecked_ref::<JsValue>().clone();
+            let err_js = err_cb.as_ref().unchecked_ref::<JsValue>().clone();
+            *keep.borrow_mut() = Some((ok_cb, err_cb));
+            if let Err(e) = func.call2(target, &ok_js, &err_js) {
+                let _ = reject.call1(&JsValue::NULL, &e);
+            }
+        }
+    };
+    let res = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::new(&mut init)).await;
+    keep.borrow_mut().take();
+    res.ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn entry_to_file(entry: &wasm_bindgen::JsValue) -> Option<web_sys::File> {
+    call_entry_callback(entry, "file")
+        .await?
+        .dyn_into::<web_sys::File>()
+        .ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn read_dir_batch(reader: &wasm_bindgen::JsValue) -> Option<js_sys::Array> {
+    call_entry_callback(reader, "readEntries")
+        .await?
+        .dyn_into::<js_sys::Array>()
+        .ok()
+}
+
+/// 递归读取 `FileSystemEntry` 列表中的全部文件（目录内自动过滤非支持扩展名与隐藏项）。
+#[cfg(target_arch = "wasm32")]
+async fn flatten_web_entries(initial: Vec<wasm_bindgen::JsValue>) -> Vec<web_sys::File> {
+    const MAX_DEPTH: usize = 8;
+    const MAX_FILES: usize = 256;
+    let mut files = Vec::new();
+    let mut stack: Vec<(wasm_bindgen::JsValue, usize, bool)> =
+        initial.into_iter().rev().map(|e| (e, 0, false)).collect();
+    while let Some((entry, depth, from_dir)) = stack.pop() {
+        if files.len() >= MAX_FILES {
+            break;
+        }
+        let is_dir = js_sys::Reflect::get(&entry, &"isDirectory".into())
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let name = js_sys::Reflect::get(&entry, &"name".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        if from_dir && name.starts_with('.') {
+            continue;
+        }
+        if is_dir {
+            if depth >= MAX_DEPTH {
+                continue;
+            }
+            let Ok(create_fn) = js_sys::Reflect::get(&entry, &"createReader".into())
+                .and_then(|f| f.dyn_into::<js_sys::Function>())
+            else {
+                continue;
+            };
+            let Ok(reader) = create_fn.call0(&entry) else {
+                continue;
+            };
+            let mut children = Vec::new();
+            loop {
+                let Some(batch) = read_dir_batch(&reader).await else {
+                    break;
+                };
+                if batch.length() == 0 {
+                    break;
+                }
+                for item in batch.iter() {
+                    children.push(item);
+                }
+            }
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1, true));
+            }
+        } else {
+            if from_dir {
+                let supported = name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| crate::media::is_supported(ext));
+                if !supported {
+                    continue;
+                }
+            }
+            if let Some(file) = entry_to_file(&entry).await {
+                files.push(file);
+            }
+        }
+    }
+    files
+}
+
+#[cfg(target_arch = "wasm32")]
+fn enqueue_web_file(file: web_sys::File) {
+    let name = file.name();
+    if file.size() > crate::media::MAX_WEB_INPUT_BYTES as f64 {
+        drop_bridge::push_error(format!(
+            "{name} exceeds the 64 MiB browser input limit"
+        ));
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        match js_read_file_bytes(file).await {
+            Ok(bytes) => {
+                log::info!("[drop] read ok: {name} ({}B)", bytes.len());
+                drop_bridge::push(name, bytes);
+            }
+            Err(e) => {
+                log::warn!("[drop] read failed: {name}: {e}");
+                drop_bridge::push_error(format!(
+                    "Failed to read dropped file {name}: {e}"
+                ));
+            }
+        }
+    });
+}
+
 #[cfg(target_arch = "wasm32")]
 use drop_bridge::{ERRORS, PENDING};
 
@@ -207,34 +380,21 @@ pub fn DropZone(children: Element) -> Element {
             let Some(dt) = e.data_transfer() else {
                 return;
             };
+            if let Some(entries) = collect_dropped_entries(&dt) {
+                wasm_bindgen_futures::spawn_local(async move {
+                    for file in flatten_web_entries(entries).await {
+                        enqueue_web_file(file);
+                    }
+                });
+                return;
+            }
             let Some(files) = dt.files() else {
                 return;
             };
             for i in 0..files.length() {
-                let Some(file) = files.item(i) else {
-                    continue;
-                };
-                let name = file.name();
-                if file.size() > crate::media::MAX_WEB_INPUT_BYTES as f64 {
-                    drop_bridge::push_error(format!(
-                        "{name} exceeds the 64 MiB browser input limit"
-                    ));
-                    continue;
+                if let Some(file) = files.item(i) {
+                    enqueue_web_file(file);
                 }
-                wasm_bindgen_futures::spawn_local(async move {
-                    match js_read_file_bytes(file).await {
-                        Ok(bytes) => {
-                            log::info!("[drop] read ok: {name} ({}B)", bytes.len());
-                            drop_bridge::push(name, bytes);
-                        }
-                        Err(e) => {
-                            log::warn!("[drop] read failed: {name}: {e}");
-                            drop_bridge::push_error(format!(
-                                "Failed to read dropped file {name}: {e}"
-                            ));
-                        }
-                    }
-                });
             }
         })
             as Box<dyn FnMut(web_sys::DragEvent)>);

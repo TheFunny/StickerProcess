@@ -188,7 +188,89 @@ impl Default for Settings {
 #[cfg(not(target_arch = "wasm32"))]
 static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// 一键参数预设：快速切换 Telegram 常见贴纸规范，不改动输出目录、主题与引擎。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Preset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub video_max_size_kb: u32,
+    pub image_max_size_kb: u32,
+    pub target_fps: f64,
+    pub webm_duration_patch: bool,
+}
+
+pub const PRESETS: [Preset; 3] = [
+    Preset {
+        id: "sticker",
+        label: "Telegram Sticker",
+        hint: "512×512 · video ≤256 KB · image ≤512 KB · 30 fps",
+        video_width: 512,
+        video_height: 512,
+        image_width: 512,
+        image_height: 512,
+        video_max_size_kb: 256,
+        image_max_size_kb: 512,
+        target_fps: 30.0,
+        webm_duration_patch: true,
+    },
+    Preset {
+        id: "emoji",
+        label: "Custom Emoji",
+        hint: "100×100 · video ≤256 KB · image ≤512 KB · 30 fps",
+        video_width: 100,
+        video_height: 100,
+        image_width: 100,
+        image_height: 100,
+        video_max_size_kb: 256,
+        image_max_size_kb: 512,
+        target_fps: 30.0,
+        webm_duration_patch: true,
+    },
+    Preset {
+        id: "pack-icon",
+        label: "Pack Icon",
+        hint: "100×100 · video ≤32 KB · image ≤512 KB · 30 fps",
+        video_width: 100,
+        video_height: 100,
+        image_width: 100,
+        image_height: 100,
+        video_max_size_kb: 32,
+        image_max_size_kb: 512,
+        target_fps: 30.0,
+        webm_duration_patch: true,
+    },
+];
+
 impl Settings {
+    /// 应用一键预设（保留输出目录、主题、引擎、重试与系数表）。
+    pub fn apply_preset(&mut self, preset: &Preset) {
+        self.video_width = preset.video_width;
+        self.video_height = preset.video_height;
+        self.image_width = preset.image_width;
+        self.image_height = preset.image_height;
+        self.video_max_size_kb = preset.video_max_size_kb;
+        self.image_max_size_kb = preset.image_max_size_kb;
+        self.target_fps = preset.target_fps;
+        self.webm_duration_patch = preset.webm_duration_patch;
+    }
+
+    /// 当前设置是否与给定预设完全匹配（用于高亮当前激活预设）。
+    pub fn matches_preset(&self, preset: &Preset) -> bool {
+        self.video_width == preset.video_width
+            && self.video_height == preset.video_height
+            && self.image_width == preset.image_width
+            && self.image_height == preset.image_height
+            && self.video_max_size_kb == preset.video_max_size_kb
+            && self.image_max_size_kb == preset.image_max_size_kb
+            && (self.target_fps - preset.target_fps).abs() < 1e-6
+            && self.webm_duration_patch == preset.webm_duration_patch
+    }
+
     /// 输出目录状态（桌面）：UI 用它决定红框与提示。
     /// 只看存在性，不碰磁盘写——可写性要真正建文件才知道，见 `output_dir_writable`。
     #[cfg(not(target_arch = "wasm32"))]
@@ -634,5 +716,33 @@ mod tests {
         assert_eq!(format_resolution(1280, 0), "1280\u{00d7}auto");
         assert_eq!(format_resolution(0, 720), "auto\u{00d7}720");
         assert_eq!(format_resolution(0, 0), "original");
+    }
+
+    #[test]
+    fn presets_apply_and_preserve_user_environment() {
+        let mut s = Settings {
+            output_dir: "/tmp/custom".into(),
+            theme: Theme::Dark,
+            engine: crate::transcoder::Engine::Sidecar,
+            keep_input_name: true,
+            ..Settings::default()
+        };
+        let emoji = &PRESETS[1];
+        s.apply_preset(emoji);
+        assert!(s.matches_preset(emoji));
+        assert!(!s.matches_preset(&PRESETS[0]));
+        assert_eq!(s.video_width, 100);
+        assert_eq!(s.image_height, 100);
+        assert_eq!(s.target_fps, 30.0);
+        // 保留环境类字段
+        assert_eq!(s.output_dir, "/tmp/custom");
+        assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.engine, crate::transcoder::Engine::Sidecar);
+        assert!(s.keep_input_name);
+
+        let icon = &PRESETS[2];
+        s.apply_preset(icon);
+        assert!(s.matches_preset(icon));
+        assert_eq!(s.video_max_size_kb, 32);
     }
 }

@@ -89,11 +89,87 @@ fn queue_memory_bytes(tasks: &[TaskEntry]) -> u64 {
     })
 }
 
+/// 文件夹递归展开的深度与单次文件数上限（防误拖根目录或符号链接环拖垮队列）。
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DIR_DEPTH: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_EXPANDED_FILES: usize = 2_000;
+
+/// 展开输入路径中的文件夹：
+/// - 显式拖入的文件原样保留（不支持的扩展名仍交给调用方报 skipped）；
+/// - 文件夹按 DFS 递归收集受支持媒体文件（跳过隐藏项与符号链接，按文件名排序），
+///   避免目录里的 `.DS_Store` / `README.txt` 刷屏告警。
+///
+/// 返回 `(展开后的路径, 是否触及文件数上限)`。
+#[cfg(not(target_arch = "wasm32"))]
+fn expand_input_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    for path in paths {
+        if out.len() >= MAX_EXPANDED_FILES {
+            truncated = true;
+            break;
+        }
+        if !path.is_dir() {
+            out.push(path);
+            continue;
+        }
+        let mut stack = vec![(path, 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if out.len() >= MAX_EXPANDED_FILES {
+                truncated = true;
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    // 跳过隐藏文件/目录与符号链接（防目录环）
+                    let hidden = e
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with('.'));
+                    let is_symlink = e.file_type().map(|t| t.is_symlink()).unwrap_or(true);
+                    !hidden && !is_symlink
+                })
+                .map(|e| e.path())
+                .collect();
+            children.sort();
+            let mut subdirs = Vec::new();
+            for child in children {
+                if out.len() >= MAX_EXPANDED_FILES {
+                    truncated = true;
+                    break;
+                }
+                if child.is_dir() {
+                    if depth < MAX_DIR_DEPTH {
+                        subdirs.push((child, depth + 1));
+                    }
+                } else if child
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(crate::media::is_supported)
+                {
+                    out.push(child);
+                }
+            }
+            // 逆序入栈，保证按字典序深度优先遍历
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+    }
+    (out, truncated)
+}
+
 impl UiState {
-    /// 添加文件，仅保留受支持的扩展名。每个新任务在后台线程探测时长/编码。
+    /// 添加文件（含拖入文件夹递归展开），仅保留受支持的扩展名。每个新任务在后台线程探测时长/编码。
     /// 桌面专属（web 走 `add_file_bytes`：浏览器只给字节，没有路径）。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn add_files(&mut self, files: Vec<PathBuf>) {
+        let (files, truncated) = expand_input_paths(files);
         let mut added = Vec::new();
         let mut skipped = Vec::new();
         let mut duplicates = Vec::new();
@@ -123,6 +199,12 @@ impl UiState {
             }
             sync_preview_allowlist(list);
         });
+        if truncated {
+            self.push_toast(
+                ToastKind::Warn,
+                format!("Folder scan stopped at {MAX_EXPANDED_FILES} files"),
+            );
+        }
         self.report_skipped(skipped);
         self.report_duplicates(duplicates);
         for index in added {
@@ -728,5 +810,37 @@ mod tests {
         assert!(has_duplicate_bytes(&bytes_list, "x.png", 3));
         assert!(!has_duplicate_bytes(&bytes_list, "x.png", 4));
         assert!(!has_duplicate_bytes(&bytes_list, "y.png", 3));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn expand_input_paths_recurses_folders_and_skips_hidden_and_unrelated() {
+        let root = crate::test_support::TempPath::dir("drop_folder");
+        let sub = root.path().join("nested");
+        let hidden_dir = root.path().join(".hidden");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+
+        let top_png = root.path().join("a.png");
+        let nested_mp4 = sub.join("b.mp4");
+        let ignored_txt = sub.join("readme.txt");
+        let hidden_png = hidden_dir.join("secret.png");
+        let direct_txt = crate::test_support::TempPath::file("direct", "txt");
+
+        std::fs::write(&top_png, b"png").unwrap();
+        std::fs::write(&nested_mp4, b"mp4").unwrap();
+        std::fs::write(&ignored_txt, b"txt").unwrap();
+        std::fs::write(&hidden_png, b"png").unwrap();
+        std::fs::write(&direct_txt, b"txt").unwrap();
+
+        let (expanded, truncated) = super::expand_input_paths(vec![
+            root.path().to_path_buf(),
+            direct_txt.path().to_path_buf(),
+        ]);
+        assert!(!truncated);
+        assert_eq!(
+            expanded,
+            vec![top_png, nested_mp4, direct_txt.path().to_path_buf()]
+        );
     }
 }

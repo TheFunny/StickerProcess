@@ -12,7 +12,7 @@ use crate::components::number_field::NumberInput;
 use crate::components::output_dir_field::{OutputDirField, output_dir_view};
 use crate::config::{
     MAX_MAX_SIZE_KB, MAX_RESOLUTION, MAX_RETRY_LIMIT, MAX_SHRINK_FACTOR, MAX_SIZE_FACTOR,
-    MAX_TARGET_FPS, MIN_MAX_SIZE_KB, MIN_SHRINK_FACTOR, MIN_SIZE_FACTOR, Settings,
+    MAX_TARGET_FPS, MIN_MAX_SIZE_KB, MIN_SHRINK_FACTOR, MIN_SIZE_FACTOR, PRESETS, Settings,
     clamp_resolution,
 };
 use dioxus::prelude::*;
@@ -136,6 +136,30 @@ pub fn SettingsPanel() -> Element {
                     if locked {
                         span { class: "hint", "Read-only while transcoding" }
                     }
+                    div { class: "settings-section", "Presets" }
+                    div { class: "settings-group",
+                        div { class: "preset-bar", role: "group", "aria-label": "Telegram presets",
+                            for preset in PRESETS {
+                                {
+                                    let active = ctx.settings.read().matches_preset(&preset);
+                                    rsx! {
+                                        button {
+                                            key: "{preset.id}",
+                                            class: if active { "btn preset-btn active" } else { "btn preset-btn" },
+                                            title: "{preset.hint}",
+                                            disabled: locked,
+                                            onclick: move |_| {
+                                                ctx.update_settings(move |s| s.apply_preset(&preset));
+                                            },
+                                            "{preset.label}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        span { class: "hint", "One-click Telegram specs (resolution, size limit & 30 fps); keeps folder & theme" }
+                    }
+
                     div { class: "settings-section", "Output" }
                     {output_dir_row}
 
