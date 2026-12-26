@@ -11,9 +11,16 @@
   // 当前视频播放的失败函数：cancel 直接以 cancelled 结算，不等 watchdog（最长 ~几分钟）
   let abortPlayback = null;
 
+  // 与 src/media.rs::mime_for_ext 对齐的扩展名→MIME 表。
   const MIME_BY_EXT = {
-    jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png",
-    webp: "image/webp", gif: "image/gif",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    apng: "image/png",
+    webp: "image/webp",
+    gif: "image/gif",
+    mp4: "video/mp4",
+    webm: "video/webm",
   };
   const extOf = (name) => {
     const m = /\.([a-z0-9]+)$/i.exec(name);
@@ -151,6 +158,12 @@
     return { duration, apng: true };
   }
 
+  function drawScaled(ctx, source, width, height) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(source, 0, 0, width, height);
+  }
+
   // 生成 64×64 轻量 PNG 缩略图 data URL（用于任务行预览，失败静默返回 "" 不影响探测）。
   function makeThumbDataUrl(source, sw, sh) {
     if (!source || !sw || !sh || typeof document === "undefined" || typeof document.createElement !== "function") {
@@ -166,12 +179,35 @@
       c.height = dims.height;
       const ctx = c.getContext("2d");
       if (!ctx || typeof ctx.drawImage !== "function") return "";
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(source, 0, 0, dims.width, dims.height);
+      drawScaled(ctx, source, dims.width, dims.height);
       return c.toDataURL("image/png");
     } catch {
       return "";
+    }
+  }
+
+  // 用 ImageDecoder 累加多帧动图时长并截取首帧缩略图（GIF 与 APNG 共用）。
+  async function decodeAnimatedImageProbe(data, mime, requireMultiFrame) {
+    const d = new ImageDecoder({ data, type: mime });
+    try {
+      await d.tracks.ready;
+      const n = d.tracks.selectedTrack.frameCount;
+      if (requireMultiFrame && n <= 1) {
+        return { duration: 0, animated: false, thumb: "" };
+      }
+      let duration = 0;
+      let thumb = "";
+      for (let i = 0; i < n; i++) {
+        const { image } = await d.decode({ frameIndex: i });
+        if (i === 0) {
+          thumb = makeThumbDataUrl(image, image.displayWidth, image.displayHeight);
+        }
+        duration += (image.duration ?? 100000) / 1e6;
+        image.close();
+      }
+      return { duration, animated: n > 1, thumb };
+    } finally {
+      d.close?.();
     }
   }
 
@@ -201,24 +237,12 @@
         let duration = 0;
         let thumb = "";
         if (typeof ImageDecoder !== "undefined") {
-          const d = new ImageDecoder({ data, type: "image/gif" });
-          try {
-            await d.tracks.ready;
-            const n = d.tracks.selectedTrack.frameCount;
-            for (let i = 0; i < n; i++) {
-              const { image } = await d.decode({ frameIndex: i });
-              if (i === 0) {
-                thumb = makeThumbDataUrl(image, image.displayWidth, image.displayHeight);
-              }
-              duration += (image.duration ?? 100000) / 1e6;
-              image.close();
-            }
-          } finally {
-            d.close?.();
-          }
+          const decoded = await decodeAnimatedImageProbe(data, MIME_BY_EXT.gif, false);
+          duration = decoded.duration;
+          thumb = decoded.thumb;
         } else {
           duration = probeGifDurationBytes(data);
-          thumb = await tryImageThumb(data, "image/gif");
+          thumb = await tryImageThumb(data, MIME_BY_EXT.gif);
         }
         return thumb ? { duration, apng: false, thumb } : { duration, apng: false };
       }
@@ -227,32 +251,18 @@
         let apng = false;
         let thumb = "";
         if (typeof ImageDecoder !== "undefined") {
-          const d = new ImageDecoder({ data, type: "image/png" });
-          try {
-            await d.tracks.ready;
-            // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
-            if (d.tracks.selectedTrack.frameCount > 1) {
-              apng = true;
-              const n = d.tracks.selectedTrack.frameCount;
-              for (let i = 0; i < n; i++) {
-                const { image } = await d.decode({ frameIndex: i });
-                if (i === 0) {
-                  thumb = makeThumbDataUrl(image, image.displayWidth, image.displayHeight);
-                }
-                duration += (image.duration ?? 100000) / 1e6;
-                image.close();
-              }
-            }
-          } finally {
-            d.close?.();
-          }
+          // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
+          const decoded = await decodeAnimatedImageProbe(data, MIME_BY_EXT.png, true);
+          duration = decoded.duration;
+          apng = decoded.animated;
+          thumb = decoded.thumb;
         } else {
           const parsed = probePngApngBytes(data);
           duration = parsed.duration;
           apng = parsed.apng;
         }
         if (!thumb && !apng) {
-          thumb = await tryImageThumb(data, "image/png");
+          thumb = await tryImageThumb(data, MIME_BY_EXT.png);
         }
         return thumb ? { duration, apng, thumb } : { duration, apng };
       }
@@ -261,7 +271,7 @@
         return thumb ? { duration: 0, apng: false, thumb } : { duration: 0, apng: false };
       }
       if (ext === "mp4" || ext === "webm") {
-        const url = URL.createObjectURL(new Blob([data], { type: ext === "webm" ? "video/webm" : "video/mp4" }));
+        const url = URL.createObjectURL(new Blob([data], { type: MIME_BY_EXT[ext] }));
         try {
           const v = document.createElement("video");
           v.preload = "auto";
@@ -441,10 +451,7 @@
       typeof OffscreenCanvas.prototype.convertToBlob === "function"
     ) {
       const c = new OffscreenCanvas(width, height);
-      const ctx = c.getContext("2d");
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(source, 0, 0, width, height);
+      drawScaled(c.getContext("2d"), source, width, height);
       onProgress(0.9);
       const blob = await c.convertToBlob({ type: "image/png" });
       return new Uint8Array(await blob.arrayBuffer());
@@ -453,10 +460,7 @@
       const c = document.createElement("canvas");
       c.width = width;
       c.height = height;
-      const ctx = c.getContext("2d");
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(source, 0, 0, width, height);
+      drawScaled(c.getContext("2d"), source, width, height);
       onProgress(0.9);
       const blob = await new Promise((res, rej) => {
         c.toBlob((b) => (b ? res(b) : rej(new Error("canvas toBlob failed"))), "image/png");

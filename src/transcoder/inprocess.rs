@@ -10,7 +10,7 @@
 //! 时间基决策：整条管道统一 1/1000（毫秒）。解码后帧 pts 一次性重缩放到
 //! 1/1000，编码器/输出流/滤镜 buffer 参数均以此为基准，mux 前无需再缩放。
 
-use super::command::{BUFSIZE_RATIO, VP9_CRF, scale_filter};
+use super::command::{VP9_CRF, scale_filter, vp9_bufsize};
 use super::orientation::{Orientation, frame_orientation, stream_orientation, transform_video_frame};
 use super::{TranscodeError, Transcoder};
 use crate::media::{MediaType, VideoType};
@@ -447,10 +447,7 @@ impl Transcoder {
         let mut opts = ffmpeg::Dictionary::new();
         opts.set("crf", VP9_CRF.to_string());
         opts.set("row-mt", "1");
-        opts.set(
-            "rc_buffer_size",
-            (target_bitrate as f64 * BUFSIZE_RATIO).to_string(),
-        );
+        opts.set("rc_buffer_size", vp9_bufsize(target_bitrate).to_string());
 
         let out_path = self
             .get_output()

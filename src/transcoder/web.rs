@@ -26,6 +26,8 @@ extern "C" {
         data: &[u8],
         name: &str,
         bitrate: u32,
+        crf: u32,
+        bufsize: u32,
         fps: f64,
         pix_fmt: &str,
         decoder: &str,
@@ -194,13 +196,25 @@ pub(crate) async fn exec_ffmpeg_wasm(
     let data = job.data.as_ref();
     let name = job.name.as_str();
     let bitrate = job.bitrate;
+    let crf = super::command::VP9_CRF;
+    let bufsize = super::command::vp9_bufsize(bitrate);
     let fps = job.fps;
     let pix_fmt = job.pix_fmt;
     let decoder = job.decoder;
     let vf = super::command::scale_filter(job.width, job.height).unwrap_or_default();
-    let promise =
-        sticker_ffmpeg_transcode(data, name, bitrate, fps, pix_fmt, decoder, &vf, &closure)
-            .map_err(|e| js_error(e, &cancel_flag))?;
+    let promise = sticker_ffmpeg_transcode(
+        data,
+        name,
+        bitrate,
+        crf,
+        bufsize,
+        fps,
+        pix_fmt,
+        decoder,
+        &vf,
+        &closure,
+    )
+    .map_err(|e| js_error(e, &cancel_flag))?;
     let out = promise.await.map_err(|e| js_error(e, &cancel_flag))?;
     // glue 的 finally 已 ff.off("progress")——promise settle 后 JS 不再引用
     // 本闭包，随作用域 drop（此前 forget() 使监听器链随任务数无界增长）。

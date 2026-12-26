@@ -15,13 +15,18 @@ pub const DEFAULT_VIDEO_MAX_SIZE_KB: u32 = 256;
 /// 默认静态图目标体积上限（KB），也是 Telegram 静态贴纸上限。
 pub const DEFAULT_IMAGE_MAX_SIZE_KB: u32 = 512;
 
-/// VP9 恒定质量模式的目标质量（越低质量越高、体积越大）。
-#[cfg(feature = "desktop")]
+/// VP9 恒定质量模式的目标质量（越低质量越高、体积越大；三引擎唯一出处）。
 pub(super) const VP9_CRF: u32 = 26;
 
-/// `-bufsize` 与 `-b:v` 的比值（解码器缓冲时长，越大码率越平稳）。
-#[cfg(feature = "desktop")]
+/// `-bufsize` 与 `-b:v` 的比值（解码器缓冲时长，越大码率越平稳；三引擎唯一出处）。
 pub(super) const BUFSIZE_RATIO: f64 = 1.5;
+
+/// 按码率计算 VP9 `-bufsize`（bps；sidecar / inprocess / ffmpeg-wasm 共用）。
+pub(super) fn vp9_bufsize(bitrate: u32) -> u32 {
+    (f64::from(bitrate) * BUFSIZE_RATIO)
+        .floor()
+        .clamp(0.0, u32::MAX as f64) as u32
+}
 
 /// 默认目标分辨率（px），也是 Telegram 贴纸标准单边尺寸。
 pub const DEFAULT_RESOLUTION: u32 = 512;
@@ -177,10 +182,7 @@ impl Transcoder {
                 .pix_fmt(v_type.pix_fmt())
                 .crf(VP9_CRF)
                 .args(["-b:v", &target_bitrate.to_string()])
-                .args([
-                    "-bufsize",
-                    &(target_bitrate as f64 * BUFSIZE_RATIO).to_string(),
-                ])
+                .args(["-bufsize", &vp9_bufsize(target_bitrate).to_string()])
                 .args(["-row-mt", "1"]);
             if self.options.max_threads > 0 {
                 command.args(["-threads", &self.options.max_threads.to_string()]);

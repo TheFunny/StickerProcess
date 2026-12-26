@@ -77,6 +77,8 @@ test("cancel drops the poisoned instance but keeps the downloaded core", async (
     new Uint8Array([1]).buffer,
     "retry.gif",
     1000,
+    26,
+    1500,
     0,
     "yuva420p",
     "",
@@ -95,12 +97,16 @@ test("cancel drops the poisoned instance but keeps the downloaded core", async (
   const vfIdx = s.instances[1].lastArgs.indexOf("-vf");
   assert.notEqual(vfIdx, -1, "non-empty vf must pass -vf to ffmpeg");
   assert.equal(s.instances[1].lastArgs[vfIdx + 1], vf);
+  assert.equal(s.instances[1].lastArgs[s.instances[1].lastArgs.indexOf("-crf") + 1], "26");
+  assert.equal(s.instances[1].lastArgs[s.instances[1].lastArgs.indexOf("-bufsize") + 1], "1500");
 
   // 空 vf（0×0 原分辨率）必须省略 -vf
   await global.stickerFfmpegTranscode(
     new Uint8Array([1]).buffer,
     "orig.gif",
     1000,
+    26,
+    1500,
     0,
     "yuva420p",
     "",
@@ -136,6 +142,8 @@ test("uses fixed safe virtual FS input names without colliding with out.webm", a
       new Uint8Array([1]).buffer,
       raw,
       1000,
+      26,
+      1500,
       0,
       "yuva420p",
       "",

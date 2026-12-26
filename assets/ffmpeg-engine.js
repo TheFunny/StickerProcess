@@ -26,9 +26,6 @@
   let loadGen = 0;
   // ponytail: 整段下载 300s 总时长上限，不做停滞检测；慢网误杀时再加大或改 reader 停滞计时。
   const CORE_TIMEOUT_MS = 300000;
-  // 与 src/transcoder/command.rs 里的 VP9_CRF / BUFSIZE_RATIO 保持同步。
-  const VP9_CRF = 26;
-  const BUFSIZE_RATIO = 1.5;
 
   function assertFetchOk(res, url) {
     if (!res.ok) {
@@ -136,7 +133,18 @@
     return `in.${ext}`;
   }
 
-  window.stickerFfmpegTranscode = async (data, name, bitrate, fps, pixFmt, decoder, vf, onProgress) => {
+  window.stickerFfmpegTranscode = async (
+    data,
+    name,
+    bitrate,
+    crf,
+    bufsize,
+    fps,
+    pixFmt,
+    decoder,
+    vf,
+    onProgress,
+  ) => {
     const ff = await loadCore();
     const inName = safeInputName(name);
     // wasm 传入的 data 背靠 wasm 内存，不可 detach——ffmpeg.wasm writeFile 要
@@ -146,8 +154,8 @@
     // 旧任务的 onProgress 持续向已完行发幽灵进度。
     const handler = ({ progress }) => onProgress(Math.min(progress, 1));
     ff.on("progress", handler);
-    // 参数镜像 src/transcoder/command.rs::gen_command 视频分支（码率/crf/pix_fmt/vf
-    // 由 Rust 传入）；两处 web 专属偏离：ST core 无 pthreads 省 -row-mt；
+    // 参数镜像 src/transcoder/command.rs::gen_command 视频分支（码率/crf/bufsize/pix_fmt/vf
+    // 均由 Rust 单源传入）；两处 web 专属偏离：ST core 无 pthreads 省 -row-mt；
     // deadline/cpu-used 提速——wasm 单线程 VP9 默认 good 档太慢（GIF exec ~10s），
     // realtime+4 约 3×，b:v 约束下画质损失有限（超 256KB 有 runner 收缩重试兜底）。
     // 输入侧解码器（webm VP9 alpha 需 libvpx-vp9）须在 -i 之前；"" = 默认解码。
@@ -163,9 +171,9 @@
       "-deadline", "realtime",
       "-cpu-used", "4",
       "-pix_fmt", pixFmt,
-      "-crf", String(VP9_CRF),
+      "-crf", String(crf),
       "-b:v", String(bitrate),
-      "-bufsize", String(Math.floor(bitrate * BUFSIZE_RATIO)),
+      "-bufsize", String(bufsize),
       "-f", "webm", "out.webm",
     );
     let out;
