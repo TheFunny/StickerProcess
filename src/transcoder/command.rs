@@ -22,10 +22,12 @@ pub(super) const VP9_CRF: u32 = 26;
 pub(super) const BUFSIZE_RATIO: f64 = 1.5;
 
 /// 按码率计算 VP9 `-bufsize`（bps；sidecar / inprocess / ffmpeg-wasm 共用）。
+/// FFmpeg 的 `bufsize` AVOption 为有符号 32 位整型（最大 `i32::MAX`），必须封顶
+/// 防止高上限短视频或极短片段触发 `Result too large` 报错。
 pub(super) fn vp9_bufsize(bitrate: u32) -> u32 {
     (f64::from(bitrate) * BUFSIZE_RATIO)
         .floor()
-        .clamp(0.0, u32::MAX as f64) as u32
+        .clamp(0.0, i32::MAX as f64) as u32
 }
 
 /// 默认目标分辨率（px），也是 Telegram 贴纸标准单边尺寸。
@@ -266,6 +268,13 @@ mod tests {
     }
 
     #[test]
+    fn vp9_bufsize_clamps_to_i32_max() {
+        assert_eq!(vp9_bufsize(1_000_000), 1_500_000);
+        assert_eq!(vp9_bufsize(2_000_000_000), i32::MAX as u32);
+        assert_eq!(vp9_bufsize(u32::MAX), i32::MAX as u32);
+    }
+
+    #[test]
     fn video_bitrate_never_drops_to_zero_on_long_clips() {
         use crate::media::MediaFile;
         let mut t = Transcoder::new(MediaFile::from_bytes(vec![1], "long.mp4".into()));
@@ -448,7 +457,7 @@ mod tests {
 
         assert_eq!(default_factor(f64::NAN, &DEFAULT_DURATION_FACTORS), 1.0);
         assert_eq!(vp9_bufsize(0), 0);
-        assert_eq!(vp9_bufsize(u32::MAX), u32::MAX);
+        assert_eq!(vp9_bufsize(u32::MAX), i32::MAX as u32);
 
         let mut t = Transcoder::new(MediaFile::from_bytes(vec![1], "a.mp4".into()));
         assert!(matches!(
