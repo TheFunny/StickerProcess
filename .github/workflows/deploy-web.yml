@@ -5,7 +5,9 @@ on:
     branches: [master]
     paths:
       - "src/**"
+      - "locales/**"
       - "assets/**"
+      - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "Dioxus.toml"

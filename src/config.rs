@@ -60,6 +60,47 @@ impl<'de> Deserialize<'de> for Theme {
     }
 }
 
+/// 界面语言（序列化为 `"system"` / `"en"` / `"zh-CN"`；未知值反序列化时回落 `System`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum Language {
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+}
+
+impl Language {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [Self; 3] = [Self::System, Self::En, Self::ZhCn];
+
+    /// 解析为 `rust-i18n` 实际查表使用的 locale 代码。
+    pub fn resolve(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+            Self::System => crate::i18n::detect_system_locale(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "system" => Self::System,
+            "en" => Self::En,
+            "zh-CN" => Self::ZhCn,
+            other => {
+                log::warn!("unknown language '{other}', reset to 'system'");
+                Self::System
+            }
+        })
+    }
+}
+
 /// 输出大小上限（KB）范围，UI 输入与 `sanitize` 共用。
 pub const MIN_MAX_SIZE_KB: u32 = 16;
 pub const MAX_MAX_SIZE_KB: u32 = 102_400;
@@ -111,6 +152,9 @@ pub struct Settings {
     /// 主题：System / Light / Dark。
     #[serde(default)]
     pub theme: Theme,
+    /// 界面语言：System（跟随系统）/ En / ZhCn。
+    #[serde(default)]
+    pub language: Language,
     /// 转码引擎（类型化枚举：sidecar / inprocess；非法值反序列化即失败，
     /// load 整体回退默认——不再需要 engine_valid + sanitize 双重校验）。
     #[serde(default)]
@@ -189,6 +233,7 @@ impl Default for Settings {
             duration_factors: default_duration_factors(),
             target_fps: 0.0,
             theme: Theme::System,
+            language: Language::System,
             keep_input_name: false,
             webm_duration_patch: true,
             concurrency: default_concurrency(),
@@ -570,6 +615,7 @@ mod tests {
             duration_factors: [1.0; 6],
             target_fps: 30.0,
             theme: Theme::Dark,
+            language: Language::ZhCn,
             engine: crate::transcoder::Engine::Inprocess,
             keep_input_name: true,
             ..Settings::default()
@@ -595,6 +641,7 @@ mod tests {
         assert_eq!(parsed.image_width, 512);
         assert_eq!(parsed.image_height, 512);
         assert_eq!(parsed.concurrency, 2);
+        assert_eq!(parsed.language, Language::System);
     }
 
     #[test]
@@ -667,6 +714,23 @@ mod tests {
         let raw = "output_dir = 'X'\nmax_retry = 3\nvideo_max_size_kb = 256\nimage_max_size_kb = 512\ntheme = 'neon'\n";
         let parsed: Settings = toml::from_str(raw).unwrap();
         assert_eq!(parsed.theme, Theme::System);
+    }
+
+    #[test]
+    fn language_resolve_covers_all_variants() {
+        assert_eq!(Language::En.resolve(), "en");
+        assert_eq!(Language::ZhCn.resolve(), "zh-CN");
+        for lang in Language::ALL {
+            assert!(matches!(lang.resolve(), "en" | "zh-CN"));
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unknown_language_deserializes_to_system() {
+        let raw = "output_dir = 'X'\nmax_retry = 3\nvideo_max_size_kb = 256\nimage_max_size_kb = 512\nlanguage = 'xx-YY'\n";
+        let parsed: Settings = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.language, Language::System);
     }
 
     #[test]

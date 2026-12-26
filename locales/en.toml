@@ -1,0 +1,8 @@
+# English (fallback locale)
+
+[app]
+title = "Sticker Process"
+
+[language]
+label = "Language"
+system = "System (follow OS)"

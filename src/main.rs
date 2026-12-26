@@ -9,11 +9,15 @@ mod app;
 mod compat;
 mod components;
 mod config;
+mod i18n;
 mod media;
 mod runner;
 mod timers;
 mod transcoder;
 mod zip;
+
+// 编译期嵌入 locales/*.toml，缺失 key 时自动回落英语
+rust_i18n::i18n!("locales", fallback = "en");
 
 #[cfg(not(target_arch = "wasm32"))]
 mod preview; // wry 自定义协议，桌面专属

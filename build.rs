@@ -1,4 +1,7 @@
 fn main() {
+    // 翻译文件通过 proc-macro 在编译期嵌入；显式声明依赖，避免命中 CI target 缓存或本地增量编译时复用旧文案。
+    println!("cargo:rerun-if-changed=locales");
+
     // ffmpeg 静态链接仅桌面 target 需要；web（wasm）构建跳过全部 libav 链接。
     let desktop = std::env::var("CARGO_FEATURE_DESKTOP").is_ok();
     if !desktop {

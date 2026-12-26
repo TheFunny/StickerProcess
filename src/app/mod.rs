@@ -136,6 +136,13 @@ pub fn App() -> Element {
 
     use_context_provider(move || ctx);
 
+    // 语言属性挂到 <html lang="...">，便于浏览器字体回退与无障碍读屏；随设置持久化。
+    let locale = crate::i18n::use_locale();
+    use_effect(move || {
+        let lang = locale();
+        document::eval(&format!("document.documentElement.lang = '{lang}'"));
+    });
+
     // 设置去抖的关窗兜底：300ms 窗口内改完就关会丢尾写。
     #[cfg(not(target_arch = "wasm32"))]
     let _save_on_close = dioxus::desktop::use_wry_event_handler(move |event, _| {
@@ -216,8 +223,10 @@ pub fn App() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let pwa_head = rsx! {};
 
+    let app_title = crate::i18n::tr!(locale(), "app.title");
+
     rsx! {
-        document::Title { "Sticker Process" }
+        document::Title { "{app_title}" }
         document::Meta { name: "description", content: "Convert images and videos into Telegram stickers — right in your browser, nothing uploaded." }
         document::Meta { property: "og:title", content: "Sticker Process" }
         document::Meta { property: "og:description", content: "Image/video → Telegram sticker converter running fully client-side (WASM)." }

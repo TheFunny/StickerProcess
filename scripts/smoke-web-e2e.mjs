@@ -307,6 +307,7 @@ async function launchChrome(chromeBin, profileDir) {
       "--disable-dev-shm-usage",
       "--no-first-run",
       "--no-default-browser-check",
+      "--lang=en-US",
       "--remote-debugging-port=0",
       `--user-data-dir=${profileDir}`,
       "about:blank",

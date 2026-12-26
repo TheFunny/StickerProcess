@@ -11,6 +11,7 @@ log = "0.4.34"
 tokio = { version = "1.53", features = ["rt", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+rust-i18n = "4"
 # 静态图超限兜底（调色板量化编码 Indexed PNG）；纯 Rust，桌面与 wasm32 共用
 png = "0.18"
 
@@ -32,6 +33,8 @@ percent-encoding = "2"
 # 与 chrono（wasm 端时间戳走 js_sys::Date）
 chrono = "0.4.45"
 pretty_env_logger = "0.5.0"
+# 桌面系统语言探测（macOS/Windows GUI 进程拿不到 LANG 环境变量；wasm 走 navigator.language）
+sys-locale = "0.3"
 # 引擎双轨 / 文件对话框 / 资源管理器定位 / png 优化（feature = "desktop" 消费）
 ffmpeg-the-third = { version = "6", optional = true }
 ffmpeg-sidecar = { version = "2.5", optional = true }

@@ -387,13 +387,15 @@ pub fn SettingsPanel() -> Element {
                             reset_armed.set(false);
                             let next = *reset_nonce.peek() + 1;
                             reset_nonce.set(next);
-                            // 恢复默认值但保留用户已选择的输出目录与主题外观
+                            // 恢复默认值但保留用户已选择的输出目录、主题与界面语言
                             ctx.update_settings(|s| {
                                 let dir = s.output_dir.clone();
                                 let theme = s.theme;
+                                let language = s.language;
                                 *s = Settings::default();
                                 s.output_dir = dir;
                                 s.theme = theme;
+                                s.language = language;
                             });
                         },
                     if reset_armed() { "Confirm reset?" } else { "Reset Defaults" }
