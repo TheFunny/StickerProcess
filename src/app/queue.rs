@@ -447,7 +447,12 @@ impl UiState {
     }
 
     /// 更新任务系数；已完成任务会自动退回 Pending。
+    /// 运行期间直接忽略：后台 worker 正持有 `entry.transcoder` 锁，延迟抵达的
+    /// `onblur` 若同步加锁会冻结整个 UI 线程直至当前转码结束。
     pub fn set_task_factor(&mut self, id: TaskId, factor: f64) {
+        if *self.running.peek() {
+            return;
+        }
         self.with_task(id, |t| apply_factor_update(t, factor));
     }
 

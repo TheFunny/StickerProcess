@@ -74,6 +74,9 @@ pub fn NumberInput<T: NumEdit + 'static>(
     let mut commit = move || {
         if editing() {
             editing.set(false);
+            if disabled {
+                return;
+            }
             if let Some(v) = commit_draft(&draft.peek(), min, max)
                 && v != value
             {
