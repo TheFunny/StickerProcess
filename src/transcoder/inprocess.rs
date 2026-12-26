@@ -110,11 +110,13 @@ fn open_video_input(
         None => dec_ctx.decoder().video()?,
     };
 
-    // time_base：未 open 的 decoder 常为 0/1（无效），回退容器流 tb。
+    // 输入包来自 `ictx.packets()`，其时间基是容器流 `istream.time_base()`；
+    // `AVCodecContext::time_base` 在解码端已废弃且部分格式（如 mp4v）会填码流帧率，
+    // 优先使用容器流 tb，仅在其无效时回退 decoder tb。
     let in_tb = {
-        let tb = decoder.time_base();
+        let tb = istream.time_base();
         if tb.numerator() <= 0 || tb.denominator() <= 0 {
-            istream.time_base()
+            decoder.time_base()
         } else {
             tb
         }
@@ -211,6 +213,7 @@ struct VideoPipeline<'a> {
     filter: Option<FilterPipeline>,
     packet: ffmpeg::Packet,
     oframe: VideoFrame,
+    first_pts: Option<i64>,
     last_pts: Option<i64>,
     duration: f64,
     out_pix: Pixel,
@@ -304,8 +307,15 @@ impl<'a> VideoPipeline<'a> {
                     };
                     self.open_encoder_if_needed(w, h)?;
 
-                    // VFR/异常源可能出现 pts=None 或非单调帧；统一走 next_pts 保证严格递增。
-                    let pts = next_pts(self.last_pts, self.oframe.pts(), filter_out_tb, OUT_TB);
+                    // 裁剪片段的起始 PTS 可能远大于 0：以首帧有效 PTS 归零，避免输出携带偏移
+                    // 且保证进度条从 0% 平滑推进；VFR/异常源再经 next_pts 保证严格递增。
+                    let pts = next_rebased_pts(
+                        &mut self.first_pts,
+                        self.last_pts,
+                        self.oframe.pts(),
+                        filter_out_tb,
+                        OUT_TB,
+                    );
                     self.last_pts = Some(pts);
                     if self.duration > 0.0 {
                         let seconds =
@@ -343,10 +353,16 @@ impl<'a> VideoPipeline<'a> {
 
     fn push_decoded(
         &mut self,
-        iframe: &VideoFrame,
+        iframe: &mut VideoFrame,
         input: &VideoInput,
         on_progress: &mut impl FnMut(f32),
     ) -> Result<(), TranscodeError> {
+        // 仅含 DTS 缺 PTS 的流回退 best_effort_timestamp，避免 vf_fps 丢帧或退化成 1000fps。
+        if iframe.pts().is_none()
+            && let Some(ts) = iframe.timestamp()
+        {
+            iframe.set_pts(Some(ts));
+        }
         if self.filter.is_none() {
             self.filter = Some(build_filter_for_frame(
                 iframe,
@@ -469,6 +485,7 @@ impl Transcoder {
             filter: None,
             packet: ffmpeg::Packet::empty(),
             oframe: VideoFrame::empty(),
+            first_pts: None,
             last_pts: None,
             duration,
             out_pix,
@@ -499,7 +516,7 @@ impl Transcoder {
                 match input.decoder.receive_frame(&mut iframe) {
                     Ok(()) => {
                         decoded_frames += 1;
-                        pipeline.push_decoded(&iframe, &input, on_progress)?;
+                        pipeline.push_decoded(&mut iframe, &input, on_progress)?;
                     }
                     Err(ffmpeg::Error::Eof) => break,
                     Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
@@ -517,7 +534,7 @@ impl Transcoder {
             match input.decoder.receive_frame(&mut iframe) {
                 Ok(()) => {
                     decoded_frames += 1;
-                    pipeline.push_decoded(&iframe, &input, on_progress)?;
+                    pipeline.push_decoded(&mut iframe, &input, on_progress)?;
                 }
                 Err(ffmpeg::Error::Eof) => break,
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
@@ -862,10 +879,25 @@ fn next_pts(last: Option<i64>, pts: Option<i64>, from: Rational, to: Rational) -
     match pts {
         Some(p) => {
             let scaled = p.rescale(from, to);
-            last.map_or(scaled, |lp| scaled.max(lp + 1))
+            last.map_or(scaled, |lp| scaled.max(lp.saturating_add(1)))
         }
-        None => last.map_or(0, |lp| lp + 1),
+        None => last.map_or(0, |lp| lp.saturating_add(1)),
     }
+}
+
+/// 先按首帧有效 PTS 归零，再调用 [`next_pts`] 重缩放到输出时间基。
+fn next_rebased_pts(
+    first_pts: &mut Option<i64>,
+    last: Option<i64>,
+    pts: Option<i64>,
+    from: Rational,
+    to: Rational,
+) -> i64 {
+    let rebased = pts.map(|p| {
+        let base = *first_pts.get_or_insert(p);
+        p.saturating_sub(base)
+    });
+    next_pts(last, rebased, from, to)
 }
 
 #[cfg(test)]
@@ -919,6 +951,19 @@ mod tests {
         // 回退/重复帧钳位为 last+1（严格递增）
         assert_eq!(next_pts(Some(100), Some(90), tb_in, OUT_TB), 101);
         assert_eq!(next_pts(Some(100), Some(100), tb_in, OUT_TB), 101);
+        // i64::MAX 不溢出/不回绕
+        assert_eq!(next_pts(Some(i64::MAX), None, tb_in, OUT_TB), i64::MAX);
+        assert_eq!(
+            next_pts(Some(i64::MAX), Some(9000), tb_in, OUT_TB),
+            i64::MAX
+        );
+
+        // 非零起始 PTS（如裁剪片段从 10s 开始）自动归零
+        let mut first = None;
+        let p0 = next_rebased_pts(&mut first, None, Some(900_000), tb_in, OUT_TB);
+        let p1 = next_rebased_pts(&mut first, Some(p0), Some(909_000), tb_in, OUT_TB);
+        assert_eq!(p0, 0);
+        assert_eq!(p1, 100);
     }
 
     /// libav 集成冒烟：需 FFMPEG_DIR/PATH 环境与本地样本，手动 `cargo test -- --ignored`。
