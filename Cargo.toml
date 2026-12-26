@@ -39,7 +39,7 @@ sys-locale = "0.3"
 ffmpeg-the-third = { version = "6", optional = true }
 ffmpeg-sidecar = { version = "2.5", optional = true }
 oxipng = { version = "10.2", features = ["parallel", "zopfli"], default-features = false, optional = true }
-rfd = { version = "0.17", optional = true }
+rfd = { version = "0.18", optional = true }
 
 [features]
 default = ["desktop"]
