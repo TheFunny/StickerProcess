@@ -11,7 +11,7 @@
 use dioxus::desktop::{Config, wry};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use wry::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
@@ -24,24 +24,37 @@ pub const URL_PREFIX: &str = "http://preview.";
 #[cfg(not(target_os = "windows"))]
 pub const URL_PREFIX: &str = "preview://";
 
-fn normalize_path(path: &Path) -> PathBuf {
+fn normalize_path_checked(path: &Path) -> (PathBuf, bool) {
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+        return (canon, true);
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && !parent.as_os_str().is_empty()
         && let Ok(canon_parent) = std::fs::canonicalize(parent)
     {
-        return canon_parent.join(name);
+        return (canon_parent.join(name), true);
     }
-    path.to_path_buf()
+    (path.to_path_buf(), false)
 }
 
-struct AllowList(RwLock<HashSet<PathBuf>>);
+fn normalize_path(path: &Path) -> PathBuf {
+    normalize_path_checked(path).0
+}
+
+struct AllowListState {
+    allowed: HashSet<PathBuf>,
+    /// 已解析路径的缓存（仅保留仍在队列中的原始路径，避免增删单条任务时对整表重复 canonicalize）。
+    resolved_cache: HashMap<PathBuf, PathBuf>,
+}
+
+struct AllowList(RwLock<AllowListState>);
 
 impl AllowList {
     fn new() -> Self {
-        Self(RwLock::new(HashSet::new()))
+        Self(RwLock::new(AllowListState {
+            allowed: HashSet::new(),
+            resolved_cache: HashMap::new(),
+        }))
     }
 
     fn sync<I, P>(&self, paths: I)
@@ -49,26 +62,59 @@ impl AllowList {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
-        let next: HashSet<PathBuf> = paths
-            .into_iter()
-            .filter(|p| !p.as_ref().as_os_str().is_empty())
-            .map(|p| normalize_path(p.as_ref()))
-            .collect();
+        let mut next_allowed = HashSet::new();
+        let mut next_cache = HashMap::new();
+        let mut uncached = Vec::new();
+
+        {
+            let guard = self.0.read().ok();
+            for raw in paths {
+                let raw_path = raw.as_ref();
+                if raw_path.as_os_str().is_empty() {
+                    continue;
+                }
+                if let Some(canon) = guard
+                    .as_ref()
+                    .and_then(|g| g.resolved_cache.get(raw_path))
+                {
+                    next_allowed.insert(canon.clone());
+                    next_cache.insert(raw_path.to_path_buf(), canon.clone());
+                } else {
+                    uncached.push(raw_path.to_path_buf());
+                }
+            }
+        }
+
+        for raw_path in uncached {
+            let (norm, resolved) = normalize_path_checked(&raw_path);
+            if resolved {
+                next_cache.insert(raw_path, norm.clone());
+            }
+            next_allowed.insert(norm);
+        }
+
         if let Ok(mut guard) = self.0.write() {
-            *guard = next;
+            guard.allowed = next_allowed;
+            guard.resolved_cache = next_cache;
         }
     }
 
     #[cfg(test)]
     fn insert(&self, path: &Path) {
+        let (norm, resolved) = normalize_path_checked(path);
         if let Ok(mut guard) = self.0.write() {
-            guard.insert(normalize_path(path));
+            if resolved {
+                guard.resolved_cache.insert(path.to_path_buf(), norm.clone());
+            }
+            guard.allowed.insert(norm);
         }
     }
 
     fn contains(&self, path: &Path) -> bool {
         let norm = normalize_path(path);
-        self.0.read().is_ok_and(|guard| guard.contains(&norm))
+        self.0
+            .read()
+            .is_ok_and(|guard| guard.allowed.contains(&norm))
     }
 }
 
@@ -80,9 +126,51 @@ fn global_allowlist() -> &'static AllowList {
 const MAX_THUMB_CACHE: usize = 256;
 const THUMB_DIM: u32 = 64;
 
-fn thumb_cache() -> &'static RwLock<HashMap<PathBuf, Vec<u8>>> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, Vec<u8>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+/// 有界 FIFO 缩略图缓存：满容量时逐出最旧条目，避免整表清空引起滚动重载风暴。
+struct ThumbCache {
+    max_entries: usize,
+    entries: HashMap<PathBuf, Vec<u8>>,
+    order: VecDeque<PathBuf>,
+}
+
+impl ThumbCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &Path) -> Option<Vec<u8>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: PathBuf, png: Vec<u8>) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
+        } else {
+            while self.entries.len() >= self.max_entries {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, png);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&PathBuf) -> bool) {
+        self.entries.retain(|k, _| keep(k));
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+}
+
+fn thumb_cache() -> &'static RwLock<ThumbCache> {
+    static CACHE: OnceLock<RwLock<ThumbCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(ThumbCache::new(MAX_THUMB_CACHE)))
 }
 
 /// 用当前队列中全部任务的输入与输出路径替换 `preview://` 访问白名单，并同步回收已离队缩略图缓存。
@@ -91,15 +179,11 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
-    let allowed: HashSet<PathBuf> = paths
-        .into_iter()
-        .filter(|p| !p.as_ref().as_os_str().is_empty())
-        .map(|p| normalize_path(p.as_ref()))
-        .collect();
-    if let Ok(mut cache) = thumb_cache().write() {
-        cache.retain(|k, _| allowed.contains(k));
+    let allowlist = global_allowlist();
+    allowlist.sync(paths);
+    if let (Ok(allow), Ok(mut cache)) = (allowlist.0.read(), thumb_cache().write()) {
+        cache.retain(|k| allow.allowed.contains(k));
     }
-    global_allowlist().sync(allowed);
 }
 
 /// 为本地文件构造预览 URL。
@@ -158,19 +242,12 @@ fn handle_with(
     };
     if query_param(request.uri().query(), "thumb").as_deref() == Some("1") {
         let key = normalize_path(&path);
-        if let Some(cached) = thumb_cache()
-            .read()
-            .ok()
-            .and_then(|g| g.get(&key).cloned())
-        {
+        if let Some(cached) = thumb_cache().read().ok().and_then(|g| g.get(&key)) {
             return full("image/png", cached);
         }
         return match crate::transcoder::render_video_thumbnail(&path, THUMB_DIM) {
             Ok(png) => {
                 if let Ok(mut cache) = thumb_cache().write() {
-                    if cache.len() >= MAX_THUMB_CACHE {
-                        cache.clear();
-                    }
                     cache.insert(key, png.clone());
                 }
                 full("image/png", png)
@@ -588,5 +665,46 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()[CONTENT_TYPE], "image/png");
         assert_eq!(&resp.body()[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn thumb_cache_evicts_oldest_and_retains_allowed_entries() {
+        let mut cache = ThumbCache::new(2);
+        let a = PathBuf::from("a.mp4");
+        let b = PathBuf::from("b.mp4");
+        let c = PathBuf::from("c.mp4");
+
+        cache.insert(a.clone(), vec![1]);
+        cache.insert(b.clone(), vec![2]);
+        // Re-inserting `a` refreshes its recency so `b` becomes the oldest entry.
+        cache.insert(a.clone(), vec![10]);
+        cache.insert(c.clone(), vec![3]);
+
+        assert_eq!(cache.get(&a), Some(vec![10]));
+        assert_eq!(cache.get(&b), None);
+        assert_eq!(cache.get(&c), Some(vec![3]));
+
+        cache.retain(|k| k == &c);
+        assert_eq!(cache.get(&a), None);
+        assert_eq!(cache.get(&c), Some(vec![3]));
+    }
+
+    #[test]
+    fn allowlist_sync_reuses_resolved_cache_and_drops_removed_entries() {
+        let dir = crate::test_support::TempPath::dir("allow_cache");
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        let allow = AllowList::new();
+        allow.sync([&a, &b]);
+        assert_eq!(allow.0.read().unwrap().resolved_cache.len(), 2);
+
+        allow.sync([&b]);
+        let guard = allow.0.read().unwrap();
+        assert_eq!(guard.resolved_cache.len(), 1);
+        assert!(guard.resolved_cache.contains_key(&b));
+        assert!(!guard.resolved_cache.contains_key(&a));
     }
 }
