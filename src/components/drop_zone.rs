@@ -58,23 +58,55 @@ pub fn DropZone(children: Element) -> Element {
                             dragging.set(false);
                         }
                     }
-                    DropEvent::File { name, data } => {
-                        log::info!("[drop] queue drain: {name}");
-                        ctx.add_file_bytes(name, data);
-                    }
-                    DropEvent::TooLarge { name } => {
-                        let loc = ctx.locale();
-                        ctx.push_toast(
-                            crate::components::toast::ToastKind::Error,
-                            tr!(loc, "drop_zone.web_file_too_large", name = name),
-                        );
-                    }
-                    DropEvent::ReadFailed { name, error } => {
-                        let loc = ctx.locale();
-                        ctx.push_toast(
-                            crate::components::toast::ToastKind::Error,
-                            tr!(loc, "drop_zone.web_read_failed", name = name, error = error),
-                        );
+                    DropEvent::Files(files) => {
+                        // 逐个串行读取，并在读入 WASM 内存前先做单项上限与队列总预算检查，
+                        // 防止一次拖入大目录时并发 FileReader 瞬间撑爆浏览器内存。
+                        for file in files {
+                            let name = file.name();
+                            let size = file.size();
+                            if size > crate::media::MAX_WEB_INPUT_BYTES as f64 {
+                                let loc = ctx.locale();
+                                ctx.push_toast(
+                                    crate::components::toast::ToastKind::Warn,
+                                    tr!(loc, "drop_zone.web_file_too_large", name = name),
+                                );
+                                continue;
+                            }
+                            let size_u64 = if size.is_finite() && size > 0.0 {
+                                size as u64
+                            } else {
+                                0
+                            };
+                            if ctx.web_queue_bytes().saturating_add(size_u64)
+                                > crate::media::MAX_WEB_QUEUE_BYTES as u64
+                            {
+                                let loc = ctx.locale();
+                                ctx.push_toast(
+                                    crate::components::toast::ToastKind::Warn,
+                                    tr!(loc, "queue.web_queue_too_large", name = name),
+                                );
+                                continue;
+                            }
+                            match crate::app::web_drop::read_file_bytes(file).await {
+                                Ok(data) => {
+                                    log::info!("[drop] read ok: {name} ({}B)", data.len());
+                                    ctx.add_file_bytes(name, data);
+                                }
+                                Err(error) => {
+                                    log::warn!("[drop] read failed: {name}: {error}");
+                                    let loc = ctx.locale();
+                                    ctx.push_toast(
+                                        crate::components::toast::ToastKind::Error,
+                                        tr!(
+                                            loc,
+                                            "drop_zone.web_read_failed",
+                                            name = name,
+                                            error = error
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }

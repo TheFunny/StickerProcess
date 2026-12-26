@@ -15,9 +15,7 @@ use wasm_bindgen::closure::Closure;
 
 pub enum DropEvent {
     Hover(bool),
-    File { name: String, data: Vec<u8> },
-    TooLarge { name: String },
-    ReadFailed { name: String, error: String },
+    Files(Vec<web_sys::File>),
 }
 
 thread_local! {
@@ -106,8 +104,9 @@ fn ensure_window_listeners() {
         };
         if let Some(entries) = collect_dropped_entries(&dt) {
             wasm_bindgen_futures::spawn_local(async move {
-                for file in flatten_web_entries(entries).await {
-                    enqueue_web_file(file);
+                let files = flatten_web_entries(entries).await;
+                if !files.is_empty() {
+                    emit(DropEvent::Files(files));
                 }
             });
             return;
@@ -115,10 +114,14 @@ fn ensure_window_listeners() {
         let Some(files) = dt.files() else {
             return;
         };
+        let mut batch = Vec::with_capacity(files.length() as usize);
         for i in 0..files.length() {
             if let Some(file) = files.item(i) {
-                enqueue_web_file(file);
+                batch.push(file);
             }
+        }
+        if !batch.is_empty() {
+            emit(DropEvent::Files(batch));
         }
     }) as Box<dyn FnMut(web_sys::DragEvent)>);
     let _ = window.add_event_listener_with_callback("drop", drop_cb.as_ref().unchecked_ref());
@@ -128,7 +131,7 @@ fn ensure_window_listeners() {
 
 /// FileReader 异步读取文件字节（绕开 dioxus FileData，直接走 web-sys）。
 /// 回调闭包由 `keep` 持有到 Promise 结算，结算后摘掉 reader 回调并 drop 闭包。
-async fn js_read_file_bytes(file: web_sys::File) -> Result<Vec<u8>, String> {
+pub async fn read_file_bytes(file: web_sys::File) -> Result<Vec<u8>, String> {
     type Callbacks = (Closure<dyn FnMut()>, Closure<dyn FnMut()>);
     let reader = web_sys::FileReader::new().map_err(|e| format!("{e:?}"))?;
     let keep: std::rc::Rc<RefCell<Option<Callbacks>>> = Default::default();
@@ -250,6 +253,7 @@ async fn read_dir_batch(reader: &JsValue) -> Option<js_sys::Array> {
 async fn flatten_web_entries(initial: Vec<JsValue>) -> Vec<web_sys::File> {
     const MAX_DEPTH: usize = 8;
     const MAX_FILES: usize = 256;
+    const MAX_DIR_ENTRIES: usize = 2048;
     let mut files = Vec::new();
     let mut stack: Vec<(JsValue, usize, bool)> =
         initial.into_iter().rev().map(|e| (e, 0, false)).collect();
@@ -282,6 +286,9 @@ async fn flatten_web_entries(initial: Vec<JsValue>) -> Vec<web_sys::File> {
             };
             let mut children = Vec::new();
             loop {
+                if children.len() >= MAX_DIR_ENTRIES {
+                    break;
+                }
                 let Some(batch) = read_dir_batch(&reader).await else {
                     break;
                 };
@@ -289,6 +296,9 @@ async fn flatten_web_entries(initial: Vec<JsValue>) -> Vec<web_sys::File> {
                     break;
                 }
                 for item in batch.iter() {
+                    if children.len() >= MAX_DIR_ENTRIES {
+                        break;
+                    }
                     children.push(item);
                 }
             }
@@ -310,24 +320,4 @@ async fn flatten_web_entries(initial: Vec<JsValue>) -> Vec<web_sys::File> {
         }
     }
     files
-}
-
-fn enqueue_web_file(file: web_sys::File) {
-    let name = file.name();
-    if file.size() > crate::media::MAX_WEB_INPUT_BYTES as f64 {
-        emit(DropEvent::TooLarge { name });
-        return;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        match js_read_file_bytes(file).await {
-            Ok(bytes) => {
-                log::info!("[drop] read ok: {name} ({}B)", bytes.len());
-                emit(DropEvent::File { name, data: bytes });
-            }
-            Err(e) => {
-                log::warn!("[drop] read failed: {name}: {e}");
-                emit(DropEvent::ReadFailed { name, error: e });
-            }
-        }
-    });
 }

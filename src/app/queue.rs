@@ -218,6 +218,12 @@ impl UiState {
         }
     }
 
+    /// 当前队列已占用的字节数（用于读文件前预检，避免超出上限后才白读入 WASM 内存）。
+    #[cfg(target_arch = "wasm32")]
+    pub fn web_queue_bytes(&self) -> u64 {
+        queue_memory_bytes(&self.tasks.peek())
+    }
+
     /// 网页端：前端文件字节直接入队（扩展名、重复项、单项大小、队列总量四项检查）。
     #[cfg(target_arch = "wasm32")]
     pub fn add_file_bytes(&mut self, name: String, data: Vec<u8>) {

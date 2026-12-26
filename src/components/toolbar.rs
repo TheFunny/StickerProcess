@@ -187,19 +187,45 @@ pub fn Toolbar() -> Element {
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let loc = ctx.settings.peek().language.resolve();
-                        for f in evt.data.files() {
-                            let name = f.name();
-                            if f.size() > crate::media::MAX_WEB_INPUT_BYTES as u64 {
-                                ctx.push_toast(
-                                    crate::components::toast::ToastKind::Warn,
-                                    tr!(loc, "drop_zone.web_file_too_large", name = name),
-                                );
-                                continue;
-                            }
+                        let files = evt.data.files();
+                        if !files.is_empty() {
                             spawn(async move {
-                                if let Ok(bytes) = f.read_bytes().await {
-                                    ctx.add_file_bytes(name, bytes.to_vec());
+                                for f in files {
+                                    let name = f.name();
+                                    let size = f.size();
+                                    if size > crate::media::MAX_WEB_INPUT_BYTES as u64 {
+                                        let loc = ctx.locale();
+                                        ctx.push_toast(
+                                            crate::components::toast::ToastKind::Warn,
+                                            tr!(loc, "drop_zone.web_file_too_large", name = name),
+                                        );
+                                        continue;
+                                    }
+                                    if ctx.web_queue_bytes().saturating_add(size)
+                                        > crate::media::MAX_WEB_QUEUE_BYTES as u64
+                                    {
+                                        let loc = ctx.locale();
+                                        ctx.push_toast(
+                                            crate::components::toast::ToastKind::Warn,
+                                            tr!(loc, "queue.web_queue_too_large", name = name),
+                                        );
+                                        continue;
+                                    }
+                                    match f.read_bytes().await {
+                                        Ok(bytes) => ctx.add_file_bytes(name, bytes.to_vec()),
+                                        Err(err) => {
+                                            let loc = ctx.locale();
+                                            ctx.push_toast(
+                                                crate::components::toast::ToastKind::Error,
+                                                tr!(
+                                                    loc,
+                                                    "drop_zone.web_read_failed",
+                                                    name = name,
+                                                    error = err
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             });
                         }
