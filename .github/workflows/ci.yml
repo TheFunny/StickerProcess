@@ -297,15 +297,7 @@ jobs:
         run: dx build --platform web --release --base-path /StickerProcess/
 
       - name: Assemble web artifact
-        run: |
-          out=web-dist
-          mkdir -p "$out"
-          cp -r target/dx/StickerProcess/release/web/public/. "$out/"
-          cp assets/ffmpeg.js assets/814.ffmpeg.js assets/ffmpeg-core-st.js \
-             assets/ffmpeg-core-st.wasm assets/ffmpeg-engine.js \
-             assets/webcodecs-engine.js assets/webm-muxer.js assets/favicon.png \
-             assets/og-image.png assets/manifest.webmanifest assets/sw.js "$out/"
-          cp "$out/index.html" "$out/404.html"
+        run: bash scripts/assemble-web.sh web-dist --inject-meta
 
       - name: Run headless Chrome E2E smoke test
         run: bash scripts/smoke-web.sh web-dist

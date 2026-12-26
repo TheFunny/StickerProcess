@@ -60,7 +60,6 @@ DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib" \
 ```bash
 bash scripts/fetch-ffmpeg-core.sh            # 获取 ffmpeg-core-st.{js,wasm} 到 assets/
 dx build --platform web --release            # 子路径部署加 --base-path /<repo>/
-# dx 不会复制 assets/，需手动拷入产物目录：
-cp assets/{ffmpeg.js,814.ffmpeg.js,ffmpeg-core-st.js,ffmpeg-core-st.wasm,ffmpeg-engine.js,webcodecs-engine.js,webm-muxer.js,favicon.png,og-image.png} \
-   target/dx/StickerProcess/release/web/public/
+# dx 不会复制 assets/，用组装脚本统一生成可部署目录（含 sw.js / manifest / 404.html）：
+bash scripts/assemble-web.sh web-dist        # 线上 Pages 另加 --inject-meta
 ```
