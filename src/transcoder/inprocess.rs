@@ -448,10 +448,7 @@ impl Transcoder {
         enc_video.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
         enc_video.set_time_base(OUT_TB);
         enc_video.set_bit_rate(target_bitrate as usize);
-        let mut opts = ffmpeg::Dictionary::new();
-        opts.set("crf", VP9_CRF.to_string());
-        opts.set("row-mt", "1");
-        opts.set("rc_buffer_size", vp9_bufsize(target_bitrate).to_string());
+        let opts = vp9_encoder_opts(target_bitrate, self.options.max_threads);
 
         let out_path = self
             .get_output()
@@ -827,6 +824,23 @@ fn sink_time_base(graph: &mut ffmpeg::filter::Graph, fallback: Rational) -> Rati
     }
 }
 
+/// 构建 libvpx-vp9 编码器 AVOption 字典：
+/// - `bufsize`（非结构体字段名 `rc_buffer_size`）：VBV 缓冲大小，与 sidecar/wasm 对齐
+/// - `threads`：配合 `row-mt=1` 启用多线程编码（`max_threads == 0` 取本机并发核数）
+fn vp9_encoder_opts(target_bitrate: u32, max_threads: usize) -> ffmpeg::Dictionary {
+    let threads = if max_threads > 0 {
+        max_threads
+    } else {
+        std::thread::available_parallelism().map_or(2, |n| n.get())
+    };
+    let mut opts = ffmpeg::Dictionary::new();
+    opts.set("crf", VP9_CRF.to_string());
+    opts.set("row-mt", "1");
+    opts.set("bufsize", vp9_bufsize(target_bitrate).to_string());
+    opts.set("threads", threads.to_string());
+    opts
+}
+
 /// 编码器 open 失败映射：EncoderNotFound 单列（本机无 libvpx 时显式报错，
 /// 不静默回退 sidecar），其余归 Encoder。
 fn map_open_err(e: ffmpeg::Error) -> TranscodeError {
@@ -858,6 +872,20 @@ fn next_pts(last: Option<i64>, pts: Option<i64>, from: Rational, to: Rational) -
 mod tests {
     use super::*;
     use crate::transcoder::Engine;
+
+    #[test]
+    fn vp9_encoder_opts_uses_bufsize_and_threads() {
+        let opts = vp9_encoder_opts(1_000_000, 3);
+        assert_eq!(opts.get("crf"), Some("26"));
+        assert_eq!(opts.get("row-mt"), Some("1"));
+        assert_eq!(opts.get("bufsize"), Some("1500000"));
+        assert_eq!(opts.get("rc_buffer_size"), None);
+        assert_eq!(opts.get("threads"), Some("3"));
+
+        let auto = vp9_encoder_opts(1_000_000, 0);
+        let threads: usize = auto.get("threads").unwrap().parse().unwrap();
+        assert!(threads >= 1);
+    }
 
     #[test]
     fn fps_rational_millisecond_precision() {
