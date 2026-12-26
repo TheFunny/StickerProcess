@@ -154,6 +154,8 @@ fn LanguageSection(loc: &'static str) -> Element {
     let lang_label = tr!(loc, "language.label");
     let lang_aria = tr!(loc, "language.aria");
 
+    let current_lang = ctx.settings.read().language;
+
     rsx! {
         div { class: "settings-section", "{lang_section}" }
         div { class: "settings-row",
@@ -161,7 +163,7 @@ fn LanguageSection(loc: &'static str) -> Element {
             select {
                 class: "input",
                 "aria-label": "{lang_aria}",
-                value: "{ctx.settings.read().language.as_str()}",
+                value: "{current_lang.as_str()}",
                 onchange: move |evt: Event<FormData>| {
                     let raw = evt.data.value();
                     ctx.update_settings(move |s| {
@@ -172,6 +174,7 @@ fn LanguageSection(loc: &'static str) -> Element {
                     option {
                         key: "{item.as_str()}",
                         value: "{item.as_str()}",
+                        selected: item == current_lang,
                         "{item.native_label(loc)}"
                     }
                 }
@@ -509,6 +512,8 @@ fn EngineSection(loc: &'static str, locked: bool) -> Element {
     let parallel_jobs_label = tr!(loc, "settings.parallel_jobs");
     let parallel_jobs_hint = tr!(loc, "settings.parallel_jobs_hint");
 
+    let current_engine = ctx.settings.read().engine;
+
     rsx! {
         div { class: "settings-section", "{section_engine}" }
         div { class: "settings-row",
@@ -517,7 +522,7 @@ fn EngineSection(loc: &'static str, locked: bool) -> Element {
                 class: "input",
                 disabled: locked,
                 "aria-label": "{engine_aria}",
-                value: "{ctx.settings.read().engine.as_str()}",
+                value: "{current_engine.as_str()}",
                 onchange: move |evt: Event<FormData>| {
                     let engine = evt.data.value();
                     // 选项固定合法；parse 失败（手改 DOM）兜底默认值
@@ -525,10 +530,15 @@ fn EngineSection(loc: &'static str, locked: bool) -> Element {
                         s.engine = crate::transcoder::Engine::parse(&engine).unwrap_or_default()
                     });
                 },
-                option { value: "inprocess", "{engine_inprocess}" }
+                option {
+                    value: "inprocess",
+                    selected: current_engine == crate::transcoder::Engine::Inprocess,
+                    "{engine_inprocess}"
+                }
                 option {
                     value: "sidecar",
                     disabled: !sidecar_available,
+                    selected: current_engine == crate::transcoder::Engine::Sidecar,
                     "{sidecar_label}"
                 }
             }
