@@ -6,32 +6,57 @@
 //!   全透明像素（`a == 0`）单独归并到槽 0 且不参与误差扩散，避免边缘渗色；
 //! - 一旦达标立即停止，兼顾画质与体积。
 
+use super::TranscodeError;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 量化色数阶梯：优先保画质，逐档压体积直到落入上限。
 const COLOR_STEPS: [usize; 5] = [256, 128, 64, 32, 16];
 
+fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
+    cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
 /// 当 `png_bytes` 超过 `max_bytes` 时，按色数阶梯生成 Indexed PNG 并经 `optimize` 后处理。
 ///
-/// 返回 `Some(best)` 表示产出了更小的 PNG（达标即早停）；若原本就未超限、解码失败、
-/// 或量化后未能更小，返回 `None`（调用方保留原无损产物）。
+/// 返回 `Ok(Some(best))` 表示产出了更小的 PNG（达标即早停）；若原本就未超限、解码失败、
+/// 或量化后未能更小，返回 `Ok(None)`（调用方保留原无损产物）；取消时立即返回
+/// `Err(TranscodeError::Cancelled)`。
 pub(super) fn shrink_png_to_limit(
     png_bytes: &[u8],
     max_bytes: usize,
+    cancel_flag: Option<&AtomicBool>,
     mut optimize: impl FnMut(&[u8]) -> Vec<u8>,
-) -> Option<Vec<u8>> {
-    if max_bytes == 0 || png_bytes.len() <= max_bytes {
-        return None;
+) -> Result<Option<Vec<u8>>, TranscodeError> {
+    if is_cancelled(cancel_flag) {
+        return Err(TranscodeError::Cancelled);
     }
-    let (width, height, rgba) = decode_rgba8(png_bytes)?;
+    if max_bytes == 0 || png_bytes.len() <= max_bytes {
+        return Ok(None);
+    }
+    let Some((width, height, rgba)) = decode_rgba8(png_bytes) else {
+        return Ok(None);
+    };
     let mut best: Option<Vec<u8>> = None;
 
     for &max_colors in &COLOR_STEPS {
+        if is_cancelled(cancel_flag) {
+            return Err(TranscodeError::Cancelled);
+        }
         let palette = build_palette(&rgba, max_colors);
         if palette.is_empty() {
             continue;
         }
-        let indices = map_pixels_dithered(&rgba, width as usize, height as usize, &palette);
+        let indices = map_pixels_dithered(
+            &rgba,
+            width as usize,
+            height as usize,
+            &palette,
+            cancel_flag,
+        )?;
+        if is_cancelled(cancel_flag) {
+            return Err(TranscodeError::Cancelled);
+        }
         let Some(raw) = encode_indexed_png(width, height, &palette, &indices) else {
             continue;
         };
@@ -43,11 +68,11 @@ pub(super) fn shrink_png_to_limit(
             let under_limit = candidate.len() <= max_bytes;
             best = Some(candidate);
             if under_limit {
-                return best;
+                return Ok(best);
             }
         }
     }
-    best
+    Ok(best)
 }
 
 /// 解码任意合法 PNG 为 RGBA8 像素流。
@@ -235,17 +260,31 @@ fn average_color(samples: &[ColorSample]) -> [u8; 4] {
 }
 
 /// 像素到调色板的最近邻映射 + 限幅 Floyd-Steinberg 抖动。
-/// 全透明像素固定落到索引 0 且不向邻域传播误差。
-fn map_pixels_dithered(rgba: &[u8], width: usize, height: usize, palette: &[[u8; 4]]) -> Vec<u8> {
+/// 全透明像素固定落到索引 0 且不向邻域传播误差；每行检查取消标志，并用 4096 槽直映缓存加速。
+fn map_pixels_dithered(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    palette: &[[u8; 4]],
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Vec<u8>, TranscodeError> {
+    const CACHE_BITS: usize = 12;
+    const CACHE_MASK: usize = (1 << CACHE_BITS) - 1;
+
     let mut indices = vec![0u8; width * height];
     let has_zero_alpha = palette.first().is_some_and(|p| p[3] == 0);
     let opaque_start = usize::from(has_zero_alpha && palette.len() > 1);
+    // tag == 0 表示空槽（有效非透明像素 target[3] >= 1，u32::from_le_bytes 恒非 0）。
+    let mut cache: Vec<(u32, u8)> = vec![(0, 0); CACHE_MASK + 1];
 
     // 双行误差缓冲（当前行 + 下一行），按 1/16 缩减误差强度避免高噪点反增压缩体积
     let mut cur_err = vec![[0i16; 4]; width + 2];
     let mut nxt_err = vec![[0i16; 4]; width + 2];
 
     for y in 0..height {
+        if is_cancelled(cancel_flag) {
+            return Err(TranscodeError::Cancelled);
+        }
         cur_err.fill([0; 4]);
         std::mem::swap(&mut cur_err, &mut nxt_err);
         for x in 0..width {
@@ -262,7 +301,15 @@ fn map_pixels_dithered(rgba: &[u8], width: usize, height: usize, palette: &[[u8;
                 (i16::from(rgba[off + 2]) + e[2]).clamp(0, 255) as u8,
                 (i16::from(a) + e[3]).clamp(1, 255) as u8,
             ];
-            let best_idx = nearest_palette_index(&target, palette, opaque_start);
+            let key = u32::from_le_bytes(target);
+            let slot = ((key.wrapping_mul(0x9E37_79B1)) as usize >> (32 - CACHE_BITS)) & CACHE_MASK;
+            let best_idx = if cache[slot].0 == key {
+                usize::from(cache[slot].1)
+            } else {
+                let idx = nearest_palette_index(&target, palette, opaque_start);
+                cache[slot] = (key, idx as u8);
+                idx
+            };
             indices[y * width + x] = best_idx as u8;
             let chosen = palette[best_idx];
 
@@ -281,7 +328,7 @@ fn map_pixels_dithered(rgba: &[u8], width: usize, height: usize, palette: &[[u8;
             }
         }
     }
-    indices
+    Ok(indices)
 }
 
 fn nearest_palette_index(target: &[u8; 4], palette: &[[u8; 4]], start: usize) -> usize {
@@ -369,7 +416,11 @@ mod tests {
     #[test]
     fn skips_when_already_under_limit() {
         let src = make_noisy_rgba_png(32, 32);
-        assert!(shrink_png_to_limit(&src, src.len() + 100, |b| b.to_vec()).is_none());
+        assert!(
+            shrink_png_to_limit(&src, src.len() + 100, None, |b| b.to_vec())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -378,7 +429,8 @@ mod tests {
         assert!(src.len() > 30_000, "fixture should be large: {}", src.len());
 
         let limit = src.len() / 3;
-        let shrunk = shrink_png_to_limit(&src, limit, |b| b.to_vec())
+        let shrunk = shrink_png_to_limit(&src, limit, None, |b| b.to_vec())
+            .unwrap()
             .expect("oversized PNG must be quantized");
         assert!(
             shrunk.len() <= limit,
@@ -397,16 +449,32 @@ mod tests {
     }
 
     #[test]
+    fn respects_cancel_flag_during_quantization() {
+        let src = make_noisy_rgba_png(64, 64);
+        let cancel = AtomicBool::new(true);
+        let err = shrink_png_to_limit(&src, 1024, Some(&cancel), |b| b.to_vec()).unwrap_err();
+        assert!(matches!(err, TranscodeError::Cancelled));
+    }
+
+    #[test]
     fn handles_invalid_zero_limit_transparent_semitransparent_and_rgb_inputs() {
         let noisy = make_noisy_rgba_png(32, 32);
-        assert!(shrink_png_to_limit(&noisy, 0, |b| b.to_vec()).is_none());
-        assert!(shrink_png_to_limit(b"not a png", 10, |b| b.to_vec()).is_none());
+        assert!(
+            shrink_png_to_limit(&noisy, 0, None, |b| b.to_vec())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            shrink_png_to_limit(b"not a png", 10, None, |b| b.to_vec())
+                .unwrap()
+                .is_none()
+        );
 
         // 全透明图：samples 为空，调色板只含透明槽 0，输出仍全透明
         let all_clear = vec![0u8; 32 * 32 * 4];
         let clear_pal = build_palette(&all_clear, 16);
         assert_eq!(clear_pal, vec![[0, 0, 0, 0]]);
-        let clear_idx = map_pixels_dithered(&all_clear, 32, 32, &clear_pal);
+        let clear_idx = map_pixels_dithered(&all_clear, 32, 32, &clear_pal, None).unwrap();
         let clear_png = encode_indexed_png(32, 32, &clear_pal, &clear_idx).unwrap();
         let (_, _, decoded_clear) = decode_rgba8(&clear_png).unwrap();
         assert!(decoded_clear.as_chunks::<4>().0.iter().all(|px| px[3] == 0));
@@ -422,7 +490,7 @@ mod tests {
         }
         let semi_pal = build_palette(&semi, 16);
         assert_eq!(semi_pal.len(), 2);
-        let semi_idx = map_pixels_dithered(&semi, 16, 16, &semi_pal);
+        let semi_idx = map_pixels_dithered(&semi, 16, 16, &semi_pal, None).unwrap();
         let semi_png = encode_indexed_png(16, 16, &semi_pal, &semi_idx).unwrap();
         let (_, _, decoded_semi) = decode_rgba8(&semi_png).unwrap();
         assert!(
@@ -452,7 +520,8 @@ mod tests {
             let mut w = enc.write_header().unwrap();
             w.write_image_data(&rgb).unwrap();
         }
-        let shrunk_rgb = shrink_png_to_limit(&rgb_png, rgb_png.len() / 2, |b| b.to_vec())
+        let shrunk_rgb = shrink_png_to_limit(&rgb_png, rgb_png.len() / 2, None, |b| b.to_vec())
+            .unwrap()
             .expect("oversized RGB PNG must quantize");
         assert!(
             !shrunk_rgb.windows(4).any(|w| w == b"tRNS"),

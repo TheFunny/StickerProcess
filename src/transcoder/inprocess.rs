@@ -224,7 +224,7 @@ struct VideoPipeline<'a> {
 }
 
 impl<'a> VideoPipeline<'a> {
-    fn open_encoder_if_needed(&mut self, width: u32, height: u32) -> Result<(), TranscodeError> {
+    fn open_encoder_if_needed(&mut self, sample: &VideoFrame) -> Result<(), TranscodeError> {
         if matches!(self.encoder, Vp9EncoderState::Open(_)) {
             return Ok(());
         }
@@ -240,9 +240,28 @@ impl<'a> VideoPipeline<'a> {
                 "encoder state machine corrupted".into(),
             ));
         };
-        video.set_width(width);
-        video.set_height(height);
+        video.set_width(sample.width());
+        video.set_height(sample.height());
         video.set_format(out_pix);
+        // 同步首帧色彩元数据，确保 libvpx-vp9 写入正确的色域/范围标签，避免 Full-Range / BT.709 偏色。
+        if sample.color_range() != ffmpeg::util::color::Range::Unspecified {
+            video.set_color_range(sample.color_range());
+        }
+        if sample.color_space() != ffmpeg::util::color::Space::Unspecified {
+            video.set_colorspace(sample.color_space());
+        }
+        if sample.color_primaries() != ffmpeg::util::color::Primaries::Unspecified {
+            unsafe {
+                (*video.as_mut_ptr()).color_primaries = sample.color_primaries().into();
+            }
+        }
+        if sample.color_transfer_characteristic()
+            != ffmpeg::util::color::TransferCharacteristic::Unspecified
+        {
+            unsafe {
+                (*video.as_mut_ptr()).color_trc = sample.color_transfer_characteristic().into();
+            }
+        }
         if let Some(fps) = fps {
             video.set_frame_rate(Some(fps));
         }
@@ -301,11 +320,14 @@ impl<'a> VideoPipeline<'a> {
                     } else {
                         Some(transform_video_frame(&self.oframe, orient)?)
                     };
-                    let (w, h) = match oriented.as_ref() {
-                        Some(f) => (f.width(), f.height()),
-                        None => (self.oframe.width(), self.oframe.height()),
-                    };
-                    self.open_encoder_if_needed(w, h)?;
+                    if let Some(f) = oriented.as_ref() {
+                        self.open_encoder_if_needed(f)?;
+                    } else {
+                        // 先借用自字段再打开编码器：通过短暂拷贝必要尺寸/色彩即可避免双借用冲突，
+                        // 或克隆轻量 ref-counted AVFrame（仅增引用计数不拷像素）。
+                        let sample = self.oframe.clone();
+                        self.open_encoder_if_needed(&sample)?;
+                    }
 
                     // 裁剪片段的起始 PTS 可能远大于 0：以首帧有效 PTS 归零，避免输出携带偏移
                     // 且保证进度条从 0% 平滑推进；VFR/异常源再经 next_pts 保证严格递增。
@@ -567,17 +589,28 @@ impl Transcoder {
     /// oxipng 无损优化（preset 4）→ 若仍超图片体积上限，自动调色板量化并再优化 → 写盘。
     /// sidecar `run_image` 同样复用。
     pub(super) fn write_optimized_png(&mut self, raw: &[u8]) -> Result<(), TranscodeError> {
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            return Err(TranscodeError::Cancelled);
+        }
         let mut option = oxipng::Options::from_preset(4);
         option.strip = oxipng::StripChunks::Safe;
         option.optimize_alpha = true;
         let optimized = oxipng::optimize_from_memory(raw, &option)
             .map_err(|_| TranscodeError::ImagePipe("optimize failed"))?;
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            return Err(TranscodeError::Cancelled);
+        }
         let max_bytes = (self.options.image_max_size_kb as usize).saturating_mul(1024);
         let final_png = if max_bytes > 0 && optimized.len() > max_bytes {
-            super::png_quant::shrink_png_to_limit(&optimized, max_bytes, |candidate| {
-                oxipng::optimize_from_memory(candidate, &option)
-                    .unwrap_or_else(|_| candidate.to_vec())
-            })
+            super::png_quant::shrink_png_to_limit(
+                &optimized,
+                max_bytes,
+                Some(&self.cancel_flag),
+                |candidate| {
+                    oxipng::optimize_from_memory(candidate, &option)
+                        .unwrap_or_else(|_| candidate.to_vec())
+                },
+            )?
             .unwrap_or(optimized)
         } else {
             optimized

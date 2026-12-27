@@ -140,8 +140,13 @@ impl Transcoder {
             Some(MediaType::Image(_)) => {
                 let max_bytes = (self.options.image_max_size_kb as usize).saturating_mul(1024);
                 if max_bytes > 0 && out.len() > max_bytes {
-                    super::png_quant::shrink_png_to_limit(&out, max_bytes, |raw| raw.to_vec())
-                        .unwrap_or(out)
+                    super::png_quant::shrink_png_to_limit(
+                        &out,
+                        max_bytes,
+                        Some(&self.cancel_flag),
+                        |raw| raw.to_vec(),
+                    )?
+                    .unwrap_or(out)
                 } else {
                     out
                 }
