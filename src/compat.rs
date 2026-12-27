@@ -119,6 +119,8 @@ mod desktop {
 
     pub fn collect_blocking(settings: &Settings) -> CompatReport {
         let loc = settings.language.resolve();
+        // 先重探 sidecar 再解析引擎，避免「平台/路由策略」沿用旧缓存与「引擎」段自相矛盾。
+        let engines = engine_rows(loc);
         let resolved = crate::runner::resolve_engine(settings.engine);
         CompatReport {
             sections: vec![
@@ -126,7 +128,7 @@ mod desktop {
                     tr!(loc, "compat.section_platform"),
                     platform_rows(settings, resolved, loc),
                 ),
-                CompatSection::new(tr!(loc, "compat.section_engines"), engine_rows(loc)),
+                CompatSection::new(tr!(loc, "compat.section_engines"), engines),
                 CompatSection::new(
                     tr!(loc, "compat.section_output"),
                     vec![output_row(settings, loc)],

@@ -19,23 +19,33 @@ pub fn CompatModal() -> Element {
     let mut report = use_signal(|| None::<CompatReport>);
     // Re-check 的触发器：仅凭 report 置 None 不会重跑 effect（依赖没变）
     let mut nonce = use_signal(|| 0u32);
-    // 已完成的批次号与语言：同语言重开走缓存，切换语言或 Re-check 时自动重采
-    let mut probed = use_signal(|| None::<(u32, &'static str)>);
+    // 已完成的批次号、语言与相关配置：同配置重开走缓存，变更或 Re-check 时自动重采
+    let mut probed = use_signal(|| None::<(u32, &'static str, crate::transcoder::Engine, String)>);
+    // 探测代数：快速切换语言/配置时丢弃较晚返回的旧结果，防覆盖新报告
+    let mut probe_gen = use_signal(|| 0u64);
     let mut probing = use_signal(|| false);
     let open = ctx.show_compat;
 
     use_effect(move || {
-        let want = (nonce(), locale()); // 依赖：每次 Re-check 或语言切换
-        if !open.cloned() || *probed.peek() == Some(want) {
+        let (engine, output_dir) = {
+            let s = ctx.settings.read();
+            (s.engine, s.output_dir.clone())
+        };
+        let want = (nonce(), locale(), engine, output_dir);
+        if !open.cloned() || *probed.peek() == Some(want.clone()) {
             return;
         }
+        let gen = *probe_gen.peek() + 1;
+        probe_gen.set(gen);
         probing.set(true);
         let settings = ctx.settings.peek().clone();
         spawn(async move {
             let collected = crate::compat::collect(settings).await;
-            report.set(Some(collected));
-            probed.set(Some(want));
-            probing.set(false);
+            if *probe_gen.peek() == gen {
+                report.set(Some(collected));
+                probed.set(Some(want));
+                probing.set(false);
+            }
         });
     });
 
