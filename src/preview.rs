@@ -13,8 +13,10 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-use wry::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use wry::http::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use wry::http::{Request as HttpRequest, Response as HttpResponse, StatusCode};
 
 /// Windows 下 wry 对自定义协议的 workaround 前缀（`{http}://{name}.`）。
@@ -109,11 +111,14 @@ impl AllowList {
         }
     }
 
-    fn contains(&self, path: &Path) -> bool {
+    /// 校验路径是否在白名单中，并返回已规范化的真实路径（避免后续重用原始路径引入 TOCTOU）。
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
         let norm = normalize_path(path);
         self.0
             .read()
-            .is_ok_and(|guard| guard.allowed.contains(&norm))
+            .ok()
+            .filter(|guard| guard.allowed.contains(&norm))
+            .map(|_| norm)
     }
 }
 
@@ -172,6 +177,32 @@ fn thumb_cache() -> &'static RwLock<ThumbCache> {
     CACHE.get_or_init(|| RwLock::new(ThumbCache::new(MAX_THUMB_CACHE)))
 }
 
+/// 限制同时运行的缩略图 FFmpeg 解码数量，防止拖入大量视频时打满 tokio blocking 线程池、饿死探测与转码。
+fn thumb_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let limit = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 4);
+        tokio::sync::Semaphore::new(limit)
+    })
+}
+
+/// 同一路径缩略图解码的并发去重锁：同一视频被重复请求时仅解码一次，后续请求直接复用缓存。
+fn thumb_inflight_lock(key: &Path) -> Arc<Mutex<()>> {
+    static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>> =
+        OnceLock::new();
+    let map = INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, v| v.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(key.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 /// 用当前队列中全部任务的输入与输出路径替换 `preview://` 访问白名单，并同步回收已离队缩略图缓存。
 pub fn sync_allowed<I, P>(paths: I)
 where
@@ -209,9 +240,16 @@ pub fn thumb_url(path: &Path) -> String {
 }
 
 /// 注册到 `Config`；读盘放在 tokio 阻塞线程，避免卡 UI。
+/// 缩略图请求先过 `thumb_semaphore()` 限流再进入阻塞线程池。
 pub fn register(config: Config) -> Config {
     config.with_asynchronous_custom_protocol("preview", |_id, request, responder| {
         tokio::spawn(async move {
+            let is_thumb = query_param(request.uri().query(), "thumb").as_deref() == Some("1");
+            let _permit = if is_thumb {
+                thumb_semaphore().acquire().await.ok()
+            } else {
+                None
+            };
             let response = tokio::task::spawn_blocking(move || handle(request))
                 .await
                 .unwrap_or_else(|_| not_found());
@@ -230,34 +268,45 @@ fn handle_with(
     allowlist: &AllowList,
     thumbs: &RwLock<ThumbCache>,
 ) -> HttpResponse<Cow<'static, [u8]>> {
-    let Some(path) = query_param(request.uri().query(), "p").map(PathBuf::from) else {
+    let Some(raw_path) = query_param(request.uri().query(), "p").map(PathBuf::from) else {
         return not_found();
     };
-    // 在扩展名/metadata 之前先查白名单，防止探测队列外任意文件是否存在。
-    if !allowlist.contains(&path) {
+    // 在扩展名/metadata 之前先查白名单，并复用其规范化路径（消除 TOCTOU）。
+    let Some(path) = allowlist.resolve(&raw_path) else {
         return forbidden();
-    }
+    };
     let Some(mime) = mime_for(&path) else {
         return not_found();
     };
     if query_param(request.uri().query(), "thumb").as_deref() == Some("1") {
-        let key = normalize_path(&path);
-        if let Some(cached) = thumbs.read().ok().and_then(|g| g.get(&key)) {
+        if let Some(cached) = thumbs.read().ok().and_then(|g| g.get(&path)) {
+            return full("image/png", cached);
+        }
+        let path_lock = thumb_inflight_lock(&path);
+        let _inflight_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = thumbs.read().ok().and_then(|g| g.get(&path)) {
             return full("image/png", cached);
         }
         return match crate::transcoder::render_video_thumbnail(&path, THUMB_DIM) {
             Ok(png) => {
                 if let Ok(mut cache) = thumbs.write() {
-                    cache.insert(key, png.clone());
+                    cache.insert(path, png.clone());
                 }
                 full("image/png", png)
             }
             Err(_) => not_found(),
         };
     }
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return not_found();
     };
+    let Ok(meta) = file.metadata() else {
+        return not_found();
+    };
+    // 仅允许常规文件，拒绝目录、命名管道（FIFO）等非常规节点阻塞读线程。
+    if !meta.is_file() {
+        return not_found();
+    }
     let total = meta.len();
 
     // 图片（<img>）一律整文件：即便携带 Range 也不截段，否则 8 MiB 窗口会切出
@@ -272,7 +321,7 @@ fn handle_with(
             .ok()
             .and_then(|header| parse_range(Some(header), total));
         return match range {
-            Some((start, end)) => match read_slice(&path, start, end) {
+            Some((start, end)) => match read_slice(file, start, end) {
                 Some(data) => partial(mime, data, start, end, total),
                 None => not_found(),
             },
@@ -281,12 +330,13 @@ fn handle_with(
     }
 
     // wry 的自定义协议响应体必须整体交给 responder；图片无 Range，按整文件
-    // 返回，超过 MAX_FULL 才 413（防伪装扩展名的超大文件整读进内存）。
+    // 返回，超过 MAX_FULL 才 413（并用 take(MAX_FULL + 1) 有界读取，防持续增长文件撑爆内存）。
     if total > MAX_FULL {
         return payload_too_large();
     }
-    match std::fs::read(&path) {
-        Ok(data) => full(mime, data),
+    match read_bounded(file, MAX_FULL) {
+        Ok(Some(data)) => full(mime, data),
+        Ok(None) => payload_too_large(),
         Err(_) => not_found(),
     }
 }
@@ -301,13 +351,15 @@ const MAX_WINDOW: u64 = 8 * 1024 * 1024;
 const MAX_FULL: u64 = 64 * 1024 * 1024;
 
 fn full(mime: &'static str, data: Body) -> HttpResponse<Cow<'static, [u8]>> {
-    HttpResponse::builder()
+    let mut builder = HttpResponse::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime)
         .header(CONTENT_LENGTH, data.len() as u64)
-        .header(ACCEPT_RANGES, "bytes")
-        .body(Cow::Owned(data))
-        .unwrap()
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if !mime.starts_with("image/") {
+        builder = builder.header(ACCEPT_RANGES, "bytes");
+    }
+    builder.body(Cow::Owned(data)).unwrap()
 }
 
 fn partial(
@@ -323,6 +375,7 @@ fn partial(
         .header(CONTENT_LENGTH, end - start + 1)
         .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
         .header(ACCEPT_RANGES, "bytes")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Cow::Owned(data))
         .unwrap()
 }
@@ -330,6 +383,8 @@ fn partial(
 fn error(status: StatusCode) -> HttpResponse<Cow<'static, [u8]>> {
     HttpResponse::builder()
         .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Cow::Borrowed(&b"request failed"[..]))
         .unwrap()
 }
@@ -349,7 +404,9 @@ fn payload_too_large() -> HttpResponse<Cow<'static, [u8]>> {
 fn range_not_satisfiable(total: u64) -> HttpResponse<Cow<'static, [u8]>> {
     HttpResponse::builder()
         .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(CONTENT_RANGE, format!("bytes */{total}"))
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Cow::Borrowed(&b"range not satisfiable"[..]))
         .unwrap()
 }
@@ -380,9 +437,20 @@ fn parse_range(header: Option<&str>, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-fn read_slice(path: &Path, start: u64, end: u64) -> Option<Body> {
+fn read_bounded(file: std::fs::File, max_bytes: u64) -> std::io::Result<Option<Body>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
+}
+
+fn read_slice(mut file: std::fs::File, start: u64, end: u64) -> Option<Body> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(start)).ok()?;
     let len = usize::try_from(end - start + 1).ok()?;
     let mut buf = vec![0u8; len];
@@ -761,5 +829,36 @@ mod tests {
         cache.retain(|k| k == &c);
         assert_eq!(cache.get(&a), None);
         assert_eq!(cache.get(&c), Some(vec![3]));
+    }
+
+    #[test]
+    fn handle_emits_nosniff_rejects_directories_and_omits_image_accept_ranges() {
+        let root = crate::test_support::TempPath::dir("prev_hdrs");
+        let img = root.path().join("pic.png");
+        let vid = root.path().join("clip.webm");
+        let fake_dir = root.path().join("not_a_file.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&vid, b"webm").unwrap();
+        std::fs::create_dir(&fake_dir).unwrap();
+
+        let allow = AllowList::new();
+        allow.insert(&img);
+        allow.insert(&vid);
+        allow.insert(&fake_dir);
+
+        let img_resp = handle_test(request(&img, None), &allow);
+        assert_eq!(img_resp.status(), StatusCode::OK);
+        assert_eq!(img_resp.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(!img_resp.headers().contains_key(ACCEPT_RANGES));
+
+        let vid_resp = handle_test(request(&vid, None), &allow);
+        assert_eq!(vid_resp.status(), StatusCode::OK);
+        assert_eq!(vid_resp.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(vid_resp.headers()[ACCEPT_RANGES], "bytes");
+
+        let dir_resp = handle_test(request(&fake_dir, None), &allow);
+        assert_eq!(dir_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(dir_resp.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(dir_resp.headers()[CONTENT_TYPE], "text/plain; charset=utf-8");
     }
 }
