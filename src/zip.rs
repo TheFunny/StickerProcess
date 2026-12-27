@@ -11,6 +11,7 @@ const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
 const EOCD_SIG: u32 = 0x0605_4b50;
 const VERSION_NEEDED: u16 = 20;
 const VERSION_MADE_BY: u16 = (3 << 8) | 20; // Unix + 2.0
+const UNIX_FILE_EXTERNAL_ATTRS: u32 = 0o100_644u32 << 16; // S_IFREG | 0644
 const FLAG_UTF8: u16 = 0x0800;
 const METHOD_STORE: u16 = 0;
 const DOS_TIME_ZERO: u16 = 0x0000;
@@ -73,13 +74,14 @@ impl ZipBuilder {
         self.entries.is_empty()
     }
 
-    /// 清洗文件名（去掉路径分隔符 / 控制字符）并大小写无关去重（`a (2).webm`）。
-    fn allocate_name(&mut self, raw: &str) -> String {
+    /// 清洗文件名（去掉路径分隔符、Windows 非法字符与控制字符）并大小写无关挑选唯一名
+    /// （`a (2).webm`）；不修改 `used_names`，由调用方在全部校验通过后再登记。
+    fn pick_unique_name(&self, raw: &str) -> String {
         let cleaned: String = raw
             .trim_start_matches(['/', '\\'])
             .chars()
             .map(|c| match c {
-                '/' | '\\' | '\0' => '_',
+                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
                 c if c.is_control() => '_',
                 c => c,
             })
@@ -90,7 +92,7 @@ impl ZipBuilder {
             cleaned
         };
 
-        if self.used_names.insert(base.to_ascii_lowercase()) {
+        if !self.used_names.contains(&base.to_ascii_lowercase()) {
             return base;
         }
         let (stem, ext) = match base.rsplit_once('.') {
@@ -103,7 +105,7 @@ impl ZipBuilder {
                 Some(e) => format!("{stem} ({n}).{e}"),
                 None => format!("{stem} ({n})"),
             };
-            if self.used_names.insert(candidate.to_ascii_lowercase()) {
+            if !self.used_names.contains(&candidate.to_ascii_lowercase()) {
                 return candidate;
             }
             n += 1;
@@ -118,7 +120,7 @@ impl ZipBuilder {
         let offset =
             u32::try_from(self.buf.len()).map_err(|_| "zip archive exceeds 4 GiB limit")?;
 
-        let name = self.allocate_name(raw_name);
+        let name = self.pick_unique_name(raw_name);
         let name_bytes = name.as_bytes();
         let name_len =
             u16::try_from(name_bytes.len()).map_err(|_| "filename exceeds 64 KiB zip limit")?;
@@ -131,6 +133,8 @@ impl ZipBuilder {
             .and_then(|n| n.checked_add(data.len()))
             .ok_or("zip size overflow")?;
         u32::try_from(entry_end).map_err(|_| "zip archive exceeds 4 GiB limit")?;
+
+        self.used_names.insert(name.to_ascii_lowercase());
 
         self.buf
             .extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
@@ -177,7 +181,8 @@ impl ZipBuilder {
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk number start
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            self.buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            self.buf
+                .extend_from_slice(&UNIX_FILE_EXTERNAL_ATTRS.to_le_bytes()); // external attrs (Unix 0644)
             self.buf.extend_from_slice(&entry.offset.to_le_bytes());
             self.buf.extend_from_slice(&entry.name);
         }
@@ -230,6 +235,7 @@ mod tests {
             let cd_uncomp = u32_le(archive, cursor + 24) as usize;
             assert_eq!(cd_comp, cd_uncomp);
             let name_len = u16_le(archive, cursor + 28) as usize;
+            assert_eq!(u32_le(archive, cursor + 38), UNIX_FILE_EXTERNAL_ATTRS);
             let local_off = u32_le(archive, cursor + 42) as usize;
             let cd_name =
                 std::str::from_utf8(&archive[cursor + 46..cursor + 46 + name_len]).unwrap();
@@ -328,5 +334,19 @@ mod tests {
                 "readme (2)",
             ]
         );
+    }
+
+    #[test]
+    fn zip_sanitizes_windows_illegal_chars_and_keeps_used_names_clean_on_error() {
+        let mut z = ZipBuilder::new();
+        z.add_file(r#"a:b*c?d"e<f>g|h.png"#, b"1").unwrap();
+        let huge_name = "x".repeat(u16::MAX as usize + 1);
+        assert!(z.add_file(&huge_name, b"2").is_err());
+        assert!(!z.used_names.contains(&huge_name));
+
+        let archive = z.finish().unwrap();
+        let entries = parse_zip_entries(&archive);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "a_b_c_d_e_f_g_h.png");
     }
 }
