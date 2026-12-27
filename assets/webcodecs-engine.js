@@ -764,6 +764,7 @@
     a.href = url;
     a.download = filename;
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    // 开启“每次下载前询问保存位置”的用户可能需要十几秒选目录；延迟 60s 再回收 Blob URL。
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
   };
 })();
