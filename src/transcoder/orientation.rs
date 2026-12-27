@@ -3,6 +3,7 @@
 //! 静态 libavfilter 未编入 transpose/hflip/vflip，因此在缩放后的输出帧上
 //! 按 display matrix 在纯 Rust 中执行 90° 倍数旋转与镜像。
 
+use super::TranscodeError;
 use ffmpeg_the_third as ffmpeg;
 use ffmpeg_the_third::format::Pixel;
 use ffmpeg_the_third::frame::video::Video as VideoFrame;
@@ -105,14 +106,42 @@ pub(super) fn frame_orientation(frame: &VideoFrame) -> Option<Orientation> {
     decode_display_matrix(sd.data()).map(|m| Orientation::from_display_matrix(&m))
 }
 
+/// 校验帧平面指针非空且 `linesize > 0`，防止 `VideoFrame::new` 分配失败（OOM）或
+/// 负步长底向上帧在 `ffmpeg-the-third` 的 `stride()`/`data()` 里触发 panic/UB。
+pub(super) fn positive_linesize(frame: &VideoFrame, plane: usize) -> Option<usize> {
+    if plane >= frame.planes() || plane >= 8 {
+        return None;
+    }
+    // Safety: frame.as_ptr() 指向有效 AVFrame，且 plane < 8 处于 data/linesize 定长数组范围内。
+    let (raw_ls, ptr) = unsafe {
+        let av = &*frame.as_ptr();
+        (av.linesize[plane], av.data[plane])
+    };
+    if ptr.is_null() || raw_ls <= 0 {
+        return None;
+    }
+    usize::try_from(raw_ls).ok()
+}
+
 /// 按 `orient` 在纯 Rust 中旋转/翻转各平面像素。
-pub(super) fn transform_video_frame(src: &VideoFrame, orient: Orientation) -> VideoFrame {
+pub(super) fn transform_video_frame(
+    src: &VideoFrame,
+    orient: Orientation,
+) -> Result<VideoFrame, TranscodeError> {
+    if src.width() == 0 || src.height() == 0 || src.planes() == 0 {
+        return Err(TranscodeError::Filter("empty source video frame".into()));
+    }
     let (dst_w, dst_h) = if orient.swaps_axes {
         (src.height(), src.width())
     } else {
         (src.width(), src.height())
     };
     let mut dst = VideoFrame::new(src.format(), dst_w, dst_h);
+    if dst.planes() != src.planes() {
+        return Err(TranscodeError::Filter(
+            "failed to allocate rotated video frame".into(),
+        ));
+    }
     dst.set_pts(src.pts());
     dst.set_color_space(src.color_space());
     dst.set_color_range(src.color_range());
@@ -127,8 +156,31 @@ pub(super) fn transform_video_frame(src: &VideoFrame, orient: Orientation) -> Vi
     for p in 0..src.planes() {
         let pw = src.plane_width(p) as usize;
         let ph = src.plane_height(p) as usize;
-        let src_stride = src.stride(p);
-        let dst_stride = dst.stride(p);
+        let dst_pw = dst.plane_width(p) as usize;
+        let dst_ph = dst.plane_height(p) as usize;
+        let src_stride = positive_linesize(src, p)
+            .ok_or_else(|| TranscodeError::Filter("invalid source frame plane layout".into()))?;
+        let dst_stride = positive_linesize(&dst, p).ok_or_else(|| {
+            TranscodeError::Filter("failed to allocate rotated frame plane".into())
+        })?;
+        let src_row_bytes = pw
+            .checked_mul(bpp)
+            .ok_or_else(|| TranscodeError::Filter("source plane row overflow".into()))?;
+        let dst_row_bytes = dst_pw
+            .checked_mul(bpp)
+            .ok_or_else(|| TranscodeError::Filter("dest plane row overflow".into()))?;
+        if src_stride < src_row_bytes || dst_stride < dst_row_bytes {
+            return Err(TranscodeError::Filter(
+                "plane stride smaller than row".into(),
+            ));
+        }
+        let expected_dst_w = if orient.swaps_axes { ph } else { pw };
+        let expected_dst_h = if orient.swaps_axes { pw } else { ph };
+        if dst_pw < expected_dst_w || dst_ph < expected_dst_h {
+            return Err(TranscodeError::Filter(
+                "rotated plane dimension mismatch".into(),
+            ));
+        }
         let src_data = src.data(p);
         let dst_data = dst.data_mut(p);
         for y in 0..ph {
@@ -140,7 +192,7 @@ pub(super) fn transform_video_frame(src: &VideoFrame, orient: Orientation) -> Vi
             }
         }
     }
-    dst
+    Ok(dst)
 }
 
 #[cfg(test)]
@@ -232,7 +284,7 @@ mod tests {
         let mut m = [0i32; 9];
         unsafe { ffmpeg::ffi::av_display_rotation_set(m.as_mut_ptr(), 90.0) };
         let cw90 = Orientation::from_display_matrix(&m);
-        let out_rgba = transform_video_frame(&rgba, cw90);
+        let out_rgba = transform_video_frame(&rgba, cw90).unwrap();
         assert_eq!((out_rgba.width(), out_rgba.height()), (2, 4));
         let o_stride = out_rgba.stride(0);
         let o_data = out_rgba.data(0);
@@ -244,7 +296,7 @@ mod tests {
         let y_stride = yuv.stride(0);
         yuv.data_mut(0)[0..2].copy_from_slice(&0x0311u16.to_ne_bytes());
         yuv.data_mut(0)[y_stride..y_stride + 2].copy_from_slice(&0x0222u16.to_ne_bytes());
-        let out_yuv = transform_video_frame(&yuv, cw90);
+        let out_yuv = transform_video_frame(&yuv, cw90).unwrap();
         assert_eq!((out_yuv.width(), out_yuv.height()), (2, 4));
         let oy = out_yuv.data(0);
         assert_eq!(&oy[2..4], &0x0311u16.to_ne_bytes());
@@ -263,7 +315,7 @@ mod tests {
         yuv.data_mut(1)[0] = 0xBB; // U (0,0) -> (1,0)
         let v_stride = yuv.stride(2);
         yuv.data_mut(2)[v_stride] = 0xCC; // V (0,1) -> (0,0)
-        let out_yuv = transform_video_frame(&yuv, cw90);
+        let out_yuv = transform_video_frame(&yuv, cw90).unwrap();
         assert_eq!((out_yuv.width(), out_yuv.height()), (4, 4));
         assert_eq!(out_yuv.data(0)[3], 0xAA);
         assert_eq!(out_yuv.data(1)[1], 0xBB);
@@ -279,9 +331,14 @@ mod tests {
         let a_stride = yuva.stride(3);
         yuva.data_mut(3)[1] = 0x42; // (1,0) -> (1,1)
         yuva.data_mut(3)[a_stride + 2] = 0x99; // (2,1) -> (2,0)
-        let out_yuva = transform_video_frame(&yuva, vflip);
+        let out_yuva = transform_video_frame(&yuva, vflip).unwrap();
         let oa_stride = out_yuva.stride(3);
         assert_eq!(out_yuva.data(3)[oa_stride + 1], 0x42);
         assert_eq!(out_yuva.data(3)[2], 0x99);
+
+        // 空帧/未分配缓冲返回 Err 而非 panic/abort
+        let empty = VideoFrame::empty();
+        assert!(transform_video_frame(&empty, cw90).is_err());
+        assert_eq!(positive_linesize(&empty, 0), None);
     }
 }

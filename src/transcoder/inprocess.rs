@@ -12,7 +12,7 @@
 
 use super::command::{VP9_CRF, scale_filter, vp9_bufsize};
 use super::orientation::{
-    Orientation, frame_orientation, stream_orientation, transform_video_frame,
+    Orientation, frame_orientation, positive_linesize, stream_orientation, transform_video_frame,
 };
 use super::{TranscodeError, Transcoder};
 use crate::media::{MediaType, VideoType};
@@ -299,7 +299,7 @@ impl<'a> VideoPipeline<'a> {
                     let oriented = if orient.is_identity() {
                         None
                     } else {
-                        Some(transform_video_frame(&self.oframe, orient))
+                        Some(transform_video_frame(&self.oframe, orient)?)
                     };
                     let (w, h) = match oriented.as_ref() {
                         Some(f) => (f.width(), f.height()),
@@ -651,11 +651,11 @@ fn decode_first_frame_rgba(
         }
     }
     let out_frame = out_frame.ok_or(TranscodeError::Filter("no filtered frame".into()))?;
-    Ok(if filter.orient.is_identity() {
-        out_frame
+    if filter.orient.is_identity() {
+        Ok(out_frame)
     } else {
         transform_video_frame(&out_frame, filter.orient)
-    })
+    }
 }
 
 /// 将 `Pixel::RGBA` 帧编码为 8-bit RGBA PNG（行步长紧凑时零拷贝）。
@@ -668,7 +668,9 @@ fn encode_rgba_frame_to_png(
     if w == 0 || h == 0 {
         return Err(TranscodeError::Encoder("empty RGBA frame".into()));
     }
-    let stride = frame.stride(0);
+    // 必须在调用 frame.data(0) 之前校验指针非空且 linesize > 0，防负步长底向上帧触发 UB/panic。
+    let stride = positive_linesize(frame, 0)
+        .ok_or_else(|| TranscodeError::Encoder("invalid or negative RGBA linesize".into()))?;
     let data = frame.data(0);
     let row_bytes = (w as usize)
         .checked_mul(4)
