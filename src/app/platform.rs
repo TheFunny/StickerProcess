@@ -100,9 +100,25 @@ fn reveal_parent_dir(path: &std::path::Path) -> &std::path::Path {
         .unwrap_or(path)
 }
 
+/// Unix 下后台回收文件管理器子进程退出态，防止泄漏 `<defunct>` 僵尸进程。
+#[cfg(not(target_arch = "wasm32"))]
+fn reap_child(child: std::process::Child) {
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new()
+            .name("reap-opener".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    let _ = child;
+}
+
 /// 在系统文件管理器中打开目录。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_folder(dir: &str) -> std::io::Result<std::process::Child> {
+pub fn open_folder(dir: &str) -> std::io::Result<()> {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
         return Err(std::io::Error::new(
@@ -112,36 +128,42 @@ pub fn open_folder(dir: &str) -> std::io::Result<std::process::Child> {
     }
     let abs = resolve_local_path(std::path::Path::new(trimmed))?;
     #[cfg(target_os = "windows")]
-    return std::process::Command::new("explorer").arg(&abs).spawn();
+    let child = std::process::Command::new("explorer").arg(&abs).spawn()?;
     #[cfg(target_os = "macos")]
-    return std::process::Command::new("open")
+    let child = std::process::Command::new("open")
         .arg("--")
         .arg(&abs)
-        .spawn();
+        .spawn()?;
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    return std::process::Command::new("xdg-open").arg(&abs).spawn();
+    let child = std::process::Command::new("xdg-open").arg(&abs).spawn()?;
+    reap_child(child);
+    Ok(())
 }
 
 /// 在系统文件管理器中定位并选中指定文件。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn reveal_file(path: &std::path::Path) -> std::io::Result<std::process::Child> {
+pub fn reveal_file(path: &std::path::Path) -> std::io::Result<()> {
     let abs = resolve_local_path(path)?;
     #[cfg(target_os = "windows")]
-    {
+    let child = {
         use std::os::windows::process::CommandExt;
         let arg = format_windows_select_arg(&abs)?;
-        std::process::Command::new("explorer").raw_arg(arg).spawn()
-    }
+        std::process::Command::new("explorer")
+            .raw_arg(arg)
+            .spawn()?
+    };
     #[cfg(target_os = "macos")]
-    return std::process::Command::new("open")
+    let child = std::process::Command::new("open")
         .arg("-R")
         .arg("--")
         .arg(&abs)
-        .spawn();
+        .spawn()?;
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    return std::process::Command::new("xdg-open")
+    let child = std::process::Command::new("xdg-open")
         .arg(reveal_parent_dir(&abs))
-        .spawn();
+        .spawn()?;
+    reap_child(child);
+    Ok(())
 }
 
 impl UiState {
