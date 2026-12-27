@@ -160,7 +160,7 @@ pub fn App() -> Element {
         ) && ctx.save_pending.cloned()
         {
             let mut writer = ctx;
-            writer.flush_settings();
+            writer.flush_settings_on_close();
         }
     });
 

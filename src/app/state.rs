@@ -328,8 +328,20 @@ impl UiState {
         self.flush_settings();
     }
 
+    /// 关窗/退出阶段静默落盘：推进 `save_epoch` 令在途去抖退场，失败只记日志不再弹 toast。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn flush_settings_on_close(&mut self) {
+        let next = self.save_epoch.cloned().wrapping_add(1);
+        self.save_epoch.set(next);
+        self.flush_settings_inner(false);
+    }
+
     /// 落盘当前设置快照。成功清 dirty（保留失败态：关窗兜底会再试一次）。
     pub fn flush_settings(&mut self) {
+        self.flush_settings_inner(true);
+    }
+
+    fn flush_settings_inner(&mut self, notify_on_err: bool) {
         let snapshot = self.settings.cloned();
         let saved = config::save(&snapshot);
         #[cfg(not(target_arch = "wasm32"))]
@@ -338,10 +350,12 @@ impl UiState {
         }
         if let Err(e) = saved {
             log::error!("Failed to save settings: {e}");
-            let loc = self.locale();
-            let text = crate::i18n::tr!(loc, "settings.save_failed", error = e).into_owned();
-            if !self.toasts.cloned().iter().any(|t| t.text == text) {
-                self.push_toast(ToastKind::Error, text);
+            if notify_on_err {
+                let loc = self.locale();
+                let text = crate::i18n::tr!(loc, "settings.save_failed", error = e).into_owned();
+                if !self.toasts.cloned().iter().any(|t| t.text == text) {
+                    self.push_toast(ToastKind::Error, text);
+                }
             }
         }
     }
