@@ -201,17 +201,14 @@ impl MediaFile {
 
         let duration = ictx.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE);
 
+        let format_name = ictx.format().name().to_string();
         let ist = ictx
             .streams()
             .best(ffmpeg::media::Type::Video)
             .ok_or(ffmpeg::Error::StreamNotFound)?;
         let video_stream_index = ist.index();
-
-        let decoder = ffmpeg::codec::context::Context::from_parameters(ist.parameters())?
-            .decoder()
-            .video()?;
-
-        let id = decoder.id();
+        let id = ist.parameters().id();
+        let nb_frames = ist.frames();
 
         match id {
             ffmpeg::codec::id::Id::PNG
@@ -219,9 +216,11 @@ impl MediaFile {
             | ffmpeg::codec::id::Id::WEBP => {
                 match self.r#type().ok_or(ffmpeg::Error::InvalidData)? {
                     MediaType::Image(_) => {}
-                    MediaType::Video(_) => {
+                    MediaType::Video(_)
+                        if is_static_image_stream(&format_name, nb_frames, duration) =>
+                    {
                         log::warn!(
-                            "{} is a video file, but it contains an image codec",
+                            "{} is a video file, but it contains a static image codec ({format_name})",
                             self.display_name()
                         );
                         self.r#type = Some(match id {
@@ -231,6 +230,7 @@ impl MediaFile {
                             _ => unreachable!(),
                         });
                     }
+                    MediaType::Video(_) => {}
                 }
             }
             _ => match self.r#type().ok_or(ffmpeg::Error::InvalidData)? {
@@ -288,6 +288,23 @@ impl MediaFile {
         }
         Ok(())
     }
+}
+
+/// 判断 `PNG` / `MJPEG` / `WEBP` 编码的视频流是否实为改错扩展名的静态图：
+/// 仅当解封装器为静态图解封装器（`image2` / `*_pipe`）且非多帧流时判为静态图；
+/// 正常 `.mp4` / `.webm` 容器里的 MJPEG（相机）或 PNG（录屏）视频保持视频类型。
+#[cfg(any(test, feature = "desktop"))]
+fn is_static_image_stream(format_name: &str, nb_frames: i64, duration_sec: f64) -> bool {
+    let is_image_demuxer = format_name
+        .split(',')
+        .any(|n| n == "image2" || n.ends_with("_pipe"));
+    if is_image_demuxer {
+        return nb_frames <= 1;
+    }
+    if format_name.split(',').any(|n| n == "mjpeg") {
+        return nb_frames <= 1 && (!duration_sec.is_finite() || duration_sec <= 0.0);
+    }
+    false
 }
 
 /// 从数据包 `(pts_sec, dur_sec)` 序列推算媒体时长：优先跨度 `max_end - min_pts`
@@ -602,5 +619,15 @@ mod tests {
         let buf_b = b.bytes_arc().unwrap();
         assert!(Arc::ptr_eq(&buf_a, &buf_b));
         assert_eq!(buf_a.as_ref(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn static_image_stream_preserves_mjpeg_and_png_mp4_videos() {
+        assert!(!is_static_image_stream("mov,mp4,m4a,3gp,3g2,mj2", 120, 4.0));
+        assert!(!is_static_image_stream("matroska,webm", 0, 2.0));
+        assert!(is_static_image_stream("image2", 1, 0.04));
+        assert!(is_static_image_stream("png_pipe", 0, 0.0));
+        assert!(is_static_image_stream("jpeg_pipe", 1, 0.0));
+        assert!(!is_static_image_stream("mjpeg", 30, 1.0));
     }
 }
