@@ -157,7 +157,7 @@ jobs:
             lower="$(echo "$dll" | tr '[:upper:]' '[:lower:]')"
             case "$lower" in
               api-ms-win-*.dll | ext-ms-win-*.dll) continue ;;
-              avcodec*.dll | avformat*.dll | avutil*.dll | swscale*.dll | swresample*.dll | avfilter*.dll | avdevice*.dll | *vpx*.dll | webview2loader*.dll | vcruntime140d*.dll | ucrtbased*.dll)
+              avcodec*.dll | avformat*.dll | avutil*.dll | swscale*.dll | swresample*.dll | avfilter*.dll | avdevice*.dll | *vpx*.dll | webview2loader*.dll | vcruntime140*.dll | msvcp140*.dll | concrt140*.dll | ucrtbased*.dll)
                 bad+="$dll (forbidden)\n"
                 continue
                 ;;

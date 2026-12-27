@@ -18,6 +18,13 @@ runs:
       with:
         components: ${{ inputs.components }}
 
+    # 启用静态 CRT（/MT），与 vcpkg x64-windows-static 对齐并消除 VCRUNTIME140.dll 动态依赖。
+    # 置于 rust-cache 之前，确保与旧 /MD 缓存隔离并被 cargo test / clippy / dx bundle 共同继承。
+    - name: Enable static CRT (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
     - name: Cache Rust build
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:

@@ -47,10 +47,22 @@ fn configure_macos() {
 }
 
 fn configure_windows() {
-    // vcpkg 静态库用 /MT（LIBCMT），Rust debug 默认引 LIBCMTD —— 冲突告警抑制
-    println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMTD");
-    println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMT");
-    println!("cargo:rustc-link-arg=/NODEFAULTLIB:MSVCRTD");
+    // 静态 CRT（-C target-feature=+crt-static）下主程序与 vcpkg x64-windows-static
+    // 均链接 /MT（LIBCMT），须保留 LIBCMT 仅屏蔽误引的动态/调试 CRT；
+    // 未启用静态 CRT 的本地开发回退仍沿用原屏蔽规则，避免 /MT 静态库与 /MD 冲突。
+    let crt_static = std::env::var("CARGO_CFG_TARGET_FEATURE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|f| f == "crt-static");
+    if crt_static {
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMTD");
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:MSVCRT");
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:MSVCRTD");
+    } else {
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMTD");
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMT");
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:MSVCRTD");
+    }
     // ffmpeg 库目录解析顺序：FFMPEG_DIR 显式指定 → VCPKG_ROOT 推导
     // （installed/<triplet>，triplet 取 VCPKG_DEFAULT_TRIPLET 或默认
     // x64-windows-static——本工程静态链接目标）。两者都缺 → 明确报错。
