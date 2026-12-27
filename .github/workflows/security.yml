@@ -7,6 +7,12 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/security.yml"
+  pull_request:
+    branches: [master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/security.yml"
   schedule:
     # 每周一 UTC 03:00 定时扫描 Cargo.lock（命中新 CVE 时自动提 issue）
     - cron: "0 3 * * 1"
