@@ -151,11 +151,11 @@ fn sidecar_vp9_available() -> bool {
     crate::sidecar_probe::SidecarProbe::probe().is_some_and(|p| p.has_vp9)
 }
 
-/// 一次 attempt 后的去向：超限且预算未耗尽且有系数可缩 → Retry，否则 Advance。
+/// 一次 attempt 后的去向：超限、预算未耗尽且系数仍可继续下调 → Retry，否则 Advance。
 /// 纯函数（表驱动测试）；状态/系数的写回留在 run_single_task 的闭包里。
-fn decide(excess: Option<f64>, has_factor: bool, retry: u8, max_retry: u8) -> Decision {
+fn decide(excess: Option<f64>, can_shrink: bool, retry: u8, max_retry: u8) -> Decision {
     match excess {
-        Some(e) if e > 1.0 && retry < max_retry && has_factor => Decision::Retry,
+        Some(e) if e > 1.0 && retry < max_retry && can_shrink => Decision::Retry,
         _ => Decision::Advance,
     }
 }
@@ -912,11 +912,13 @@ async fn run_single_task(
                         video_limit,
                         image_limit,
                     );
+                    let mut can_shrink = false;
                     match excess {
                         Some(e) if e > 1.0 => {
                             if let Some(factor) = t.size_factor.as_mut() {
                                 let old = *factor;
                                 let new = shrunk_factor(old, e, retry_shrink);
+                                can_shrink = new < old;
                                 *factor = new;
                                 log::warn!(
                                     "{name}: output {:.2} KB over limit ({e:.2}x), \
@@ -929,7 +931,7 @@ async fn run_single_task(
                         Some(_) => t.status = Status::Done,
                         None => t.status = Status::Alert,
                     }
-                    decide(excess, t.size_factor.is_some(), retry, max_retry)
+                    decide(excess, can_shrink, retry, max_retry)
                 }
                 Err(e) => {
                     log::error!("Error check size: {e}");
@@ -1263,5 +1265,13 @@ mod tests {
             t.get_output().and_then(|p| p.parent()),
             Some(Path::new("/tmp/out-trimmed"))
         );
+    }
+
+    #[test]
+    fn decide_stops_retrying_when_factor_cannot_shrink_further() {
+        let floor = crate::config::MIN_SIZE_FACTOR;
+        let next = crate::transcoder::shrunk_factor(floor, 2.0, 0.9);
+        assert_eq!(next, floor);
+        assert_eq!(decide(Some(2.0), next < floor, 0, 5), Decision::Advance);
     }
 }
