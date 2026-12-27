@@ -188,7 +188,10 @@ fn PresetsSection(loc: &'static str, locked: bool) -> Element {
     let mut ctx = use_context::<UiState>();
     let section_presets = tr!(loc, "settings.section_presets");
     let presets_aria = tr!(loc, "settings.presets_aria");
+    #[cfg(not(target_arch = "wasm32"))]
     let presets_hint = tr!(loc, "settings.presets_hint");
+    #[cfg(target_arch = "wasm32")]
+    let presets_hint = tr!(loc, "settings.presets_hint_web");
 
     rsx! {
         div { class: "settings-section", "{section_presets}" }

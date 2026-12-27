@@ -20,6 +20,7 @@
   --success-fill: #1a7f37;
   --success-fill-hover: #166b2e;
   --danger: #cf222e;
+  --danger-soft: rgba(207, 34, 46, 0.2);
   --danger-hover: #a40e26;
   --danger-fill: #cf222e;
   --danger-fill-hover: #a40e26;
@@ -45,6 +46,7 @@
   --success-fill: #238636;
   --success-fill-hover: #1f7a32;
   --danger: #f85149;
+  --danger-soft: rgba(248, 81, 73, 0.25);
   --danger-hover: #ff6a63;
   --danger-fill: #c9322c;
   --danger-fill-hover: #b62324;
@@ -282,7 +284,7 @@ body {
 }
 
 .input.invalid-dir:focus {
-  outline-color: rgba(207, 34, 46, 0.2);
+  outline-color: var(--danger-soft);
   border-color: var(--danger);
 }
 
@@ -780,7 +782,7 @@ body {
 .toast-text {
   flex: 1 1 auto;
   min-width: 0;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   max-height: 120px;
   overflow-y: auto;
 }
