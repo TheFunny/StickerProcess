@@ -360,9 +360,14 @@ impl UiState {
                     return;
                 };
                 // 等待并发名额期间任务可能已被删除或离开 Probing，提前让出名额。
-                let still_probing = ctx.tasks.peek().iter().find(|e| e.id == id).is_some_and(|e| {
-                    Arc::ptr_eq(&e.transcoder, &task_arc) && e.mirror.status == Status::Probing
-                });
+                let still_probing = ctx
+                    .tasks
+                    .peek()
+                    .iter()
+                    .find(|e| e.id == id)
+                    .is_some_and(|e| {
+                        Arc::ptr_eq(&e.transcoder, &task_arc) && e.mirror.status == Status::Probing
+                    });
                 if !still_probing {
                     return;
                 }
@@ -426,9 +431,14 @@ impl UiState {
         #[cfg(target_arch = "wasm32")] thumb_url: Option<String>,
     ) {
         // 仅回写仍处于 Probing 且实例一致的任务
-        let still_probing = ctx.tasks.peek().iter().find(|e| e.id == id).is_some_and(|e| {
-            Arc::ptr_eq(&e.transcoder, task_arc) && e.mirror.status == Status::Probing
-        });
+        let still_probing = ctx
+            .tasks
+            .peek()
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| {
+                Arc::ptr_eq(&e.transcoder, task_arc) && e.mirror.status == Status::Probing
+            });
         if !still_probing {
             return;
         }
@@ -955,8 +965,15 @@ mod tests {
         let fits = TaskEntry::new(MediaFile::from_bytes(vec![0; 30], "b.png".into()));
         let too_big = TaskEntry::new(MediaFile::from_bytes(vec![0; 20], "c.png".into()));
 
-        let kept = filter_undo_restorable(&existing, vec![(0, dup), (1, fits), (2, too_big)], Some(100));
-        let names: Vec<_> = kept.iter().map(|(_, e)| e.mirror.input_path.as_str()).collect();
+        let kept = filter_undo_restorable(
+            &existing,
+            vec![(0, dup), (1, fits), (2, too_big)],
+            Some(100),
+        );
+        let names: Vec<_> = kept
+            .iter()
+            .map(|(_, e)| e.mirror.input_path.as_str())
+            .collect();
         assert_eq!(names, vec!["b.png"]);
     }
 }

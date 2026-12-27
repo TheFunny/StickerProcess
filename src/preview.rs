@@ -859,6 +859,9 @@ mod tests {
         let dir_resp = handle_test(request(&fake_dir, None), &allow);
         assert_eq!(dir_resp.status(), StatusCode::NOT_FOUND);
         assert_eq!(dir_resp.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
-        assert_eq!(dir_resp.headers()[CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(
+            dir_resp.headers()[CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
     }
 }

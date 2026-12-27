@@ -25,6 +25,7 @@ fn match_supported_locale(raw: &str) -> Option<&'static str> {
 }
 
 /// 将 BCP-47 / POSIX 语言标签归一化到已内置的 locale 代码，未知语言回落 `"en"`。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn normalize_locale(raw: &str) -> &'static str {
     match_supported_locale(raw).unwrap_or("en")
 }
