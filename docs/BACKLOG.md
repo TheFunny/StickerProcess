@@ -16,11 +16,11 @@
 
 | # | 项 | 状态 | 说明 |
 |---|---|---|---|
-| B1 | E4 并行转码（`tokio::sync::Semaphore` + 设置项"并行任务数"） | 未开始 | MIGRATION_PLAN §3 E4；全仓搜 `Semaphore` 无命中。前置：内存/CPU 实测（wasm 端无 Worker 时无意义，桌面才有价值） |
+| B1 | E4 并行转码（`tokio::sync::Semaphore` + 设置项"并行任务数"） | ✅ 已做 | 已接入 `tokio::sync::Semaphore` 并发调度与 `Settings.concurrency`（1–8，桌面端生效，Web 端保持串行），见 `src/runner.rs` 与 `src/components/settings_panel.rs` |
 | B2 | i18n（`rust-i18n` + `locales/*.toml`） | ✅ 已做 | 已接入 `rust-i18n`（编译期嵌入 `locales/en.toml` & `locales/zh-CN.toml`），`Settings.language`（`System`/`En`/`ZhCn`）+ `<html lang>` 同步 + 设置面板语言下拉 + 3 项翻译一致性单测守卫 + E2E 语言切换冒烟 |
 | B3 | CI 发布矩阵第 3 变体：完整版 + 随包静态 `ffmpeg.exe` | 未做 | REFACTOR_PLAN P5 #5(c)。现有 `-setup-webview` / `-setup-no-webview` / `-portable` 三件已覆盖 (a)(b)+便携。**与 C1 方向相反**：若决定弃用 sidecar，此项直接作废 |
-| B4 | 任务行缩略图 | 暂缓 | MIGRATION_PLAN D4；`task_list.rs` 无缩略图代码 |
-| B5 | 设置项：目标码率基准 / ffmpeg 路径 / 并行任务数 | 暂缓 / 预留 | MIGRATION_PLAN §3 B 表三个未勾行。前两项与既有语义冲突（超限只重试不改预算；探测走链接的 libav），第三项依赖 B1 |
+| B4 | 任务行缩略图 | ✅ 已做 | 桌面端经 `preview://` `&thumb=1` + `ThumbCache` 按需解码缓存，Web 端在探测阶段回填 64×64 PNG data URL，见 `src/preview.rs`、`src/components/task_list.rs` |
+| B5 | 设置项：目标码率基准 / ffmpeg 路径（并行任务数已随 B1 落地） | 暂缓 / 预留 | MIGRATION_PLAN §3 B 表剩余两项：与既有语义冲突（超限只重试不改预算；探测走链接的 libav） |
 | B6 | 应用内活动日志面板 | 仍缓 | REFACTOR_PLAN P4 可选延伸；错误场景已由 toast 覆盖 |
 
 ## C. 转码核心（出处：docs/E6_INPROCESS_RESEARCH.md）
