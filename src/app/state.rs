@@ -162,10 +162,33 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// 将任意字符串安全编码为双引号包裹的 JS 字符串字面量（零外部依赖）。
+fn js_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if c.is_control() || matches!(c, '<' | '>' | '\u{2028}' | '\u{2029}') => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// 异步安排浏览器焦点回到指定 DOM 元素（关闭弹窗/菜单或上下键导航行时使用）。
 pub fn focus_element(id: &str) {
+    let literal = js_string_literal(id);
     let _ = document::eval(&format!(
-        "requestAnimationFrame(() => document.getElementById('{id}')?.focus())"
+        "requestAnimationFrame(() => document.getElementById({literal})?.focus())"
     ));
 }
 
@@ -360,7 +383,7 @@ impl UiState {
 
 #[cfg(test)]
 mod tests {
-    use super::format_bytes;
+    use super::{format_bytes, js_string_literal};
 
     #[test]
     fn format_bytes_formats_kb_and_mb() {
@@ -368,5 +391,14 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.50 KB");
         assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
         assert_eq!(format_bytes(1536 * 1024), "1.50 MB");
+    }
+
+    #[test]
+    fn js_string_literal_escapes_quotes_backslashes_and_controls() {
+        assert_eq!(js_string_literal("task-row-1"), "\"task-row-1\"");
+        assert_eq!(
+            js_string_literal("a'b\"c\\d\n</script>"),
+            "\"a'b\\\"c\\\\d\\n\\u003c/script\\u003e\""
+        );
     }
 }
