@@ -81,6 +81,11 @@ pub fn PreviewModal() -> Element {
     let (index, total, prev_id, next_id, entry) = {
         let tasks = ctx.tasks.read();
         let Some(index) = tasks.iter().position(|e| e.id == current_id) else {
+            #[cfg(target_arch = "wasm32")]
+            {
+                release_cache(&output_cache);
+                release_cache(&input_cache);
+            }
             return rsx! {};
         };
         let prev_id = index
@@ -136,6 +141,7 @@ pub fn PreviewModal() -> Element {
                     bytes
                         .filter(|b| b.len() as u64 == *size)
                         .map(|b| object_url_for(output_mime(Path::new(name)), &b))
+                        .filter(|u| !u.is_empty())
                 });
                 *slot = url
                     .as_ref()
