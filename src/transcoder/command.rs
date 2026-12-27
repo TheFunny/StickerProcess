@@ -176,7 +176,7 @@ impl Transcoder {
             .ok_or(TranscodeError::InvalidInputPath)?;
         command.input(ffmpeg_local_path(input_path));
         if let Some(vf) = scale_filter(self.options.target_width, self.options.target_height) {
-            command.filter(vf.as_str());
+            command.args(["-filter:v", vf.as_str()]);
         }
         command.overwrite();
         if let MediaType::Video(v_type) = self
@@ -190,6 +190,7 @@ impl Transcoder {
             }
             command
                 .no_audio()
+                .arg("-sn")
                 .codec_video("libvpx-vp9")
                 .pix_fmt(v_type.pix_fmt())
                 .crf(VP9_CRF)
@@ -207,7 +208,11 @@ impl Transcoder {
                 .format("webm")
                 .output(ffmpeg_local_path(output_path));
         } else {
-            command.codec_video("png").format("image2").pipe_stdout();
+            command
+                .args(["-frames:v", "1"])
+                .codec_video("png")
+                .format("image2")
+                .pipe_stdout();
         };
         Ok(command)
     }
@@ -539,8 +544,10 @@ mod tests {
             .position(|a| a == "-pix_fmt")
             .expect("-pix_fmt present");
         assert_eq!(vargs[pix_pos + 1], "yuva420p");
+        assert!(vargs.iter().any(|a| a == "-sn"));
+        assert!(vargs.iter().any(|a| a == "-filter:v"));
 
-        // 静态图路径：输出 png / image2 到 stdout 管道，不带视频参数
+        // 静态图路径：输出单帧 png / image2 到 stdout 管道，不带视频参数
         let mut it = Transcoder::new(MediaFile::new(Path::new("pic.png")));
         let iargs: Vec<String> = it
             .gen_command()
@@ -548,6 +555,11 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        let frames_pos = iargs
+            .iter()
+            .position(|a| a == "-frames:v")
+            .expect("image -frames:v present");
+        assert_eq!(iargs[frames_pos + 1], "1");
         let codec_pos = iargs
             .iter()
             .position(|a| a == "-c:v")
