@@ -82,7 +82,22 @@ case "$asset" in
     tar -xzf "$tmp" -C "$dest"
     ;;
   *.zip)
-    unzip -o "$tmp" -d "$dest"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -o "$tmp" -d "$dest"
+    else
+      dest_native="$dest"
+      if command -v cygpath >/dev/null 2>&1; then
+        dest_native="$(cygpath -w "$dest")"
+      fi
+      if command -v 7z >/dev/null 2>&1; then
+        7z x -y "-o$dest_native" "$tmp" >/dev/null
+      elif command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; then
+        ps="$(command -v pwsh || command -v powershell.exe)"
+        "$ps" -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$tmp' -DestinationPath '$dest_native' -Force"
+      else
+        tar -xf "$tmp" -C "$dest_native"
+      fi
+    fi
     ;;
 esac
 
