@@ -269,7 +269,7 @@ fn set_output_for_run(
     keep_input_name: bool,
 ) -> Result<(), String> {
     let mut t = task.lock().map_err(|e| e.to_string())?;
-    t.set_output_dir(output_dir, keep_input_name)
+    t.set_output_dir(output_dir.trim(), keep_input_name)
         .map_err(|e| e.to_string())?;
     t.output_size = None;
     t.output_bytes = None;
@@ -1248,5 +1248,23 @@ mod tests {
     fn threads_per_job_is_always_at_least_one() {
         assert!(super::threads_per_job(0) >= 1);
         assert_eq!(super::threads_per_job(usize::MAX), 1);
+    }
+
+    #[test]
+    fn set_output_for_run_trims_output_dir() {
+        use crate::media::MediaFile;
+        use crate::transcoder::Transcoder;
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
+
+        let task = Arc::new(Mutex::new(Transcoder::new(MediaFile::new(Path::new(
+            "clip.mp4",
+        )))));
+        super::set_output_for_run(&task, "  /tmp/out-trimmed  ", false).unwrap();
+        let t = task.lock().unwrap();
+        assert_eq!(
+            t.get_output().and_then(|p| p.parent()),
+            Some(Path::new("/tmp/out-trimmed"))
+        );
     }
 }
