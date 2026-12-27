@@ -130,7 +130,7 @@ pub fn reveal_file(path: &std::path::Path) -> std::io::Result<std::process::Chil
     {
         use std::os::windows::process::CommandExt;
         let arg = format_windows_select_arg(&abs)?;
-        return std::process::Command::new("explorer").raw_arg(arg).spawn();
+        std::process::Command::new("explorer").raw_arg(arg).spawn()
     }
     #[cfg(target_os = "macos")]
     return std::process::Command::new("open")
