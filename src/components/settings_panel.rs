@@ -437,10 +437,9 @@ fn LimitsSection(loc: &'static str, locked: bool) -> Element {
             span { class: "label", "{duration_factors}" }
             div { class: "factor-grid",
                 for (index, band) in FACTOR_BANDS.iter().enumerate() {
-                    label { class: "factor-cell",
+                    label { key: "{band}", class: "factor-cell",
                         span { class: "label", "{band}" }
                         NumberInput<f64> {
-                            key: "{band}",
                             value: factors[index],
                             min: MIN_SIZE_FACTOR,
                             max: MAX_SIZE_FACTOR,

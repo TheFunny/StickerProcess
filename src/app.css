@@ -76,6 +76,11 @@ body {
   padding: 10px;
 }
 
+/* 桌面拖拽文件悬停期间屏蔽子元素指针事件，避免指针滑过子控件触发外层 dragleave 闪烁 */
+.app.dragging > *:not(.drop-overlay) {
+  pointer-events: none;
+}
+
 .row {
   display: flex;
   align-items: center;

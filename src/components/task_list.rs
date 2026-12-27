@@ -16,63 +16,71 @@ pub fn TaskList() -> Element {
     let loc = locale();
     let row_ids: Vec<TaskId> = ctx.tasks.read().iter().map(|e| e.id).collect();
     let count = row_ids.len();
-    // 空状态是唯一一次"告诉用户这工具能吃什么、目标多大"的机会
-    let (limits, formats, resolution_line) = {
-        let s = ctx.settings.read();
-        let res_line = if (s.video_width, s.video_height) == (s.image_width, s.image_height) {
-            if s.video_width == 0 && s.video_height == 0 {
-                tr!(loc, "task.empty_res_original").into_owned()
+
+    let empty_view = if count == 0 {
+        // 空状态是唯一一次"告诉用户这工具能吃什么、目标多大"的机会；仅空队列时订阅 settings，
+        // 避免非空列表下每次编辑输出目录都触发 TaskList 整表重渲染。
+        let (limits, formats, resolution_line) = {
+            let s = ctx.settings.read();
+            let res_line = if (s.video_width, s.video_height) == (s.image_width, s.image_height) {
+                if s.video_width == 0 && s.video_height == 0 {
+                    tr!(loc, "task.empty_res_original").into_owned()
+                } else {
+                    let res = crate::config::format_resolution(s.video_width, s.video_height, loc);
+                    tr!(loc, "task.empty_res_same", res = res).into_owned()
+                }
             } else {
-                let res = crate::config::format_resolution(s.video_width, s.video_height, loc);
-                tr!(loc, "task.empty_res_same", res = res).into_owned()
-            }
-        } else {
-            let vres = crate::config::format_resolution(s.video_width, s.video_height, loc);
-            let ires = crate::config::format_resolution(s.image_width, s.image_height, loc);
-            tr!(loc, "task.empty_res_split", vres = vres, ires = ires).into_owned()
+                let vres = crate::config::format_resolution(s.video_width, s.video_height, loc);
+                let ires = crate::config::format_resolution(s.image_width, s.image_height, loc);
+                tr!(loc, "task.empty_res_split", vres = vres, ires = ires).into_owned()
+            };
+            (
+                (s.video_max_size_kb, s.image_max_size_kb),
+                crate::media::exts().collect::<Vec<_>>().join(" · "),
+                res_line,
+            )
         };
-        (
-            (s.video_max_size_kb, s.image_max_size_kb),
-            crate::media::exts().collect::<Vec<_>>().join(" · "),
-            res_line,
-        )
-    };
 
-    #[cfg(target_arch = "wasm32")]
-    let empty_lead = tr!(loc, "task.empty_lead_web");
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
-    let empty_lead = tr!(loc, "task.empty_lead_desktop", shortcut = "⌘O");
-    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-    let empty_lead = tr!(loc, "task.empty_lead_desktop", shortcut = "Ctrl+O");
+        #[cfg(target_arch = "wasm32")]
+        let empty_lead = tr!(loc, "task.empty_lead_web");
+        #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+        let empty_lead = tr!(loc, "task.empty_lead_desktop", shortcut = "⌘O");
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+        let empty_lead = tr!(loc, "task.empty_lead_desktop", shortcut = "Ctrl+O");
 
-    let target_size_line = tr!(
-        loc,
-        "task.empty_target_size",
-        video = limits.0,
-        image = limits.1
-    );
+        let target_size_line = tr!(
+            loc,
+            "task.empty_target_size",
+            video = limits.0,
+            image = limits.1
+        );
 
-    #[cfg(target_arch = "wasm32")]
-    let web_limits_line = {
-        let text = tr!(loc, "task.empty_web_limits");
+        #[cfg(target_arch = "wasm32")]
+        let web_limits_line = {
+            let text = tr!(loc, "task.empty_web_limits");
+            rsx! {
+                p { class: "empty-sub", "{text}" }
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let web_limits_line = rsx! {};
+
         rsx! {
-            p { class: "empty-sub", "{text}" }
+            label { class: "empty-hint", r#for: "add-file-input",
+                p { class: "empty-lead", "{empty_lead}" }
+                p { class: "empty-sub", "{resolution_line}" }
+                p { class: "empty-sub", "{formats}" }
+                p { class: "empty-sub", "{target_size_line}" }
+                {web_limits_line}
+            }
         }
+    } else {
+        rsx! {}
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let web_limits_line = rsx! {};
 
     rsx! {
         div { class: "task-list grow", role: "list",
-            if count == 0 {
-                label { class: "empty-hint", r#for: "add-file-input",
-                    p { class: "empty-lead", "{empty_lead}" }
-                    p { class: "empty-sub", "{resolution_line}" }
-                    p { class: "empty-sub", "{formats}" }
-                    p { class: "empty-sub", "{target_size_line}" }
-                    {web_limits_line}
-                }
-            }
+            {empty_view}
             for id in row_ids {
                 TaskRow { key: "{id}", id }
             }
@@ -86,15 +94,35 @@ fn TaskRow(id: TaskId) -> Element {
     // 按行派生进度（以稳定 id 查表）：值不属于本行 → None，值不变不向下游广播——10Hz 进度
     // 写入只唤醒正在转码那几行的 TaskRowView（hooks 先于早退无条件调用）
     let pct = use_memo(move || ctx.progress.read().get(&id).copied());
+    // 只订阅大小上限，避免编辑输出目录或其它设置时每键重绘全部任务行
+    let limits = use_memo(move || {
+        let s = ctx.settings.read();
+        (s.video_max_size(), s.image_max_size())
+    });
     let entry = ctx.tasks.read().iter().find(|e| e.id == id).cloned();
     let Some(entry) = entry else { return rsx! {} };
+    let (video_limit, image_limit) = limits();
 
-    rsx! { TaskRowView { entry, running: ctx.running.cloned(), pct: pct.cloned() } }
+    rsx! {
+        TaskRowView {
+            entry,
+            running: ctx.running.cloned(),
+            pct: pct.cloned(),
+            video_limit,
+            image_limit,
+        }
+    }
 }
 
 /// 拆出纯展示子组件：entry 变化时才重渲染本行。
 #[component]
-fn TaskRowView(entry: TaskEntry, running: bool, pct: Option<f32>) -> Element {
+fn TaskRowView(
+    entry: TaskEntry,
+    running: bool,
+    pct: Option<f32>,
+    video_limit: u64,
+    image_limit: u64,
+) -> Element {
     let mut ctx = use_context::<UiState>();
     let locale = use_locale();
     let loc = locale();
@@ -110,9 +138,7 @@ fn TaskRowView(entry: TaskEntry, running: bool, pct: Option<f32>) -> Element {
         Status::SizeExcess => "badge size-excess",
         _ => "badge",
     };
-    // 与 iced 一致：输出大小颜色区分是否超限（上限来自设置）
-    let settings = ctx.settings.read();
-    let (video_limit, image_limit) = (settings.video_max_size(), settings.image_max_size());
+    // 与 iced 一致：输出大小颜色区分是否超限（上限由父级 memo 派生，不整份订阅 settings）
     let is_excess = entry
         .size_excess_ratio(video_limit, image_limit)
         .is_some_and(|ratio| ratio > 1.0);

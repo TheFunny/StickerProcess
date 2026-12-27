@@ -303,13 +303,14 @@ pub fn PreviewModal() -> Element {
                         span { class: "label", "{input_side_label}" }
                         if input_video {
                             video {
+                                key: "{input_url}",
                                 src: "{input_url}",
                                 controls: true,
                                 loop: true,
                                 onkeydown: move |evt: Event<KeyboardData>| evt.stop_propagation(),
                             }
                         } else {
-                            img { src: "{input_url}" }
+                            img { key: "{input_url}", src: "{input_url}" }
                         }
                     }
                     div { class: "preview-pane bg-{bg_cls}",
@@ -434,6 +435,7 @@ fn render_output(url: Option<&str>, is_video: bool, loading: bool, locale: &str)
     match url {
         Some(url) if is_video => rsx! {
             video {
+                key: "{url}",
                 src: "{url}",
                 controls: true,
                 loop: true,
@@ -441,7 +443,7 @@ fn render_output(url: Option<&str>, is_video: bool, loading: bool, locale: &str)
             }
         },
         Some(url) => rsx! {
-            img { src: "{url}" }
+            img { key: "{url}", src: "{url}" }
         },
         None if loading => {
             let text = tr!(locale, "common.loading");

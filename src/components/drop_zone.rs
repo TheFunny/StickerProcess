@@ -115,7 +115,7 @@ pub fn DropZone(children: Element) -> Element {
 
     rsx! {
         div {
-            class: "app",
+            class: if dragging() { "app dragging" } else { "app" },
             ondragover: move |evt: Event<DragData>| {
                 // 文字选择拖动不带文件（files 由 wry 原生文件拖拽合成），不触发覆盖层；
                 // web 端高亮由 app::web_drop 原生 dragover 事件驱动，此处仅桌面。
