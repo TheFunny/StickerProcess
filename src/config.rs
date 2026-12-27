@@ -146,13 +146,17 @@ pub const MAX_CONCURRENCY: u8 = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    /// 输出目录；空串表示未设置（load 时回填为 ./output）。
+    /// 输出目录；空串表示未设置（load 时回填为默认输出目录）。
+    #[serde(default = "default_output_dir")]
     pub output_dir: String,
     /// 超限重试次数上限。
+    #[serde(default = "default_max_retry")]
     pub max_retry: u8,
     /// 视频贴纸大小上限（KB）。
+    #[serde(default = "default_video_max_size_kb")]
     pub video_max_size_kb: u32,
     /// 图片贴纸大小上限（KB）。
+    #[serde(default = "default_image_max_size_kb")]
     pub image_max_size_kb: u32,
     /// 视频目标分辨率宽（px）；0 表示不限宽（与高同为 0 时保持原分辨率）。
     #[serde(default = "default_resolution")]
@@ -220,6 +224,18 @@ pub fn format_resolution(width: u32, height: u32, locale: &str) -> String {
         (0, h) => format!("{}\u{00d7}{h}", crate::i18n::tr!(locale, "common.auto")),
         (w, h) => format!("{w}\u{00d7}{h}"),
     }
+}
+
+fn default_max_retry() -> u8 {
+    3
+}
+
+fn default_video_max_size_kb() -> u32 {
+    crate::transcoder::DEFAULT_VIDEO_MAX_SIZE_KB
+}
+
+fn default_image_max_size_kb() -> u32 {
+    crate::transcoder::DEFAULT_IMAGE_MAX_SIZE_KB
 }
 
 fn default_resolution() -> u32 {
@@ -511,7 +527,7 @@ pub fn load() -> Settings {
 /// UI 钳制：0 KB 上限 → inf 超限比烧满重试；非有限值 → toml 序列化永久失败。
 /// 范围与设置面板各 NumberInput 的 min/max 对齐。
 fn sanitize(settings: &mut Settings) {
-    if settings.output_dir.is_empty() {
+    if settings.output_dir.trim().is_empty() {
         settings.output_dir = default_output_dir();
     }
     let max_kb = settings
@@ -585,17 +601,33 @@ fn sanitize(settings: &mut Settings) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn save_to(path: &std::path::Path, settings: &Settings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    use std::io::Write;
+
+    // 环境变量缺失回退相对名 "settings.toml" 时 parent() 为 Some("")，必须跳过空父目录。
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let raw = toml::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    // 先写临时文件再改名：fs::write 截断后写，中断窗口留下半截 toml
-    // → load 判损坏，全部设置回默认。rename 在同一卷上是原子的。
-    // tmp 名拼 pid：便携版与安装版可同时运行（NSIS 钩子只挡安装时），
-    // 固定名会让两进程对同一 tmp 交错截断，半截内容被 rename 成正式文件。
+    // 先写临时文件 + sync_all 再改名：fs::write 截断后写或未刷盘遇断电可能留下 0 字节/半截 toml
+    // → load 判损坏。tmp 名拼 pid 防并发冲突；失败时清理残留 .tmp 文件。
     let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(raw.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// 阻塞写盘（调用方放在 spawn_blocking 中）。
@@ -616,7 +648,15 @@ pub fn save(settings: &Settings) -> Result<(), String> {
 }
 
 fn default_output_dir() -> String {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(home)
+            .join("Downloads")
+            .join("StickerProcess")
+            .to_string_lossy()
+            .into();
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home)
             .join("Downloads")
@@ -827,11 +867,45 @@ mod tests {
     #[test]
     fn default_output_dir_has_expected_suffix() {
         let dir = default_output_dir();
-        if cfg!(target_os = "macos") {
+        let has_home = if cfg!(target_os = "windows") {
+            std::env::var_os("USERPROFILE").is_some()
+        } else if cfg!(target_arch = "wasm32") {
+            false
+        } else {
+            std::env::var_os("HOME").is_some()
+        };
+        if has_home {
             assert!(dir.ends_with("StickerProcess"), "got {dir}");
         } else {
             assert!(dir.ends_with("output"), "got {dir}");
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn partial_toml_missing_core_fields_preserves_other_settings() {
+        let parsed: Settings = toml::from_str("theme = 'dark'\nkeep_input_name = true\n").unwrap();
+        assert_eq!(parsed.theme, Theme::Dark);
+        assert!(parsed.keep_input_name);
+        assert_eq!(parsed.max_retry, 3);
+        assert_eq!(
+            parsed.video_max_size_kb,
+            crate::transcoder::DEFAULT_VIDEO_MAX_SIZE_KB
+        );
+        assert_eq!(
+            parsed.image_max_size_kb,
+            crate::transcoder::DEFAULT_IMAGE_MAX_SIZE_KB
+        );
+    }
+
+    #[test]
+    fn sanitize_replaces_whitespace_only_output_dir() {
+        let mut s = Settings {
+            output_dir: "   \t ".into(),
+            ..Settings::default()
+        };
+        sanitize(&mut s);
+        assert_eq!(s.output_dir, default_output_dir());
     }
 
     #[test]
