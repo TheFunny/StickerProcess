@@ -10,7 +10,42 @@ use crate::transcoder::{Status, Transcoder};
 use dioxus::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// 撤销恢复前过滤掉已重复入队或超出 Web 队列内存上限的条目。
+fn filter_undo_restorable(
+    existing: &[TaskEntry],
+    removed: Vec<(usize, TaskEntry)>,
+    max_web_bytes: Option<u64>,
+) -> Vec<(usize, TaskEntry)> {
+    let mut used_bytes = max_web_bytes.map(|_| queue_memory_bytes(existing));
+    let mut kept: Vec<(usize, TaskEntry)> = Vec::with_capacity(removed.len());
+    for (idx, entry) in removed {
+        let is_dup = existing.iter().chain(kept.iter().map(|(_, e)| e)).any(|e| {
+            if max_web_bytes.is_some() {
+                e.mirror.input_path == entry.mirror.input_path
+                    && e.mirror.input_size == entry.mirror.input_size
+            } else {
+                e.mirror.input_path == entry.mirror.input_path
+            }
+        });
+        if is_dup {
+            continue;
+        }
+        if let (Some(limit), Some(acc)) = (max_web_bytes, used_bytes.as_mut()) {
+            let entry_bytes = entry
+                .mirror
+                .input_size
+                .saturating_add(entry.mirror.output_size.unwrap_or(0));
+            if acc.saturating_add(entry_bytes) > limit {
+                continue;
+            }
+            *acc = acc.saturating_add(entry_bytes);
+        }
+        kept.push((idx, entry));
+    }
+    kept
+}
 
 /// clear_all 的收集件：排空队列并保留原下标以支持撤销恢复。
 fn take_all_for_undo(list: &mut Vec<TaskEntry>) -> Vec<(usize, TaskEntry)> {
@@ -318,19 +353,16 @@ impl UiState {
         };
         let task_arc = Arc::clone(&entry.transcoder);
         let mut ctx = *self;
-        spawn(async move {
+        dioxus::core::spawn_forever(async move {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let Ok(permit) = probe_semaphore().acquire().await else {
                     return;
                 };
                 // 等待并发名额期间任务可能已被删除或离开 Probing，提前让出名额。
-                let still_probing = ctx
-                    .tasks
-                    .peek()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .is_some_and(|e| e.mirror.status == Status::Probing);
+                let still_probing = ctx.tasks.peek().iter().find(|e| e.id == id).is_some_and(|e| {
+                    Arc::ptr_eq(&e.transcoder, &task_arc) && e.mirror.status == Status::Probing
+                });
                 if !still_probing {
                     return;
                 }
@@ -352,61 +384,51 @@ impl UiState {
                     Ok(inner) => inner,
                     Err(e) => Err(format!("join error: {e}")),
                 };
-                Self::write_back_probe(&mut ctx, id, result.map(Some));
+                Self::write_back_probe(&mut ctx, id, &task_arc, result);
             }
             #[cfg(target_arch = "wasm32")]
             {
-                // web：probe() 恒 Ok；时长/APNG 由 JS 原生元数据回填
-                let (name, data) = {
-                    let Ok(t) = task_arc.lock() else {
-                        Self::write_back_probe(
-                            &mut ctx,
-                            id,
-                            Err("transcoder lock poisoned".to_string()),
-                        );
+                // web：同样在 MediaFile 克隆上回填时长/APNG，绝不绕过 still_probing 守卫原地改写
+                // Transcoder（防止超时/撤销重探产生的迟到探测破坏已进入 Pending/Processing 的任务）。
+                let cloned_file = task_arc
+                    .lock()
+                    .map(|t| t.media_file.clone())
+                    .map_err(|_| "transcoder lock poisoned".to_string());
+                let mut file = match cloned_file {
+                    Ok(f) => f,
+                    Err(e) => {
+                        Self::write_back_probe(&mut ctx, id, &task_arc, Err(e), None);
                         return;
-                    };
-                    match (t.media_file.display_name(), t.media_file.bytes_arc()) {
-                        (name, Some(bytes)) => (name, bytes),
-                        (name, None) => (name, Arc::from([])),
                     }
                 };
+                let name = file.display_name();
+                let data = file.bytes_arc().unwrap_or_else(|| Arc::from([]));
                 let probe = crate::transcoder::web::native_probe(&name, &data).await;
-                let thumb = probe.thumb;
-                let result = (|| {
-                    let Ok(mut t) = task_arc.lock() else {
-                        return Err("transcoder lock poisoned".to_string());
-                    };
-                    t.media_file.set_duration(probe.duration);
-                    // 扩展名 png 实为动画 PNG → 纠正为 APNG（走 ffmpeg-wasm 引擎）
-                    if probe.apng {
-                        t.media_file.set_type(crate::media::MediaType::Video(
-                            crate::media::VideoType::Apng,
-                        ));
-                    }
-                    t.media_file.probe()
-                })();
-                if let Some(url) = thumb {
-                    ctx.touch_entry(id, |e| e.thumb_url = Some(url));
+                file.set_duration(probe.duration);
+                // 扩展名 png 实为动画 PNG → 纠正为 APNG（走 ffmpeg-wasm 引擎）
+                if probe.apng {
+                    file.set_type(crate::media::MediaType::Video(
+                        crate::media::VideoType::Apng,
+                    ));
                 }
-                Self::write_back_probe(&mut ctx, id, result.map(|()| None));
+                let result = file.probe().map(|()| file);
+                Self::write_back_probe(&mut ctx, id, &task_arc, result, probe.thumb);
             }
         });
     }
 
-    /// 探测结果回写（状态翻转 + 错误镜像），按稳定 `TaskId` 定位。
+    /// 探测结果回写（状态翻转 + 缩略图 + 错误镜像），按 `TaskId` + `Arc::ptr_eq` + `Probing` 守卫定位。
     fn write_back_probe(
         ctx: &mut UiState,
         id: TaskId,
-        probed: Result<Option<crate::media::MediaFile>, String>,
+        task_arc: &Arc<Mutex<Transcoder>>,
+        probed: Result<crate::media::MediaFile, String>,
+        #[cfg(target_arch = "wasm32")] thumb_url: Option<String>,
     ) {
-        // 仅回写仍处于 Probing 的任务
-        let still_probing = ctx
-            .tasks
-            .peek()
-            .iter()
-            .find(|e| e.id == id)
-            .is_some_and(|e| e.mirror.status == Status::Probing);
+        // 仅回写仍处于 Probing 且实例一致的任务
+        let still_probing = ctx.tasks.peek().iter().find(|e| e.id == id).is_some_and(|e| {
+            Arc::ptr_eq(&e.transcoder, task_arc) && e.mirror.status == Status::Probing
+        });
         if !still_probing {
             return;
         }
@@ -417,14 +439,25 @@ impl UiState {
             Status::Pending
         };
         ctx.with_task(id, move |t| {
-            // 桌面：探测在克隆上完成，结果整体换回（wasm 原地写过，为 None）
-            if let Ok(Some(file)) = probed {
+            if let Ok(file) = probed {
                 t.media_file = file;
             }
             t.status = status;
         });
-        if let Some(err) = error {
-            ctx.touch_entry(id, |e| e.error = Some(err));
+        #[cfg(target_arch = "wasm32")]
+        let has_thumb = thumb_url.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_thumb = false;
+        if has_thumb || error.is_some() {
+            ctx.touch_entry(id, |e| {
+                #[cfg(target_arch = "wasm32")]
+                if let Some(url) = thumb_url {
+                    e.thumb_url = Some(url);
+                }
+                if let Some(err) = error {
+                    e.error = Some(err);
+                }
+            });
         }
     }
 
@@ -578,7 +611,7 @@ impl UiState {
         }));
     }
 
-    /// 撤销最近一次删除。核对通知 id 防旧通知误触发。
+    /// 撤销最近一次删除。核对通知 id 防旧通知误触发，恢复前做去重与 Web 队列内存上限校验。
     pub fn undo_remove(&mut self, toast_id: u64) {
         if self.running.cloned() {
             return;
@@ -590,9 +623,14 @@ impl UiState {
             return;
         }
         self.undo.set(None);
-        let to_reprobe = probing_entries(&slot.removed);
+        #[cfg(target_arch = "wasm32")]
+        let max_web_bytes = Some(crate::media::MAX_WEB_QUEUE_BYTES as u64);
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_web_bytes = None;
+        let restorable = filter_undo_restorable(&self.tasks.peek(), slot.removed, max_web_bytes);
+        let to_reprobe = probing_entries(&restorable);
         self.tasks.with_mut(|list| {
-            reinsert_removed(list, slot.removed);
+            reinsert_removed(list, restorable);
             #[cfg(not(target_arch = "wasm32"))]
             sync_preview_allowlist(list);
         });
@@ -695,8 +733,9 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::{
-        Status, TaskEntry, Transcoder, apply_factor_update, has_duplicate_bytes, probing_entries,
-        queue_memory_bytes, reinsert_removed, split_done, take_all_for_undo,
+        Status, TaskEntry, Transcoder, apply_factor_update, filter_undo_restorable,
+        has_duplicate_bytes, probing_entries, queue_memory_bytes, reinsert_removed, split_done,
+        take_all_for_undo,
     };
     use crate::media::MediaFile;
     use std::path::Path;
@@ -904,5 +943,20 @@ mod tests {
         let (expanded, truncated) = super::expand_input_paths(vec![root.path().to_path_buf()]);
         assert!(!truncated);
         assert_eq!(expanded, vec![real]);
+    }
+
+    #[test]
+    fn undo_filter_skips_duplicates_and_enforces_web_memory_cap() {
+        let existing = vec![TaskEntry::new(MediaFile::from_bytes(
+            vec![0; 60],
+            "a.png".into(),
+        ))];
+        let dup = TaskEntry::new(MediaFile::from_bytes(vec![0; 60], "a.png".into()));
+        let fits = TaskEntry::new(MediaFile::from_bytes(vec![0; 30], "b.png".into()));
+        let too_big = TaskEntry::new(MediaFile::from_bytes(vec![0; 20], "c.png".into()));
+
+        let kept = filter_undo_restorable(&existing, vec![(0, dup), (1, fits), (2, too_big)], Some(100));
+        let names: Vec<_> = kept.iter().map(|(_, e)| e.mirror.input_path.as_str()).collect();
+        assert_eq!(names, vec!["b.png"]);
     }
 }
