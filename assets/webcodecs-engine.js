@@ -205,7 +205,8 @@
         if (i === 0) {
           thumb = makeThumbDataUrl(image, image.displayWidth, image.displayHeight);
         }
-        duration += (image.duration ?? 100000) / 1e6;
+        const frameUs = typeof image.duration === "number" && image.duration > 0 ? image.duration : 100000;
+        duration += frameUs / 1e6;
         image.close();
       }
       return { duration, animated: n > 1, thumb };
@@ -240,34 +241,36 @@
     try {
       const ext = extOf(name);
       if (ext === "gif") {
-        let duration = 0;
+        // 优先走 O(chunk) 纯 JS 二进制头解析，避免长 GIF 在主线程全帧像素解码卡顿；
+        // 仅头解析无结果时回退 ImageDecoder（补全 0 延迟帧兜底）。
+        let duration = probeGifDurationBytes(buf);
         let thumb = "";
-        if (typeof ImageDecoder !== "undefined") {
+        if (duration > 0) {
+          thumb = await tryImageThumb(buf, MIME_BY_EXT.gif);
+        } else if (typeof ImageDecoder !== "undefined") {
           const decoded = await decodeAnimatedImageProbe(buf, MIME_BY_EXT.gif, false);
           duration = decoded.duration;
           thumb = decoded.thumb;
         } else {
-          duration = probeGifDurationBytes(buf);
           thumb = await tryImageThumb(buf, MIME_BY_EXT.gif);
         }
         return thumb ? { duration, apng: false, thumb } : { duration, apng: false };
       }
       if (ext === "png" || ext === "apng") {
-        let duration = 0;
-        let apng = false;
+        // 先用 O(chunk) 解析 acTL/fcTL，命中 APNG 时免去全帧像素解码；
+        // 未解析出 PNG 头（如测试桩或异常流）再回退 ImageDecoder。
+        const parsed = probePngApngBytes(buf);
+        let duration = parsed.duration;
+        let apng = parsed.apng;
         let thumb = "";
-        if (typeof ImageDecoder !== "undefined") {
+        if (!apng && typeof ImageDecoder !== "undefined") {
           // 静态 png 无时长；APNG（frameCount>1）逐帧累加 fcTL 延迟
           const decoded = await decodeAnimatedImageProbe(buf, MIME_BY_EXT.png, true);
           duration = decoded.duration;
           apng = decoded.animated;
           thumb = decoded.thumb;
-        } else {
-          const parsed = probePngApngBytes(buf);
-          duration = parsed.duration;
-          apng = parsed.apng;
         }
-        if (!thumb && !apng) {
+        if (!thumb) {
           thumb = await tryImageThumb(buf, MIME_BY_EXT.png);
         }
         return thumb ? { duration, apng, thumb } : { duration, apng };
@@ -278,8 +281,8 @@
       }
       if (ext === "mp4" || ext === "webm") {
         const url = URL.createObjectURL(new Blob([buf], { type: MIME_BY_EXT[ext] }));
+        const v = document.createElement("video");
         try {
-          const v = document.createElement("video");
           v.preload = "auto";
           v.muted = true;
           v.playsInline = true;
@@ -292,13 +295,13 @@
             10000,
             "mp4 metadata timeout"
           );
+          let seekedToEnd = false;
           if (v.duration === Infinity) {
-            v.currentTime = 1e10;
+            seekedToEnd = true;
             await withTimeout(
               new Promise((res) => {
-                const done = () => res();
-                v.onseeked = done;
-                v.ontimeupdate = done;
+                v.onseeked = () => res();
+                v.currentTime = 1e10;
               }),
               2000,
               "seek duration timeout"
@@ -309,6 +312,17 @@
             : (isFinite(v.currentTime) && v.currentTime > 0 ? v.currentTime : 0);
           let thumb = "";
           if (v.videoWidth > 0 && v.videoHeight > 0) {
+            if (seekedToEnd) {
+              // 探完末帧时长后回跳第 0 秒再截缩略图，避免缩略图停在淡出黑帧。
+              await withTimeout(
+                new Promise((res) => {
+                  v.onseeked = () => res();
+                  v.currentTime = 0;
+                }),
+                500,
+                "seek thumb reset timeout"
+              ).catch(() => {});
+            }
             if ((v.readyState ?? 0) < 2 && typeof v.addEventListener === "function") {
               await withTimeout(
                 new Promise((res) => {
@@ -324,6 +338,11 @@
           }
           return thumb ? { duration: dur, apng: false, thumb } : { duration: dur, apng: false };
         } finally {
+          v.onloadedmetadata = null;
+          v.onseeked = null;
+          v.onerror = null;
+          v.removeAttribute?.("src");
+          v.load?.();
           URL.revokeObjectURL(url);
         }
       }

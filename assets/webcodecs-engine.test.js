@@ -799,3 +799,119 @@ test("video transcode with Infinity duration does not collapse watchdog timeout 
   const out = await pending;
   assert.deepEqual(Array.from(out), [1, 2, 3]);
 });
+
+test("native probe handles 0-delay GIF frames, avoids full-frame decode for binary GIF, generates Safari APNG thumb, and resets Infinity webm", async () => {
+  // 1. ImageDecoder fallback treats 0-duration frames as 0.1s (never 0s InvalidDuration)
+  const wZeroDelay = createSandbox({
+    ImageDecoder: class {
+      constructor() {
+        this.tracks = { ready: Promise.resolve(), selectedTrack: { frameCount: 3 } };
+      }
+      async decode() { return { image: { duration: 0, close() {} } }; }
+      close() {}
+    },
+  });
+  const resZero = await wZeroDelay.stickerNativeProbe("zero.gif", new Uint8Array([0]).buffer);
+  assert.ok(Math.abs(resZero.duration - 0.3) < 1e-9, `expected 0.3s, got ${resZero.duration}`);
+
+  // 2. Valid binary GIF skips full-frame ImageDecoder loop (decodes at most frame 0 if thumb needed)
+  let decoderCalls = 0;
+  const wBinGif = createSandbox({
+    ImageDecoder: class {
+      constructor() {
+        decoderCalls += 1;
+        this.tracks = { ready: Promise.resolve(), selectedTrack: { frameCount: 2 } };
+      }
+      async decode() { return { image: { duration: 100000, close() {} } }; }
+      close() {}
+    },
+  });
+  const gif = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0,
+    0x21, 0xf9, 4, 0, 25, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 0,
+    0x21, 0xf9, 4, 0, 25, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 0,
+    0x3b,
+  ]);
+  const resBin = await wBinGif.stickerNativeProbe("fast.gif", gif.buffer);
+  assert.ok(Math.abs(resBin.duration - 0.5) < 1e-9);
+  assert.equal(decoderCalls, 0, "must not instantiate ImageDecoder for duration when binary parser succeeds and canvas absent");
+
+  // 3. Safari (no ImageDecoder) APNG still produces a thumbnail
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const chunk = (type, payload) => {
+    const out = new Uint8Array(12 + payload.length);
+    new DataView(out.buffer).setUint32(0, payload.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, 8);
+    return out;
+  };
+  const actl = new Uint8Array(8);
+  new DataView(actl.buffer).setUint32(0, 2, false);
+  const fctl = new Uint8Array(26);
+  new DataView(fctl.buffer).setUint16(20, 1, false);
+  new DataView(fctl.buffer).setUint16(22, 4, false);
+  const apng = new Uint8Array(sig.length + 20 + 38 + 38 + 12);
+  let off = 0;
+  for (const part of [sig, chunk("acTL", actl), chunk("fcTL", fctl), chunk("fcTL", fctl), chunk("IEND", new Uint8Array(0))]) {
+    apng.set(part, off);
+    off += part.length;
+  }
+  const wSafariApng = createSandbox({
+    createImageBitmap: async () => ({ width: 64, height: 64, close() {} }),
+    document: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage() {} }),
+        toDataURL: () => "data:image/png;base64,APNG",
+      }),
+    },
+  });
+  const resApng = await wSafariApng.stickerNativeProbe("anim.png", apng.buffer);
+  assert.equal(resApng.apng, true);
+  assert.ok(Math.abs(resApng.duration - 0.5) < 1e-9);
+  assert.equal(resApng.thumb, "data:image/png;base64,APNG");
+
+  // 4. Infinity webm seeks to end, seeks back to 0 for thumb, and releases video src in finally
+  const seeks = [];
+  let srcCleared = false;
+  let loadCalled = false;
+  const wWebm = createSandbox({
+    document: {
+      createElement: (tag) => {
+        if (tag === "canvas") {
+          return { width: 0, height: 0, getContext: () => ({ drawImage() {} }), toDataURL: () => "data:image/png;base64,VID" };
+        }
+        let time = 0;
+        const el = {
+          preload: "",
+          duration: Infinity,
+          videoWidth: 100,
+          videoHeight: 100,
+          readyState: 2,
+          set src(_v) { setTimeout(() => el.onloadedmetadata?.(), 0); },
+          get currentTime() { return time; },
+          set currentTime(val) {
+            seeks.push(val);
+            if (val > 1e5) {
+              time = 3.2;
+              el.duration = 3.2;
+            } else {
+              time = val;
+            }
+            setTimeout(() => el.onseeked?.(), 0);
+          },
+          removeAttribute(attr) { if (attr === "src") srcCleared = true; },
+          load() { loadCalled = true; },
+        };
+        return el;
+      },
+    },
+  });
+  const resWebm = await wWebm.stickerNativeProbe("stream.webm", new Uint8Array([1]).buffer);
+  assert.equal(resWebm.duration, 3.2);
+  assert.equal(resWebm.thumb, "data:image/png;base64,VID");
+  assert.deepEqual(seeks, [1e10, 0]);
+  assert.equal(srcCleared, true);
+  assert.equal(loadCalled, true);
+});
