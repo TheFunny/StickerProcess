@@ -53,6 +53,21 @@ pub fn PreviewModal() -> Element {
         });
     }
 
+    // 切换预览项后若当前焦点落在刚变 disabled 的 Prev/Next 按钮上（浏览器会把焦点
+    // 掉回 document.body），将焦点拉回 .modal-backdrop 以保持 ←/→ 键盘导航不断。
+    use_effect(move || {
+        if ctx.show_preview.cloned().is_some() {
+            let _ = document::eval(
+                "requestAnimationFrame(() => { \
+                    const b = document.querySelector('.modal-backdrop'); \
+                    if (b && (!b.contains(document.activeElement) || document.activeElement?.disabled)) { \
+                        b.focus(); \
+                    } \
+                })",
+            );
+        }
+    });
+
     // ---- 渲染 ----
     let current_id = ctx.show_preview.cloned();
     let Some(current_id) = current_id else {

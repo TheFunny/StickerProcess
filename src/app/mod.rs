@@ -47,7 +47,7 @@ if (!window.__stp_keys) {{
         if (e.key === 'Tab') {{
             const modal = document.querySelector('.modal');
             if (modal) {{
-                const stops = [...modal.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')]
+                const stops = [...modal.querySelectorAll('button, input, select, textarea, a[href], video[controls], [tabindex]')]
                     .filter((el) => el.tabIndex >= 0 && !el.disabled && el.offsetParent !== null);
                 if (!stops.length) {{ e.preventDefault(); return; }}
                 const first = stops[0], last = stops[stops.length - 1], active = document.activeElement;
