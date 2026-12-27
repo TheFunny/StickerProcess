@@ -316,10 +316,12 @@ impl UiState {
     }
 
     /// 选择输出目录对话框（HTML 无目录选择器，沿用 rfd）。
+    /// 用 `spawn_forever`：从设置面板里的 `OutputDirField` 触发时，macOS/Linux 非模态对话框
+    /// 打开期间若关闭设置面板，组件作用域 `spawn` 会被连带取消、静默丢弃用户所选路径。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn pick_output_dir(&mut self) {
         let mut ctx = *self;
-        spawn(async move {
+        dioxus::core::spawn_forever(async move {
             if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
                 let path = folder.path().to_string_lossy().into_owned();
                 ctx.update_settings(move |s| s.output_dir = path);

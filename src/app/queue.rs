@@ -462,8 +462,11 @@ impl UiState {
         self.with_task(id, |t| apply_factor_update(t, factor));
     }
 
-    /// 移除单个任务（任意状态）。删除一律留撤销槽——误点 ✕ 与按 Delete 同一个口。
+    /// 移除单个任务（非运行期间）。删除一律留撤销槽——误点 ✕ 与按 Delete 同一个口。
     pub fn remove_task(&mut self, id: TaskId) {
+        if *self.running.peek() {
+            return;
+        }
         let removed = self.tasks.with_mut(|list| {
             let pos = list.iter().position(|e| e.id == id)?;
             let entry = list.remove(pos);
@@ -540,8 +543,11 @@ impl UiState {
         }));
     }
 
-    /// 移除全部已完成（Done）任务。一次删一批，同样可撤销。
+    /// 移除全部已完成（Done）任务（非运行期间）。一次删一批，同样可撤销。
     pub fn clear_done(&mut self) {
+        if *self.running.peek() {
+            return;
+        }
         let mut removed = Vec::new();
         self.tasks.with_mut(|list| {
             let (kept, rem) = split_done(std::mem::take(list));
@@ -675,7 +681,9 @@ impl UiState {
         self.running.set(true);
 
         let progress_tx = crate::runner::spawn_progress_pump(self.tasks, self.progress);
-        spawn(crate::runner::run_tasks(
+        // 用 spawn_forever：行内 Re-run 从 TaskRowView 触发，不能绑在行组件作用域上，
+        // 否则行卸载会取消整批运行并把 running 永久卡死在 true。
+        dioxus::core::spawn_forever(crate::runner::run_tasks(
             *self,
             progress_tx,
             scope,

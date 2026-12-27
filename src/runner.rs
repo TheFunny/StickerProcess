@@ -35,7 +35,7 @@ pub(crate) fn spawn_progress_pump(
     mut progress: Signal<HashMap<TaskId, f32>>,
 ) -> tokio::sync::mpsc::UnboundedSender<ProgressUpdate> {
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<ProgressUpdate>();
-    spawn(async move {
+    dioxus::core::spawn_forever(async move {
         const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
         let mut pending: HashMap<TaskId, f32> = HashMap::new();
