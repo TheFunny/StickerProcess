@@ -122,7 +122,7 @@ fn open_video_input(
         }
     };
     let mut sar = decoder.aspect_ratio();
-    if sar.numerator() == 0 {
+    if sar.numerator() <= 0 || sar.denominator() <= 0 {
         sar = Rational(1, 1);
     }
 
