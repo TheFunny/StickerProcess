@@ -58,22 +58,40 @@ impl SidecarProbe {
     }
 
     fn candidates() -> Vec<PathBuf> {
-        let mut candidates = Vec::new();
-        if let Some(exe_sibling) = std::env::current_exe()
+        let exe_sibling = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join(FFMPEG_EXE)))
-        {
-            candidates.push(exe_sibling);
+            .and_then(|p| p.parent().map(|d| d.join(FFMPEG_EXE)));
+        let path_var = std::env::var_os("PATH");
+        Self::candidates_from(exe_sibling, path_var.as_deref())
+    }
+
+    fn candidates_from(
+        exe_sibling: Option<PathBuf>,
+        path_var: Option<&std::ffi::OsStr>,
+    ) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_unique = |p: PathBuf| {
+            if seen.insert(p.clone()) {
+                candidates.push(p);
+            }
+        };
+        if let Some(sibling) = exe_sibling {
+            push_unique(sibling);
         }
-        candidates.extend(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|dir| dir.join(FFMPEG_EXE)),
-        );
+        if let Some(raw) = path_var {
+            for dir in std::env::split_paths(raw) {
+                // 跳过 PATH 中的空段（如空 PATH / `::` / 尾冒号），避免误探测当前目录 `./ffmpeg`。
+                if !dir.as_os_str().is_empty() {
+                    push_unique(dir.join(FFMPEG_EXE));
+                }
+            }
+        }
         // macOS 从 Finder / Spotlight 启动 .app 时 PATH 不含 Homebrew，补充常见路径
         #[cfg(target_os = "macos")]
         {
-            candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
-            candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+            push_unique(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+            push_unique(PathBuf::from("/usr/local/bin/ffmpeg"));
         }
         candidates
     }
@@ -342,5 +360,25 @@ mod tests {
             .spawn()
             .unwrap();
         assert!(!SidecarProbe::run_probe(child, Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn candidates_skip_empty_path_segments_and_deduplicate() {
+        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        let path_val = format!("{sep}/bin{sep}{sep}/bin{sep}");
+        let list = SidecarProbe::candidates_from(
+            Some(PathBuf::from("/bin").join(FFMPEG_EXE)),
+            Some(std::ffi::OsStr::new(&path_val)),
+        );
+        assert!(
+            !list.iter().any(|p| p == Path::new(FFMPEG_EXE)),
+            "empty PATH segments must not produce relative ./{FFMPEG_EXE}: {list:?}"
+        );
+        assert_eq!(
+            list.iter()
+                .filter(|p| **p == PathBuf::from("/bin").join(FFMPEG_EXE))
+                .count(),
+            1
+        );
     }
 }
