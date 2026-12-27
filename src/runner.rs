@@ -858,7 +858,10 @@ async fn run_single_task(
             map.remove(&task_id);
         });
         ctx.active_stage.set(None);
-        ctx.touch_entry(task_id, |e| e.error = None);
+        ctx.touch_entry(task_id, |e| {
+            e.error = None;
+            e.elapsed_ms = None;
+        });
         if cancel_flag.load(Ordering::Acquire) {
             cancelled = true;
             break 'attempt;

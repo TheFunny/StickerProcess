@@ -476,7 +476,7 @@ impl UiState {
         self.start_run_single(id);
     }
 
-    /// 立即仅重跑指定 `TaskId` 的任务。
+    /// 立即仅重跑指定 `TaskId` 的任务（先校验输出目录，校验失败时不擦除原有错误态）。
     pub fn start_run_single(&mut self, id: TaskId) {
         if self.running.cloned() {
             return;
@@ -487,12 +487,15 @@ impl UiState {
             .iter()
             .find(|e| e.id == id)
             .is_some_and(|e| !matches!(e.mirror.status, Status::Probing | Status::Processing));
-        if !eligible {
+        if !eligible || !self.prepare_run_output_dir() {
             return;
         }
         self.with_task(id, |t| t.status = Status::Pending);
-        self.touch_entry(id, |e| e.error = None);
-        self.launch_run(crate::runner::RunScope::Single(id));
+        self.touch_entry(id, |e| {
+            e.error = None;
+            e.elapsed_ms = None;
+        });
+        self.spawn_run_unchecked(crate::runner::RunScope::Single(id));
     }
 
     /// 更新任务系数；已完成任务会自动退回 Pending。
@@ -536,26 +539,43 @@ impl UiState {
         }));
     }
 
-    /// 批量重试全部失败（Failed）或超限（Over limit）任务。
+    /// 批量重试全部失败（Failed）或超限（Over limit）任务（先做探测态与输出目录校验，
+    /// 校验未通过时不提前擦除失败状态与错误详情）。
     pub fn retry_failed(&mut self) {
         if self.running.cloned() {
             return;
         }
-        let targets: Vec<TaskId> = self
-            .tasks
-            .read()
-            .iter()
-            .filter(|e| matches!(e.mirror.status, Status::Alert | Status::SizeExcess))
-            .map(|e| e.id)
-            .collect();
+        let (targets, has_busy) = {
+            let list = self.tasks.read();
+            let targets: Vec<TaskId> = list
+                .iter()
+                .filter(|e| matches!(e.mirror.status, Status::Alert | Status::SizeExcess))
+                .map(|e| e.id)
+                .collect();
+            let has_busy = list
+                .iter()
+                .any(|task| matches!(task.mirror.status, Status::Probing | Status::Processing));
+            (targets, has_busy)
+        };
         if targets.is_empty() {
+            return;
+        }
+        if has_busy {
+            let loc = self.locale();
+            self.push_toast(ToastKind::Info, tr!(loc, "queue.waiting_for_probe"));
+            return;
+        }
+        if !self.prepare_run_output_dir() {
             return;
         }
         for id in targets {
             self.with_task(id, |t| t.status = Status::Pending);
-            self.touch_entry(id, |e| e.error = None);
+            self.touch_entry(id, |e| {
+                e.error = None;
+                e.elapsed_ms = None;
+            });
         }
-        self.start_run();
+        self.spawn_run_unchecked(crate::runner::RunScope::All);
     }
 
     /// 清空全部任务（可撤销）。
@@ -691,15 +711,16 @@ impl UiState {
         self.launch_run(crate::runner::RunScope::All);
     }
 
-    fn launch_run(&mut self, scope: crate::runner::RunScope) {
-        // wasm：无输出目录概念，跳过创建与校验
+    /// 校验并按需创建输出目录（桌面端）；校验失败弹错误 toast 并返回 `false`。
+    fn prepare_run_output_dir(&mut self) -> bool {
+        // wasm：无输出目录概念，直接放行
         #[cfg(not(target_arch = "wasm32"))]
         {
             let settings = self.settings.peek().clone();
             let loc = settings.language.resolve();
             if settings.output_dir.trim().is_empty() {
                 self.push_toast(ToastKind::Error, tr!(loc, "queue.output_dir_not_set"));
-                return;
+                return false;
             }
             let output_dir = PathBuf::from(settings.output_dir.trim());
             if !output_dir.exists()
@@ -710,7 +731,7 @@ impl UiState {
                     ToastKind::Error,
                     tr!(loc, "queue.output_dir_create_failed", error = e),
                 );
-                return;
+                return false;
             }
             if !settings.output_dir_writable() {
                 self.push_toast(
@@ -721,9 +742,20 @@ impl UiState {
                         dir = settings.output_dir
                     ),
                 );
-                return;
+                return false;
             }
         }
+        true
+    }
+
+    fn launch_run(&mut self, scope: crate::runner::RunScope) {
+        if !self.prepare_run_output_dir() {
+            return;
+        }
+        self.spawn_run_unchecked(scope);
+    }
+
+    fn spawn_run_unchecked(&mut self, scope: crate::runner::RunScope) {
         self.overall_progress.set(match scope {
             crate::runner::RunScope::All => Some(0.0),
             crate::runner::RunScope::Single(_) => None,
