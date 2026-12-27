@@ -580,6 +580,7 @@ impl Transcoder {
             &input_path,
             self.options.target_width,
             self.options.target_height,
+            self.media_file.webm_decoder(),
             Some(&self.cancel_flag),
         )?;
         // 后续由 write_optimized_png 走 oxipng 重压，此处 Fast 压缩即可，同时免去对 libav png 编码器的依赖
@@ -624,9 +625,10 @@ fn decode_first_frame_rgba(
     path: &Path,
     target_w: u32,
     target_h: u32,
+    explicit_decoder: Option<&str>,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<VideoFrame, TranscodeError> {
-    let mut input = open_video_input(path, None, false, 1)?;
+    let mut input = open_video_input(path, explicit_decoder, false, 1)?;
     let mut iframe = VideoFrame::empty();
     let mut oframe = VideoFrame::empty();
     // 先解码首帧再建滤镜图：EXIF / 容器旋转与实际像素格式可能在首帧才确定
@@ -749,10 +751,12 @@ fn encode_rgba_frame_to_png(
 }
 
 /// 解码输入文件首帧并缩放到 `max_dim×max_dim` 内，返回轻量 RGBA PNG 字节（供桌面任务行缩略图使用）。
+/// WebM 输入复用 `MediaFile::webm_decoder()`（`libvpx-vp9`/`libvpx`）以保留透明通道，避免透明底变黑。
 pub fn render_video_thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>, TranscodeError> {
     LazyLock::force(&LIBAV_INIT);
     let dim = max_dim.clamp(16, 256);
-    let frame = decode_first_frame_rgba(path, dim, dim, None)?;
+    let decoder = crate::media::MediaFile::new(path).webm_decoder();
+    let frame = decode_first_frame_rgba(path, dim, dim, decoder, None)?;
     encode_rgba_frame_to_png(&frame, png::Compression::Fast)
 }
 
