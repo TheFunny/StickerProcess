@@ -450,10 +450,16 @@ async fn inject_scripts(srcs: &[&str], marker: &str) -> Result<(), TranscodeErro
         }
         crate::timers::sleep(std::time::Duration::from_millis(200)).await;
     }
-    // 超时：摘掉本次追加的节点，下次调用才会重新注入（否则永远卡在坏节点上）
+    // 超时：摘掉全部同名节点（含 ffmpeg-engine.js 自举追加的副本），避免残留节点永久锁死重试。
     for src in srcs {
-        if let Ok(Some(el)) = document.query_selector(&script_selector(src)) {
-            el.remove();
+        if let Ok(nodes) = document.query_selector_all(&script_selector(src)) {
+            for i in 0..nodes.length() {
+                if let Some(node) = nodes.item(i)
+                    && let Ok(el) = node.dyn_into::<web_sys::Element>()
+                {
+                    el.remove();
+                }
+            }
         }
     }
     Err(TranscodeError::Engine(format!(

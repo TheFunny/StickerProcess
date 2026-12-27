@@ -6,13 +6,21 @@
   // 自举：确保 UMD wrapper（定义 FFmpegWASM 全局）已加载——桥接只注入本文件，
   // wrapper 必须由这里兜底加载（classic worker chunk 814.ffmpeg.js 需与其同目录）。
   if (typeof FFmpegWASM === "undefined") {
-    await new Promise((resolve, reject) => {
-      const s = document.createElement("script");
-      s.src = "ffmpeg.js";
-      s.onload = resolve;
-      s.onerror = () => reject(new Error("failed to load /ffmpeg.js"));
-      document.head.appendChild(s);
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = "ffmpeg.js";
+        s.onload = resolve;
+        s.onerror = () => {
+          s.remove();
+          reject(new Error("failed to load ffmpeg.js"));
+        };
+        document.head.appendChild(s);
+      });
+    } catch {
+      // 避免顶层 async IIFE 产生未捕获 Rejection，留给 Rust 侧 inject_scripts 超时清理并重试。
+      return;
+    }
   }
   const { FFmpeg } = FFmpegWASM;
 
