@@ -9,6 +9,8 @@ use dioxus::prelude::*;
 /// 数值输入支持的类型约束。`pretty` 控制非编辑态的显示格式
 /// （浮点去尾零，整数原样）。
 pub trait NumEdit: Copy + PartialEq + PartialOrd + std::fmt::Display + std::str::FromStr {
+    /// 移动端虚拟键盘提示（整数 `"numeric"`，浮点 `"decimal"`）。
+    fn input_mode() -> &'static str;
     /// 解析失败时返回 None 的类型化包装（FromStr::Err 不统一，这里抹平）。
     fn parse_num(s: &str) -> Option<Self>;
     fn clamp_to(self, min: Self, max: Self) -> Self;
@@ -23,8 +25,19 @@ fn commit_draft<T: NumEdit>(raw: &str, min: T, max: T) -> Option<T> {
 macro_rules! impl_num_edit_int {
     ($t:ty) => {
         impl NumEdit for $t {
+            fn input_mode() -> &'static str {
+                "numeric"
+            }
             fn parse_num(s: &str) -> Option<Self> {
-                s.trim().parse::<$t>().ok()
+                let trimmed = s.trim();
+                if let Ok(v) = trimmed.parse::<$t>() {
+                    return Some(v);
+                }
+                // 负数或超范围整数按方向饱和，由 clamp_to 钳制到 [min, max]，不静默丢弃用户输入
+                trimmed
+                    .parse::<i128>()
+                    .ok()
+                    .map(|v| v.clamp(<$t>::MIN as i128, <$t>::MAX as i128) as $t)
             }
             fn clamp_to(self, min: Self, max: Self) -> Self {
                 self.clamp(min, max)
@@ -40,10 +53,19 @@ impl_num_edit_int!(u8);
 impl_num_edit_int!(u32);
 
 impl NumEdit for f64 {
+    fn input_mode() -> &'static str {
+        "decimal"
+    }
     fn parse_num(s: &str) -> Option<Self> {
         // "NaN"/"inf" 能被 Rust parse 成功；放进 Settings 后 toml 序列化
-        // 永久失败、码率算式变 0 —— 只接受有限值。
-        s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+        // 永久失败、码率算式变 0 —— 只接受有限值；同时兼容欧陆小数逗号 `,`。
+        let trimmed = s.trim();
+        let normalized = if trimmed.contains(',') && !trimmed.contains('.') {
+            std::borrow::Cow::Owned(trimmed.replace(',', "."))
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        normalized.parse::<f64>().ok().filter(|v| v.is_finite())
     }
     fn clamp_to(self, min: Self, max: Self) -> Self {
         self.clamp(min, max)
@@ -115,6 +137,7 @@ pub fn NumberInput<T: NumEdit + 'static>(
         input {
             class: "input num",
             r#type: "text",
+            inputmode: T::input_mode(),
             disabled,
             "aria-label": aria_label,
             value: if editing() { draft.cloned() } else { value.pretty() },
@@ -166,10 +189,16 @@ mod tests {
     fn commit_draft_clamps_and_rejects_invalid() {
         assert_eq!(commit_draft("512", 16u32, 4096u32), Some(512));
         assert_eq!(commit_draft("5", 16u32, 4096u32), Some(16));
+        assert_eq!(commit_draft("-5", 16u32, 4096u32), Some(16));
+        assert_eq!(commit_draft("999999999999", 16u32, 4096u32), Some(4096));
         assert_eq!(commit_draft("9999", 16u32, 4096u32), Some(4096));
         assert_eq!(commit_draft("", 16u32, 4096u32), None);
         assert_eq!(commit_draft("abc", 0.1f64, 10.0f64), None);
         assert_eq!(commit_draft("1.25", 0.1f64, 10.0f64), Some(1.25));
+        assert_eq!(commit_draft("0,75", 0.1f64, 10.0f64), Some(0.75));
+        assert_eq!(commit_draft("1,2.3", 0.1f64, 10.0f64), None);
+        assert_eq!(u32::input_mode(), "numeric");
+        assert_eq!(f64::input_mode(), "decimal");
     }
 
     #[test]

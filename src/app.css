@@ -72,6 +72,7 @@ body {
   flex-direction: column;
   gap: 10px;
   height: 100vh;
+  height: 100dvh;
   box-sizing: border-box;
   padding: 10px;
 }
@@ -669,6 +670,7 @@ body {
   border: 3px dashed var(--accent);
   border-radius: 8px;
   background: var(--accent-soft);
+  -webkit-backdrop-filter: blur(2px);
   backdrop-filter: blur(2px);
   color: var(--accent);
   font-size: 22px;
