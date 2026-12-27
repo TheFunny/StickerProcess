@@ -332,3 +332,30 @@ test("copies WASM-backed input bytes synchronously before awaiting loadCore", as
   assert.ok(s.instances[0].writtenBytes, "expected writtenBytes capture");
   assert.deepEqual(Array.from(s.instances[0].writtenBytes), [10, 20, 30, 40]);
 });
+
+test("filters non-finite progress values and clamps out-of-range updates", async () => {
+  const { w, FakeFFmpeg } = createSandbox();
+  const origExec = FakeFFmpeg.prototype.exec;
+  FakeFFmpeg.prototype.exec = async function (args) {
+    const fns = this.listeners.get("progress") ?? [];
+    for (const p of [NaN, Infinity, -Infinity, -0.5, 0.42, 1.8]) {
+      for (const fn of fns) fn({ progress: p });
+    }
+    return origExec.call(this, args);
+  };
+
+  const seen = [];
+  await w.stickerFfmpegTranscode(
+    new Uint8Array([1]).buffer,
+    "clip.gif",
+    500000,
+    26,
+    750000,
+    0,
+    "yuva420p",
+    "",
+    "",
+    (pct) => seen.push(pct),
+  );
+  assert.deepEqual(seen, [0, 0.42, 1]);
+});

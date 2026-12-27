@@ -78,7 +78,9 @@ pub(crate) fn spawn_progress_pump(
                     _ = ticker.tick() => false,
                     msg = progress_rx.recv() => match msg {
                         Some(update) => {
-                            pending.insert(update.task_id, update.pct.clamp(0.0, 1.0));
+                            if update.pct.is_finite() {
+                                pending.insert(update.task_id, update.pct.clamp(0.0, 1.0));
+                            }
                             continue;
                         }
                         None => true,
@@ -96,7 +98,9 @@ pub(crate) fn spawn_progress_pump(
             loop {
                 crate::timers::sleep(FLUSH_INTERVAL).await;
                 while let Ok(update) = progress_rx.try_recv() {
-                    pending.insert(update.task_id, update.pct.clamp(0.0, 1.0));
+                    if update.pct.is_finite() {
+                        pending.insert(update.task_id, update.pct.clamp(0.0, 1.0));
+                    }
                 }
                 let closed = progress_rx.is_closed();
                 flush(&mut pending);

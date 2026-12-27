@@ -180,7 +180,9 @@ pub(crate) async fn exec_ffmpeg_wasm(
     let os_core = std::rc::Rc::clone(&op_stage);
     let core_closure = Closure::new(move |pct: f32| {
         (*os_core.borrow_mut())(Some(crate::app::ActiveStage::LoadingFfmpeg));
-        (*op_core.borrow_mut())(pct * 0.3);
+        if pct.is_finite() {
+            (*op_core.borrow_mut())(pct.clamp(0.0, 1.0) * 0.3);
+        }
     }); // ponytail: core 下载期不可取消，ready resolve 后统一查 cancel_flag
     let ready = sticker_ffmpeg_ready(&core_closure).map_err(|e| js_error(e, &cancel_flag))?;
     ready.await.map_err(|e| js_error(e, &cancel_flag))?;
@@ -193,7 +195,9 @@ pub(crate) async fn exec_ffmpeg_wasm(
     let cancel_flag_probe = Arc::clone(&cancel_flag);
     let op_xfer = std::rc::Rc::clone(&on_progress);
     let closure = Closure::new(move |pct: f32| {
-        (*op_xfer.borrow_mut())(0.3 + pct * 0.7);
+        if pct.is_finite() {
+            (*op_xfer.borrow_mut())(0.3 + pct.clamp(0.0, 1.0) * 0.7);
+        }
         if cancel_flag_probe.load(Ordering::Relaxed) {
             let _ = sticker_ffmpeg_cancel();
         }

@@ -181,8 +181,12 @@
     const inName = safeInputName(name);
     await ff.writeFile(inName, inputBytes);
     // 单例跨任务复用：exec 结束必须 off，否则监听器随任务数累积，
-    // 旧任务的 onProgress 持续向已完行发幽灵进度。
-    const handler = ({ progress }) => onProgress(Math.min(progress, 1));
+    // 旧任务的 onProgress 持续向已完行发幽灵进度；同时过滤 NaN/Infinity 防污染进度条。
+    const handler = ({ progress }) => {
+      if (Number.isFinite(progress)) {
+        onProgress(Math.max(0, Math.min(progress, 1)));
+      }
+    };
     ff.on("progress", handler);
     // 参数镜像 src/transcoder/command.rs::gen_command 视频分支（码率/crf/bufsize/pix_fmt/vf
     // 均由 Rust 单源传入）；两处 web 专属偏离：ST core 无 pthreads 省 -row-mt；
