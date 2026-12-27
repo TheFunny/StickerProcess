@@ -364,7 +364,11 @@ mod tests {
 
     #[test]
     fn candidates_skip_empty_path_segments_and_deduplicate() {
-        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        let sep = if cfg!(target_os = "windows") {
+            ";"
+        } else {
+            ":"
+        };
         let path_val = format!("{sep}/bin{sep}{sep}/bin{sep}");
         let list = SidecarProbe::candidates_from(
             Some(PathBuf::from("/bin").join(FFMPEG_EXE)),

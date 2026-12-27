@@ -35,13 +35,13 @@ pub fn CompatModal() -> Element {
         if !open.cloned() || *probed.peek() == Some(want.clone()) {
             return;
         }
-        let gen = *probe_gen.peek() + 1;
-        probe_gen.set(gen);
+        let generation = *probe_gen.peek() + 1;
+        probe_gen.set(generation);
         probing.set(true);
         let settings = ctx.settings.peek().clone();
         spawn(async move {
             let collected = crate::compat::collect(settings).await;
-            if *probe_gen.peek() == gen {
+            if *probe_gen.peek() == generation {
                 report.set(Some(collected));
                 probed.set(Some(want));
                 probing.set(false);
