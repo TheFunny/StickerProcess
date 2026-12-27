@@ -184,7 +184,8 @@ pub struct UiState {
     /// 工具栏溢出菜单开关（纳入全局 Esc 与快捷键门禁）。
     pub menu_open: Signal<bool>,
     pub running: Signal<bool>,
-    pub overall_progress: Signal<f32>,
+    /// 整批运行时的总进度（`0.0..=1.0`）；单任务重跑时为 `None`，隐藏冗余总进度条。
+    pub overall_progress: Signal<Option<f32>>,
     /// [桌面] 有未落盘的设置修改（关窗兜底 flush 据此决定是否补写）。
     #[cfg(not(target_arch = "wasm32"))]
     pub save_pending: Signal<bool>,

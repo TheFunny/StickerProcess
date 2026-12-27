@@ -61,10 +61,18 @@ pub fn ProgressBar() -> Element {
         return rsx! {};
     }
     let loc = locale();
-    let fraction = ctx.overall_progress.cloned().clamp(0.0, 1.0);
-    let overall_pct = (fraction * 100.0).round();
     let total = ctx.tasks.read().len();
-    let finished = (fraction * total as f32).round() as usize;
+    let overall = ctx
+        .overall_progress
+        .cloned()
+        .filter(|_| total > 1)
+        .map(|f| {
+            let clamped = f.clamp(0.0, 1.0);
+            (
+                (clamped * 100.0).round(),
+                (clamped * total as f32).round() as usize,
+            )
+        });
     let active = ctx.active_task.cloned();
     // 单并发取当前任务进度；多并发取所有活动任务的平均进度（无活动任务时填 0 防高度跳动）
     let task_pct = {
@@ -92,7 +100,7 @@ pub fn ProgressBar() -> Element {
             div { class: "task-progress",
                 div { class: "task-progress-fill", width: "{task_pct}%" }
             }
-            if total > 1 {
+            if let Some((overall_pct, finished)) = overall {
                 div { class: "row",
                     div { class: "progress-track grow",
                         div { class: "progress-fill", width: "{overall_pct}%" }

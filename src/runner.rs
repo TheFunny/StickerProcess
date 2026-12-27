@@ -411,7 +411,7 @@ impl BatchRun {
         let total = self.ctx.tasks.peek().len().max(1);
         self.ctx
             .overall_progress
-            .set((completed as f32 / total as f32).clamp(0.0, 1.0));
+            .set(Some((completed as f32 / total as f32).clamp(0.0, 1.0)));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -675,10 +675,7 @@ pub async fn run_tasks(
                 .find(|e| e.id == target)
                 .cloned();
             if let Some(entry) = entry {
-                let cancelled = run.run_entry(&entry, false, 1).await;
-                if !cancelled && !run.output_toasted {
-                    run.ctx.overall_progress.set(1.0);
-                }
+                let _ = run.run_entry(&entry, false, 1).await;
             }
         }
     }

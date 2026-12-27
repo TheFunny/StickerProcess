@@ -90,7 +90,7 @@ pub fn App() -> Element {
         show_compat: use_signal(|| false),
         menu_open: use_signal(|| false),
         running: use_signal(|| false),
-        overall_progress: use_signal(|| 0.0f32),
+        overall_progress: use_signal(|| None::<f32>),
         progress: use_signal(std::collections::HashMap::new),
         active_task: use_signal(Vec::new),
         active_stage: use_signal(|| None),

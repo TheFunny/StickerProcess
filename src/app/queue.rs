@@ -724,7 +724,10 @@ impl UiState {
                 return;
             }
         }
-        self.overall_progress.set(0.0);
+        self.overall_progress.set(match scope {
+            crate::runner::RunScope::All => Some(0.0),
+            crate::runner::RunScope::Single(_) => None,
+        });
         let cancel_flag = self.reset_cancel();
         self.running.set(true);
 
