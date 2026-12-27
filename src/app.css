@@ -686,7 +686,8 @@ body {
   position: fixed;
   bottom: 30px;
   right: 14px;
-  z-index: 20;
+  /* 高于 .modal-backdrop (30) 与 .menu (40)，避免弹窗内触发的错误 toast 被遮罩挡住无法关闭 */
+  z-index: 50;
   display: flex;
   flex-direction: column-reverse;
   gap: 8px;
