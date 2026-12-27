@@ -8,18 +8,41 @@
 use dioxus::prelude::*;
 use std::sync::OnceLock;
 
-/// 将 BCP-47 / POSIX 语言标签归一化到已内置的 locale 代码，未知语言回落 `"en"`。
-pub fn normalize_locale(raw: &str) -> &'static str {
+/// 将 BCP-47 / POSIX 语言标签匹配为已内置的 locale（未内置返回 `None`）。
+fn match_supported_locale(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase().replace('_', "-");
     if lower == "zh"
         || lower.starts_with("zh-cn")
         || lower.starts_with("zh-hans")
         || lower.starts_with("zh-sg")
     {
-        "zh-CN"
+        Some("zh-CN")
+    } else if lower == "en" || lower.starts_with("en-") {
+        Some("en")
     } else {
-        "en"
+        None
     }
+}
+
+/// 将 BCP-47 / POSIX 语言标签归一化到已内置的 locale 代码，未知语言回落 `"en"`。
+pub fn normalize_locale(raw: &str) -> &'static str {
+    match_supported_locale(raw).unwrap_or("en")
+}
+
+/// 按系统首选语言顺序挑选首个已内置的 locale：
+/// - `["en-US", "zh-Hans-CN"]` 尊重首选英文 → `"en"`；
+/// - `["ja-JP", "zh-Hans-CN"]` 跳过未内置的日语命中次选中文 → `"zh-CN"`；
+/// - 全未命中回落 `"en"`。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn pick_preferred_locale<I, S>(locales: I) -> &'static str
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    locales
+        .into_iter()
+        .find_map(|l| match_supported_locale(l.as_ref()))
+        .unwrap_or("en")
 }
 
 /// 探测系统/浏览器默认语言（进程内缓存一次）。
@@ -28,10 +51,7 @@ pub fn detect_system_locale() -> &'static str {
     DETECTED.get_or_init(|| {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            sys_locale::get_locales()
-                .map(|l| normalize_locale(&l))
-                .find(|&l| l != "en")
-                .unwrap_or("en")
+            pick_preferred_locale(sys_locale::get_locales())
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -60,7 +80,7 @@ pub(crate) use tr;
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_locale;
+    use super::{normalize_locale, pick_preferred_locale};
 
     #[test]
     fn normalize_locale_maps_variants_and_falls_back() {
@@ -72,6 +92,15 @@ mod tests {
         assert_eq!(normalize_locale("en-US"), "en");
         assert_eq!(normalize_locale("ja-JP"), "en");
         assert_eq!(normalize_locale(""), "en");
+    }
+
+    #[test]
+    fn pick_preferred_locale_respects_primary_english_and_secondary_supported() {
+        assert_eq!(pick_preferred_locale(["en-US", "zh-Hans-CN"]), "en");
+        assert_eq!(pick_preferred_locale(["zh-Hans-CN", "en-US"]), "zh-CN");
+        assert_eq!(pick_preferred_locale(["ja-JP", "zh-CN"]), "zh-CN");
+        assert_eq!(pick_preferred_locale(["ja-JP", "fr-FR"]), "en");
+        assert_eq!(pick_preferred_locale::<[&str; 0], &str>([]), "en");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
