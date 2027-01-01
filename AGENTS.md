@@ -344,7 +344,7 @@ cargo test -- --ignored   # needs ffmpeg static libs (see "ffmpeg environment")
 node --test assets/*.test.js  # 16 web-engine & service-worker tests
 
 # web (wasm32): engine matrix runs in browser; core assets in assets/ (29.5MB wasm gitignored)
-# chrono/pretty_env_logger 是桌面专属 target 依赖；wasm 无日志后端（log 宏直接短路）
+# jiff/pretty_env_logger 是桌面专属 target 依赖；wasm 无日志后端（log 宏直接短路）
 cargo check --target wasm32-unknown-unknown --no-default-features --features web
 dx serve --platform web
 ```
@@ -491,8 +491,8 @@ offline from the registry cache while `Cargo.lock` stays untouched.
   设置面板 300ms 去抖写盘（关面板即丢保存）均已改；触发源是 App/工具栏等永生
   组件的 `spawn` 不受影响，新增任务时按触发源会否卸载来判断。
 - **wasm 平台三坑**（W1 实测，全部静默崩上下文/死锁，报错无栈）：
-  1. `tokio::time`、`std::time::Instant`、`chrono::Local` 在 wasm32 一律 panic
-     （"time not implemented"）——用 `timers::sleep` / `timers::Stopwatch`（cfg 双实现）与 `js_sys::Date`。
+  1. `tokio::time`、`std::time::Instant`、原生系统时钟（`jiff::ZonedDateTime::now`）在 wasm32 不可用/会 panic
+     ——用 `timers::sleep` / `timers::Stopwatch`（cfg 双实现）与 `js_sys::Date`。
   2. dioxus 事件管线的 `prevent_default`/信号写入是异步的：拦不住浏览器同步默认动作
      （拖文件→导航打开），`dioxus::spawn` 在 wasm-bindgen Closure 里永不被轮询，
      `spawn_local` 上下文直接写 Signal 死锁。拖拽方案：原生 window 监听同步

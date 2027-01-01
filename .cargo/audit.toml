@@ -1,0 +1,31 @@
+# cargo-audit 忽略清单（上游 dioxus-desktop / wry / tao 传递依赖，本项目无直接可控升级路径，
+# 且均不影响 Windows / macOS / Web 发行目标的运行时安全）。
+# 上游升级后如出现 unused ignore 提示，及时删去对应条目。
+
+[advisories]
+ignore = [
+    # tao 0.34.8 (unsound): 仅影响 Linux/BSD X11 无 display 场景；Windows/macOS/Web 无影响。
+    # 依赖链：dioxus-desktop 0.7.10 -> tao ^0.34.0（需等上游升级 tao >= 0.37.2）
+    "RUSTSEC-2026-0717",
+
+    # rand 0.7.3 (unsound): 仅 Android 目标的编译期 build-dep（且未启用 log feature），
+    # Windows/macOS/Linux/Web 均不编入。
+    # 依赖链：wry 0.53.5 (android only) -> kuchikiki -> selectors 0.24 -> [build] phf_codegen -> rand 0.7.3
+    "RUSTSEC-2026-0097",
+
+    # glib 0.18.5 (unsound): 仅 Linux/BSD 的 gtk 0.18 绑定编入；Windows/macOS/Web 不存在。
+    # 依赖链：dioxus-desktop / wry / tao / muda / tray-icon -> gtk 0.18 -> glib 0.18.5
+    "RUSTSEC-2024-0429",
+
+    # proc-macro-error 1.0.4 (unmaintained): 仅 Linux/BSD 的 gtk 0.18 编译期 proc-macro。
+    # 依赖链：gtk 0.18 -> glib-macros / gtk3-macros -> proc-macro-error 1.0.4
+    "RUSTSEC-2024-0370",
+
+    # fxhash 0.2.1 (unmaintained): 仅 Android 目标编入，Windows/macOS/Linux/Web 均不存在。
+    # 依赖链：wry 0.53.5 (android only) -> kuchikiki -> selectors 0.24 -> fxhash 0.2.1
+    "RUSTSEC-2025-0057",
+
+    # paste 1.0.15 (unmaintained): 纯编译期 proc-macro，无运行时安全风险。
+    # 依赖链：dioxus-desktop 0.7.10 -> image 0.25 -> ravif 0.13 -> rav1e 0.8 -> paste 1.0.15
+    "RUSTSEC-2024-0436",
+]

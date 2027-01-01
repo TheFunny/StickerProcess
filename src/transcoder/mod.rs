@@ -323,16 +323,16 @@ impl Transcoder {
         } else {
             String::new()
         };
-        // chrono::Local 依赖 std::time（wasm 未实现）——网页端用 JS Date 的 ISO 时间戳
+        // jiff::ZonedDateTime::now 依赖系统时区（wasm 端用 JS Date 的 ISO 时间戳）
         #[cfg(not(target_arch = "wasm32"))]
-        let time = chrono::Local::now();
+        let time = jiff::ZonedDateTime::now();
         let seq = OUTPUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let output = {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 output_dir.as_ref().join(format!(
                     "{prefix}{}-{seq}.{ext}",
-                    time.format("%Y-%m-%d-%H%M%S%.3f")
+                    time.strftime("%Y-%m-%d-%H%M%S%.3f")
                 ))
             }
             #[cfg(target_arch = "wasm32")]
